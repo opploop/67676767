@@ -7473,6 +7473,7 @@ local soundEngine = require(utility.sound)
 local constants = require(utility.constants)
 local moveable = require(utility.moveable)
 local lockable = require(utility.lockable)
+local copy = require(utility.controlContract).copy
 
 local sidePadding = 15
 local headerTop = 14
@@ -7547,6 +7548,9 @@ function Table.new(tab, properties)
         loading = properties.loading == true,
         emptyIcon = properties.emptyIcon or properties.EmptyIcon or "lucide:table",
         onRowClick = properties.onRowClick or properties.OnRowClick,
+        rowKey = properties.rowKey,
+        _selectionListeners = {},
+        _rowsById = {},
 
         sortKey = nil,
         sortDescending = false,
@@ -7841,12 +7845,18 @@ function Table:_rowFrame(index: number)
         self:_paintRow(row, true)
     end)
     connect(row.frame.MouseButton1Click, function()
-        if self.locked or not self.onRowClick or not row.data then
+        if self.locked or self.loading or not row.data or (not self.rowKey and not self.onRowClick) then
             return
         end
         hapticEngine.click()
         soundEngine.click()
-        self.window:_runGuarded(self, self.onRowClick, row.data, row.index)
+        local data, index = row.data, row.index
+        if self.rowKey then
+            self:SelectRow(self:_rowId(data))
+        end
+        if self.onRowClick and not self._removed then
+            self.window:_runGuarded(self, self.onRowClick, if self.rowKey then copy(data) else data, index)
+        end
     end)
 
     self.rowFrames[index] = row
@@ -7872,9 +7882,13 @@ function Table:_paintRow(row, animate: boolean)
         return
     end
     local zebra = row.index and row.index % 2 == 0
+    local selected = self.selectedId ~= nil and row.data ~= nil and self:_rowId(row.data) == self.selectedId
+    local theme = self.window.theme
     local goal = {
-        BackgroundTransparency = if row.hovered and self.onRowClick
-            then hoverTransparency
+        BackgroundColor3 = if selected then theme.AccentStroke else theme.ContentColor,
+        BackgroundTransparency = if selected
+            then 0.78
+            elseif row.hovered and (self.onRowClick or self.rowKey) then hoverTransparency
             elseif zebra then zebraTransparency
             else 1,
     }
@@ -7882,6 +7896,7 @@ function Table:_paintRow(row, animate: boolean)
         variables.tweenService:Create(row.frame, stateInfo, goal):Play()
     else
         row.frame.BackgroundTransparency = goal.BackgroundTransparency
+        row.frame.BackgroundColor3 = goal.BackgroundColor3
     end
 end
 
@@ -7890,9 +7905,13 @@ end
 function Table:_renderRows()
     local count = #self.rows
     local first, last = 1, count
-    if self.virtualize and count > 100 then
+    local pooled = self.virtualize and (self.rowKey ~= nil or count > 100)
+    if pooled then
         local viewport = self.body.AbsoluteWindowSize
-        local height = if typeof(viewport) == "Vector2" and viewport.Y > 0 then viewport.Y else self.body.Size.Y.Offset
+        local scale = if self.window.contentScale then self.window.contentScale.Scale else 1
+        local height = if typeof(viewport) == "Vector2" and viewport.Y > 0
+            then viewport.Y / scale
+            else self.body.Size.Y.Offset
         local scroll = math.clamp(self.body.CanvasPosition.Y, 0, math.max(0, count * rowHeight - height))
         first = math.max(1, math.floor(scroll / rowHeight) + 1 - 2)
         last = math.min(count, math.ceil((scroll + height) / rowHeight) + 2)
@@ -7921,7 +7940,7 @@ function Table:_renderRows()
     -- into virtual mode so an earlier eager render cannot keep thousands of hidden instances.
     for index = #self.rowFrames, used + 1, -1 do
         local row = self.rowFrames[index]
-        if self.virtualize and count > 100 then
+        if pooled then
             for _, connection in row.connections do
                 self.window:Disconnect(connection)
                 local owned = table.find(self.connections or {}, connection)
@@ -7987,6 +8006,25 @@ lockable(Table)
 
 -- Replace every row.
 function Table:SetRows(rows)
+    if self.rowKey then
+        local byId = {}
+        local nextRows = {}
+        for _, row in rows do
+            local id = self:_rowId(row)
+            assert(id and not byId[id], "Keyed rows require unique IDs")
+            local snapshot = copy(row)
+            self:_stamp(snapshot)
+            byId[id] = snapshot
+            table.insert(nextRows, snapshot)
+        end
+        self.rows, self._rowsById = nextRows, byId
+        self:_applySort()
+        self:_redraw()
+        if self.selectedId and not byId[self.selectedId] then
+            self:SelectRow(nil)
+        end
+        return
+    end
     self.rows = {}
     for _, row in (if type(rows) == "table" then rows else {}) do
         if type(row) == "table" then
@@ -8003,6 +8041,14 @@ function Table:AddRow(row)
     if type(row) ~= "table" then
         return false
     end
+    if self.rowKey then
+        local id = self:_rowId(row)
+        if not id or self._rowsById[id] then
+            return false
+        end
+        self:UpsertRows({ row })
+        return true
+    end
     self:_stamp(row)
     table.insert(self.rows, row)
     self:_applySort()
@@ -8015,7 +8061,8 @@ function Table:RemoveRow(which)
     local removed = 0
     if type(which) == "function" then
         for index = #self.rows, 1, -1 do
-            if which(self.rows[index]) then
+            local row = self.rows[index]
+            if which(if self.rowKey then copy(row) else row) then
                 table.remove(self.rows, index)
                 removed += 1
             end
@@ -8025,19 +8072,114 @@ function Table:RemoveRow(which)
         removed = 1
     end
     if removed > 0 then
+        if self.rowKey then
+            table.clear(self._rowsById)
+            for _, row in self.rows do
+                self._rowsById[self:_rowId(row)] = row
+            end
+        end
         self:_redraw()
+        if self.selectedId and not self._rowsById[self.selectedId] then
+            self:SelectRow(nil)
+        end
     end
     return removed
 end
 
 function Table:Clear()
-    self.rows = {}
-    self:_redraw()
+    self:SetRows({})
 end
 
 -- The rows, in the order they are shown.
 function Table:Get(): { any }
-    return table.clone(self.rows)
+    return if self.rowKey then copy(self.rows) else table.clone(self.rows)
+end
+
+function Table:_rowId(row)
+    local id = type(row) == "table" and row[self.rowKey]
+    return if type(id) == "string" and id ~= "" then id else nil
+end
+
+-- Apply partial updates as one batch, retaining each row's arrival order and selection.
+function Table:UpsertRows(rows)
+    assert(self.rowKey, "UpsertRows requires rowKey")
+    local updates, newIds = {}, {}
+    for _, row in rows do
+        local id = self:_rowId(row)
+        assert(id and not updates[id], "Keyed rows require unique IDs")
+        local previous = self._rowsById[id]
+        local snapshot = if previous then copy(previous) else {}
+        for key, value in row do
+            snapshot[key] = copy(value)
+        end
+        updates[id] = snapshot
+        if not previous then
+            table.insert(newIds, id)
+        end
+    end
+    for index, previous in self.rows do
+        local id = self:_rowId(previous)
+        if updates[id] then
+            local snapshot = updates[id]
+            self._arrivals[snapshot] = self._arrivals[previous]
+            self.rows[index] = snapshot
+            self._rowsById[id] = snapshot
+        end
+    end
+    for _, id in newIds do
+        local snapshot = updates[id]
+        self:_stamp(snapshot)
+        self._rowsById[id] = snapshot
+        table.insert(self.rows, snapshot)
+    end
+    self:_applySort()
+    self:_redraw()
+end
+
+function Table:GetSelectedItem()
+    return self.selectedId
+end
+
+function Table:GetSelectedRow()
+    return if self.selectedId then copy(self._rowsById[self.selectedId]) else nil
+end
+
+function Table:SelectRow(id)
+    if not self.rowKey or self._removed or (id ~= nil and not self._rowsById[id]) then
+        return false
+    end
+    if self.selectedId == id then
+        return true
+    end
+    self.selectedId = id
+    for _, row in self.rowFrames do
+        if row.data then
+            self:_paintRow(row, false)
+        end
+    end
+    for _, listener in table.clone(self._selectionListeners) do
+        if self.selectedId ~= id or self._removed then
+            break
+        end
+        self.window:_runGuarded(self, listener.callback, id)
+    end
+    return true
+end
+
+function Table:OnSelectionChanged(callback)
+    assert(self.rowKey and type(callback) == "function", "OnSelectionChanged requires rowKey and a callback")
+    local listener = { callback = callback }
+    table.insert(self._selectionListeners, listener)
+    return function()
+        local index = table.find(self._selectionListeners, listener)
+        if index then
+            table.remove(self._selectionListeners, index)
+        end
+    end
+end
+
+function Table:_disposeActions()
+    table.clear(self._selectionListeners)
 end
 
 function Table:SortBy(key, descending)
@@ -8173,7 +8315,13 @@ function Table:_setShown(shown, animate)
     end
 end
 
-function Table:_refreshTheme() end
+function Table:_refreshTheme()
+    for _, row in self.rowFrames do
+        if row.data then
+            self:_paintRow(row, true)
+        end
+    end
+end
 
 function Table:_minWidth(): number
     return 220
@@ -16017,6 +16165,19 @@ local ItemDetails = {}
 ItemDetails.__index = ItemDetails
 ItemDetails.__type = "ItemDetails"
 
+local function editorValue(data, field)
+    local value = data.values and data.values[field.key]
+    if value == nil then
+        value = field.default
+    end
+    if field.kind == "boolean" then
+        return value == true
+    elseif field.kind == "choice" then
+        return if table.find(field.options, value) then value else field.options[1]
+    end
+    return tostring(if value == nil then "" else value)
+end
+
 local function selection(value)
     if value == nil then
         return {}
@@ -16159,12 +16320,218 @@ function ItemDetails.new(tab, properties)
         Parent = self.main,
     }, { BackgroundColor3 = "ContentColor" })
     self:_newActions()
+    if properties.editor then
+        self:_buildEditor(properties.editor)
+    end
     self:Refresh(properties.items or {})
     self:Select(properties.selected)
     if properties.source then
         self:Bind(properties.source, properties.binding)
     end
     return self
+end
+
+function ItemDetails:_buildEditor(editor)
+    assert(type(editor.onApply) == "function", "The details editor requires onApply")
+    local fields = copy(editor.fields)
+    local seen = {}
+    for _, field in fields do
+        assert(
+            type(field.key) == "string" and field.key ~= "" and not seen[field.key],
+            "Editor field keys must be unique"
+        )
+        assert(table.find({ "text", "number", "boolean", "choice" }, field.kind), "Unknown editor field kind")
+        if field.kind == "choice" then
+            assert(type(field.options) == "table" and #field.options > 0, "Choice fields require options")
+            for _, option in field.options do
+                assert(type(option) == "string" and option ~= "", "Choice options must be nonempty strings")
+            end
+        end
+        seen[field.key] = true
+    end
+    local group = Group.new({ window = self.window, tabPage = self.main, forgetState = true }, { direction = "column" })
+    group.main.LayoutOrder = 6
+    self._editor = { group = group, fields = fields, controls = {}, drafts = {}, onApply = editor.onApply }
+    for _, field in fields do
+        local props = { name = field.label or field.key, description = field.description, forgetState = true }
+        local control
+        if field.kind == "boolean" then
+            control = group:CreateToggle(props)
+        elseif field.kind == "choice" then
+            props.options = field.options
+            control = group:CreateDropdown(props)
+        else
+            control = group:CreateInput(props)
+        end
+        self._editor.controls[field.key] = control
+    end
+    self._editor.apply = group:CreateButton({
+        name = "Apply changes",
+        icon = "lucide:check",
+        callback = function()
+            self:ApplyEdits()
+        end,
+    })
+    group:CreateButton({
+        name = "Discard changes",
+        callback = function()
+            self:DiscardEdits()
+        end,
+    })
+end
+
+-- Fields are reused; drafts carry their original field values across selection changes and refreshes.
+function ItemDetails:_captureEdits()
+    local editor = self._editor
+    if not editor or not editor.id then
+        return
+    end
+    local changes = {}
+    for _, field in editor.fields do
+        local control = editor.controls[field.key]
+        local value = if control.GetDraft then control:GetDraft() else control:GetValue()
+        local base = editor.base[field.key]
+        if value ~= base then
+            changes[field.key] = { value = value, base = base }
+        end
+    end
+    editor.drafts[editor.id] = if next(changes) then changes else nil
+end
+
+function ItemDetails:_syncEditor(data)
+    local editor = self._editor
+    if not editor then
+        return
+    end
+    local id = if self.state == "ready" and data then data.id else nil
+    local changed = id ~= editor.id
+    editor.id = id
+    editor.group.main.Visible = id ~= nil
+    if changed then
+        editor.apply:SetStatus(nil)
+    end
+    if not id then
+        return
+    end
+    editor.base = {}
+    local draft = editor.drafts[id] or {}
+    for _, field in editor.fields do
+        local key = field.key
+        local current = editorValue(data, field)
+        local edit = draft[key]
+        if edit then
+            editor.base[key] = edit.base
+            editor.controls[key]:Set(edit.value, true)
+        else
+            editor.base[key] = current
+            editor.controls[key]:Set(current, true)
+        end
+    end
+end
+
+function ItemDetails:DiscardEdits()
+    local editor = self._editor
+    if not editor or not editor.id or editor.applying then
+        return false
+    end
+    editor.drafts[editor.id] = nil
+    self:_syncEditor(self.items[editor.id])
+    editor.apply:SetStatus(nil)
+    return true
+end
+
+function ItemDetails:ApplyEdits()
+    local editor = self._editor
+    if self._removed or not editor or not editor.id or editor.applying then
+        return false, "No editable item."
+    end
+    self:_captureEdits()
+    local id = editor.id
+    local data = self.items[id]
+    local edits = editor.drafts[id]
+    if not edits then
+        return true
+    end
+    local function fail(message)
+        editor.apply:SetStatus(message, "error")
+        return false, message
+    end
+    local patch = {}
+    for _, field in editor.fields do
+        local edit = edits[field.key]
+        if not edit then
+            continue
+        end
+        local current = editorValue(data, field)
+        if current ~= edit.base and current ~= edit.value then
+            return fail((field.label or field.key) .. " changed since you started editing. Discard and try again.")
+        end
+        local value = edit.value
+        if field.kind == "number" then
+            value = tonumber(value)
+            if
+                not value
+                or value ~= value
+                or math.abs(value) == math.huge
+                or (field.integer and value % 1 ~= 0)
+                or (field.min and value < field.min)
+                or (field.max and value > field.max)
+            then
+                return fail((field.label or field.key) .. " is outside the allowed range or format.")
+            end
+        elseif field.kind == "choice" and not table.find(field.options, value) then
+            return fail("Choose an option for " .. (field.label or field.key) .. ".")
+        end
+        if field.validate then
+            local ok, valid, message = pcall(field.validate, value, id)
+            if not ok or valid ~= true then
+                return fail(
+                    if ok and type(message) == "string" then message else (field.label or field.key) .. " is invalid."
+                )
+            end
+        end
+        patch[field.key] = value
+    end
+    editor.applying = true
+    local ok, accepted, message = pcall(editor.onApply, id, copy(patch))
+    editor.applying = false
+    if self._removed then
+        return false, "Editor closed."
+    end
+    if not ok or accepted == false then
+        local reason = if ok and type(message) == "string" then message else "Could not apply changes."
+        if editor.id == id then
+            return fail(reason)
+        end
+        return false, reason
+    end
+    if self.items[id] == data then
+        data.values = data.values or {}
+        for key, value in patch do
+            data.values[key] = value
+        end
+    end
+    if editor.id == id then
+        self:_captureEdits()
+    end
+    local newer = editor.drafts[id]
+    if newer then
+        for key, edit in edits do
+            if newer[key] and newer[key].value == edit.value then
+                newer[key] = nil
+            elseif newer[key] and self.items[id] == data then
+                newer[key].base = edit.value
+            end
+        end
+        if not next(newer) then
+            editor.drafts[id] = nil
+        end
+    end
+    if editor.id == id then
+        self:_syncEditor(self.items[id])
+        editor.apply:SetStatus("Changes applied.", "success")
+    end
+    return true
 end
 function ItemDetails:_layoutProperties()
     local scale = if self.window.contentScale then self.window.contentScale.Scale else 1
@@ -16196,6 +16563,7 @@ function ItemDetails:_render()
         return
     end
     local w = self.window
+    self:_captureEdits()
     for _, node in self._dynamic do
         w:DestroySubtree(node)
     end
@@ -16454,6 +16822,7 @@ function ItemDetails:_render()
     end
     self._group.main.Visible = #self.actions > 0
     self.actionDivider.Visible = #self.actions > 0 and (self.propertyHost.Visible or self.badgeHost.Visible)
+    self:_syncEditor(data)
     self:_setShown(self._shown ~= false and not w.hidden, false)
     w:_notifyControlChanged(self)
 end
@@ -16503,13 +16872,16 @@ function ItemDetails:SetLoading(loading)
     self:_render()
 end
 function ItemDetails:_disposeActions()
+    self:Unbind()
+    if self._editor then
+        lifecycle.teardown(self.window, { self._editor.group })
+    end
+end
+function ItemDetails:Unbind()
     if self._selectionDisconnect then
         self._selectionDisconnect()
         self._selectionDisconnect = nil
     end
-end
-function ItemDetails:Unbind()
-    self:_disposeActions()
 end
 function ItemDetails:Bind(source, options)
     assert(type(source) == "table", "ItemDetails.Bind requires a control")
@@ -16566,6 +16938,9 @@ function ItemDetails:_setShown(shown, animate)
         badge:Show(shown)
     end
     self._group:_setShown(shown, animate)
+    if self._editor then
+        self._editor.group:_setShown(shown, animate)
+    end
     for _, rule in self._rules or {} do
         w:_reveal(rule, { BackgroundTransparency = if shown then 0.8 else 1 }, animate)
     end
@@ -50851,6 +51226,23 @@ export type DetailProperty = {
     icon: (string | number)?,
     images: { string | number }?,
 }
+export type DetailFieldValue = string | number | boolean
+export type DetailEditorField = {
+    key: string,
+    label: string?,
+    description: string?,
+    kind: "text" | "number" | "boolean" | "choice",
+    default: DetailFieldValue?,
+    integer: boolean?,
+    min: number?,
+    max: number?,
+    options: { string }?,
+    validate: ((value: DetailFieldValue, id: string) -> (boolean, string?))?,
+}
+export type DetailEditorProps = {
+    fields: { DetailEditorField },
+    onApply: (id: string, patch: { [string]: DetailFieldValue }) -> (boolean?, string?),
+}
 export type DetailItem = {
     id: string,
     name: string,
@@ -50859,6 +51251,7 @@ export type DetailItem = {
     badges: { DetailBadge }?,
     properties: { DetailProperty }?,
     actions: { DetailAction }?,
+    values: { [string]: DetailFieldValue }?,
     available: boolean?,
     disabledReason: string?,
 }
@@ -50868,6 +51261,7 @@ export type ItemDetailsProps = {
     items: { DetailItem }?,
     selected: (string | { string })?,
     source: any?,
+    editor: DetailEditorProps?,
     binding: { getSelection: ((any, any) -> any)? }?,
 }
 export type ItemDetails = Moveable & {
@@ -50875,6 +51269,8 @@ export type ItemDetails = Moveable & {
     GetSelection: (self: ItemDetails) -> { string },
     Get: (self: ItemDetails) -> DetailItem?,
     GetState: (self: ItemDetails) -> string,
+    ApplyEdits: (self: ItemDetails) -> (boolean, string?),
+    DiscardEdits: (self: ItemDetails) -> boolean,
     Refresh: (self: ItemDetails, items: { DetailItem }) -> (),
     Upsert: (self: ItemDetails, item: DetailItem) -> (),
     SetLoading: (self: ItemDetails, loading: boolean) -> (),
@@ -51328,6 +51724,7 @@ export type TableProps = {
     tooltip: string?,
     columns: { TableColumn | string },
     rows: { { [string]: any } }?,
+    rowKey: string?, -- field with a unique nonempty string ID in each row
     sortable: boolean?, -- click a heading to sort by it (default true)
     sortBy: string?, -- sort by this column from the start
     descending: boolean?, -- with sortBy
@@ -51341,6 +51738,11 @@ export type Table = Moveable & {
     SetLoading: (self: Table, loading: boolean) -> (),
     Get: (self: Table) -> { { [string]: any } },
     SetRows: (self: Table, rows: { { [string]: any } }) -> (),
+    UpsertRows: (self: Table, rows: { { [string]: any } }) -> (),
+    SelectRow: (self: Table, id: string?) -> boolean,
+    GetSelectedItem: (self: Table) -> string?,
+    GetSelectedRow: (self: Table) -> { [string]: any }?,
+    OnSelectionChanged: (self: Table, callback: (id: string?) -> ()) -> () -> (),
     AddRow: (self: Table, row: { [string]: any }) -> boolean,
     RemoveRow: (self: Table, which: number | ((row: { [string]: any }) -> boolean)) -> number,
     Clear: (self: Table) -> (),
@@ -54118,8 +54520,8 @@ reference.entries = {
     {
         name = "CreateTable",
         code = 'local control = tab:CreateTable({name = "Inventory", columns = {{key = "item", title = "Item"}, {key = "qty", title = "Quantity"}}, rows = {{item = "Crystal", qty = 24}}})',
-        properties = "export type TableProps = {\n    loading: boolean?,\n    virtualize: boolean?, -- default true: pool visible rows for tables over 100 entries\n    name: string?,\n    icon: (string | number)?,\n    description: string?,\n    tooltip: string?,\n    columns: { TableColumn | string },\n    rows: { { [string]: any } }?,\n    sortable: boolean?, -- click a heading to sort by it (default true)\n    sortBy: string?, -- sort by this column from the start\n    descending: boolean?, -- with sortBy\n    maxHeight: number?, -- the ceiling; more rows scroll inside it (default 210)\n    emptyText: string?,\n    emptyIcon: (string | number)?,\n    onRowClick: ((row: { [string]: any }, index: number) -> ())?,\n}",
-        methods = "export type Table = Moveable & {\n    SetLoading: (self: Table, loading: boolean) -> (),\n    Get: (self: Table) -> { { [string]: any } },\n    SetRows: (self: Table, rows: { { [string]: any } }) -> (),\n    AddRow: (self: Table, row: { [string]: any }) -> boolean,\n    RemoveRow: (self: Table, which: number | ((row: { [string]: any }) -> boolean)) -> number,\n    Clear: (self: Table) -> (),\n    SortBy: (self: Table, key: string, descending: boolean?) -> boolean,\n    SetMaxHeight: (self: Table, height: number) -> (),\n    Remove: (self: Table) -> (),\n}",
+        properties = "export type TableProps = {\n    loading: boolean?,\n    virtualize: boolean?, -- default true: pool visible rows for tables over 100 entries\n    name: string?,\n    icon: (string | number)?,\n    description: string?,\n    tooltip: string?,\n    columns: { TableColumn | string },\n    rows: { { [string]: any } }?,\n    rowKey: string?, -- field with a unique nonempty string ID in each row\n    sortable: boolean?, -- click a heading to sort by it (default true)\n    sortBy: string?, -- sort by this column from the start\n    descending: boolean?, -- with sortBy\n    maxHeight: number?, -- the ceiling; more rows scroll inside it (default 210)\n    emptyText: string?,\n    emptyIcon: (string | number)?,\n    onRowClick: ((row: { [string]: any }, index: number) -> ())?,\n}",
+        methods = "export type Table = Moveable & {\n    SetLoading: (self: Table, loading: boolean) -> (),\n    Get: (self: Table) -> { { [string]: any } },\n    SetRows: (self: Table, rows: { { [string]: any } }) -> (),\n    UpsertRows: (self: Table, rows: { { [string]: any } }) -> (),\n    SelectRow: (self: Table, id: string?) -> boolean,\n    GetSelectedItem: (self: Table) -> string?,\n    GetSelectedRow: (self: Table) -> { [string]: any }?,\n    OnSelectionChanged: (self: Table, callback: (id: string?) -> ()) -> () -> (),\n    AddRow: (self: Table, row: { [string]: any }) -> boolean,\n    RemoveRow: (self: Table, which: number | ((row: { [string]: any }) -> boolean)) -> number,\n    Clear: (self: Table) -> (),\n    SortBy: (self: Table, key: string, descending: boolean?) -> boolean,\n    SetMaxHeight: (self: Table, height: number) -> (),\n    Remove: (self: Table) -> (),\n}",
         props = {
             name = "Inventory",
             columns = { { key = "item", title = "Item" }, { key = "qty", title = "Quantity" } },
@@ -54188,8 +54590,8 @@ reference.entries = {
     {
         name = "CreateItemDetails",
         code = 'local control = tab:CreateItemDetails({name = "Selection details", items = {{id = "example", name = "Example item", description = "Select an item to inspect it."}}, selected = "example"})',
-        properties = "export type ItemDetailsProps = {\n    name: string?,\n    emptyText: string?,\n    items: { DetailItem }?,\n    selected: (string | { string })?,\n    source: any?,\n    binding: { getSelection: ((any, any) -> any)? }?,\n}",
-        methods = "export type ItemDetails = Moveable & {\n    Select: (self: ItemDetails, ids: (string | { string })?) -> (),\n    GetSelection: (self: ItemDetails) -> { string },\n    Get: (self: ItemDetails) -> DetailItem?,\n    GetState: (self: ItemDetails) -> string,\n    Refresh: (self: ItemDetails, items: { DetailItem }) -> (),\n    Upsert: (self: ItemDetails, item: DetailItem) -> (),\n    SetLoading: (self: ItemDetails, loading: boolean) -> (),\n    Bind: (self: ItemDetails, source: any, options: { getSelection: ((any, any) -> any)? }?) -> ItemDetails,\n    Unbind: (self: ItemDetails) -> (),\n}",
+        properties = "export type ItemDetailsProps = {\n    name: string?,\n    emptyText: string?,\n    items: { DetailItem }?,\n    selected: (string | { string })?,\n    source: any?,\n    editor: DetailEditorProps?,\n    binding: { getSelection: ((any, any) -> any)? }?,\n}",
+        methods = "export type ItemDetails = Moveable & {\n    Select: (self: ItemDetails, ids: (string | { string })?) -> (),\n    GetSelection: (self: ItemDetails) -> { string },\n    Get: (self: ItemDetails) -> DetailItem?,\n    GetState: (self: ItemDetails) -> string,\n    ApplyEdits: (self: ItemDetails) -> (boolean, string?),\n    DiscardEdits: (self: ItemDetails) -> boolean,\n    Refresh: (self: ItemDetails, items: { DetailItem }) -> (),\n    Upsert: (self: ItemDetails, item: DetailItem) -> (),\n    SetLoading: (self: ItemDetails, loading: boolean) -> (),\n    Bind: (self: ItemDetails, source: any, options: { getSelection: ((any, any) -> any)? }?) -> ItemDetails,\n    Unbind: (self: ItemDetails) -> (),\n}",
         props = {
             name = "Selection details",
             items = { { id = "example", name = "Example item", description = "Select an item to inspect it." } },
