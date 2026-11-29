@@ -8409,15 +8409,33 @@ function Descriptor.new(tab, properties)
     })
 
     -- Bottom spacing
-    self.window:Create("Frame", {
+    self.spacer = self.window:Create("Frame", {
         BackgroundTransparency = 1,
         BorderSizePixel = 0,
         LayoutOrder = 1,
-        Size = UDim2.fromOffset(0, 8),
+        Size = UDim2.fromOffset(0, if self.window._compactTouch then 2 else 8),
         Parent = self.main,
     })
 
     return self
+end
+
+function Descriptor:_layoutTouchPage()
+    local compact = self.window._compactTouch
+    self.spacer.Size = UDim2.fromOffset(0, if compact then 2 else 8)
+    if not self.helpButton then
+        return
+    end
+
+    -- The label grows for long copy. Keep its help target beside it, out of the control row.
+    self.titleLabel.Size = UDim2.new(1, 0, 0, if compact then 32 else 0)
+    self.helpPadding.PaddingRight = UDim.new(0, if compact then 60 else 0)
+    self.helpButton.Parent = if compact then self.titleLabel else self.main
+    self.helpButton.Size = if compact then UDim2.fromOffset(54, 32) else UDim2.new(1, 0, 0, 44)
+    self.helpButton.AnchorPoint = if compact then Vector2.new(1, 0) else Vector2.zero
+    -- Roblox positions children inside the label's padding. Extend into the reserved right inset.
+    self.helpButton.Position = if compact then UDim2.new(1, 60, 0, 0) else UDim2.new()
+    self.helpButton.TextXAlignment = if compact then Enum.TextXAlignment.Center else Enum.TextXAlignment.Left
 end
 
 return Descriptor
@@ -33166,8 +33184,6 @@ local iconGap = 6
 local pageGap = 12
 -- how far a page drops as it appears
 local pageDrop = 10
--- the tab page's own top padding (see tab.luau), which the row sits under
-local pageTop = 22
 -- room under the last card for the window's bottom fade
 local pagesBottom = 33
 -- room for the first card's outward stroke at the top of the scrolling area
@@ -33218,7 +33234,7 @@ function SubTabs.new(tab)
     tab.tabPage.ScrollingEnabled = false
     tab.tabPage.CanvasPosition = Vector2.zero
 
-    window:Create("UIListLayout", {
+    self.layout = window:Create("UIListLayout", {
         FillDirection = Enum.FillDirection.Vertical,
         HorizontalAlignment = Enum.HorizontalAlignment.Center,
         SortOrder = Enum.SortOrder.LayoutOrder,
@@ -33263,6 +33279,7 @@ function SubTabs.new(tab)
 
         Parent = self.main,
     })
+    self.holder = holder
     self.fade = window:Create("Frame", {
         Name = "TopFade",
         Size = UDim2.new(1, 0, 0, fadeHeight),
@@ -33296,7 +33313,7 @@ function SubTabs.new(tab)
     window:OnThemeChanged(function()
         self:_syncFade(true)
     end)
-    window:Create("UIPadding", {
+    self.pagePadding = window:Create("UIPadding", {
         PaddingTop = UDim.new(0, pagesTop),
         PaddingBottom = UDim.new(0, pagesBottom),
         Parent = self.pageArea,
@@ -33304,19 +33321,41 @@ function SubTabs.new(tab)
 
     -- the whole height the tab page shows, less its top padding
     local function fit()
-        local height = tab.tabPage.AbsoluteWindowSize.Y
-        if height <= 0 then
-            height = tab.tabPage.AbsoluteSize.Y
-        end
-        local scale = if window.contentScale then window.contentScale.Scale else 1
-        -- AbsoluteWindowSize is already scaled; Size offsets are in local UI units.
-        self.main.Size = UDim2.new(1, 0, 0, math.max(height / math.max(scale, 0.01) - pageTop, pillHeight + pageGap))
+        self:_fit()
     end
     window:Connect(tab.tabPage:GetPropertyChangedSignal("AbsoluteWindowSize"), fit)
     window:Connect(tab.tabPage:GetPropertyChangedSignal("AbsoluteSize"), fit)
-    fit()
+    if window.contentScale then
+        window:ConnectFor(self, window.contentScale:GetPropertyChangedSignal("Scale"), function()
+            self:_fit()
+            self:_syncCanvas()
+        end)
+    end
+    self:_layoutTouchPage()
 
     return self
+end
+
+function SubTabs:_fit()
+    local page = self.tab.tabPage
+    local height = if page.AbsoluteWindowSize.Y > 0 then page.AbsoluteWindowSize.Y else page.AbsoluteSize.Y
+    local scale = if self.window.contentScale then self.window.contentScale.Scale else 1
+    local top = self.tab.tabPagePadding.PaddingTop.Offset
+    local header = pillHeight + self.layout.Padding.Offset
+    self.main.Size = UDim2.new(1, 0, 0, math.max(height / math.max(scale, 0.01) - top, header))
+end
+
+function SubTabs:_layoutTouchPage()
+    local compact = self.window._compactTouch
+    local gap = if compact then 5 else pageGap
+    self.layout.Padding = UDim.new(0, gap)
+    self.holder.Size = UDim2.new(1, 0, 1, -(pillHeight + gap))
+    self.fade.Size = UDim2.new(1, 0, 0, if compact then 7 else fadeHeight)
+    self.pagePadding.PaddingBottom = UDim.new(0, if compact then 12 else pagesBottom)
+    self.pageArea.ScrollBarThickness = if compact then 3 else 0
+    self.pageArea.ScrollBarImageTransparency = if compact then 0.45 else 0
+    self:_fit()
+    self:_syncCanvas()
 end
 
 function SubTabs:_paint(page, stateName, animate)
@@ -33638,7 +33677,8 @@ function SubTabs:_syncCanvas()
     local page = self.selected
     local height = if page then page.frame.AbsoluteSize.Y else 0
     local scale = if self.window.contentScale then self.window.contentScale.Scale else 1
-    self.pageArea.CanvasSize = UDim2.fromOffset(0, height / math.max(scale, 0.01) + pagesTop + pagesBottom)
+    self.pageArea.CanvasSize =
+        UDim2.fromOffset(0, height / math.max(scale, 0.01) + pagesTop + self.pagePadding.PaddingBottom.Offset)
 end
 
 function SubTabs:GetSelected(): string?
@@ -33783,7 +33823,7 @@ function Tab.new(window, properties)
     end)
 
     self.tabPageLayout = self.window:Create("UIListLayout", {
-        Padding = UDim.new(0, 6),
+        Padding = UDim.new(0, self.window:GetDensityMetrics().spacing),
         FillDirection = Enum.FillDirection.Vertical,
         VerticalAlignment = Enum.VerticalAlignment.Top,
         HorizontalAlignment = Enum.HorizontalAlignment.Center,
@@ -33792,7 +33832,7 @@ function Tab.new(window, properties)
         Parent = self.tabPage,
     })
 
-    self.window:Create("UIPadding", {
+    self.tabPagePadding = self.window:Create("UIPadding", {
         -- Devlog 7: the gap under the tab dock read as glued to it (13px measured live) -
         -- widened so the first section/element always gets real breathing room below the dock.
         PaddingTop = UDim.new(0, 22),
@@ -33800,6 +33840,7 @@ function Tab.new(window, properties)
 
         Parent = self.tabPage,
     })
+    self:_layoutTouchPage()
 
     if not self.neglectSelector then
         table.insert(
@@ -34301,10 +34342,23 @@ end
 -- elements/sections.
 -- Sub tabs: a row of pills at the top of the tab, each a page of its own (see subtabs.luau).
 -- The first call builds the row where it is made; returns the page, which takes any CreateX.
+function Tab:_layoutTouchPage()
+    local compact = self.window._compactTouch
+    local hasSubTabs = self._subTabs ~= nil
+    self.tabPagePadding.PaddingTop = UDim.new(0, if compact then 8 else 22)
+    self.tabPagePadding.PaddingBottom = UDim.new(0, if compact then (if hasSubTabs then 0 else 12) else 33)
+    self.tabPage.ScrollBarThickness = if compact and not hasSubTabs then 3 else 0
+    self.tabPage.ScrollBarImageTransparency = if compact then 0.45 else 0
+    if self._subTabs then
+        self._subTabs:_layoutTouchPage()
+    end
+end
+
 function Tab:CreateSubTab(properties)
     functions.validateProperties("SubTab", properties)
     if not self._subTabs then
         self._subTabs = self:_register(require(script.Parent.subtabs).new(self))
+        self:_layoutTouchPage()
     end
     return self._subTabs:Create(properties)
 end
@@ -41257,6 +41311,7 @@ function Window.new(properties)
         -- too) - defaults to whatever the dev set, the player can still flip it off from there
         loadingAnimationEnabled = if self.loading then self.loading.enabled else false,
         uiScale = 100, -- percent; self.contentScale.Scale = uiScale / 100
+        mobileUiScale = 90,
         tourSeen = false, -- flips true once the guided tour (if the dev configured one) has
         -- played through or been skipped - see _firstShow's own tour block
         -- customWindowSize starts absent (nil): no saved drag yet, so sizing still comes from
@@ -42258,7 +42313,10 @@ end
 
 function Window:_initExperience(properties)
     local saved = self.settings.densityByWindow or {}
-    self:SetDensity(properties.density or saved[self.name] or "normal", false)
+    self:SetDensity(
+        properties.density or saved[self.name] or (if self._compactTouch then "compact" else "normal"),
+        false
+    )
     local densityPicker = self.rfSettings:CreateDropdown({
         name = "Control density",
         options = { "compact", "normal", "touch" },
@@ -48065,6 +48123,15 @@ end
 function Window:_layoutTouchChrome()
     local compact = self._compactTouch
     self.topbar.Size = UDim2.new(1, 0, 0, if compact then 52 else 66)
+    self.bottomFade.Size = if compact then UDim2.new(1, 0, 0, 18) else UDim2.new(1, 0, -0.093, 100)
+    for _, tab in self.tabs do
+        tab:_layoutTouchPage()
+    end
+    for control in self._experienceControls or {} do
+        if not control._removed and control.descriptor and control.descriptor._layoutTouchPage then
+            control.descriptor:_layoutTouchPage()
+        end
+    end
     if self.tabsMode == "Sidebar" then
         local inset = if compact then 6 else 17
         self.tabListPadding.PaddingTop = UDim.new(0, inset)
@@ -48109,6 +48176,9 @@ function Window:_applyWindowSize()
     if modeChanged then
         self:_layoutTouchChrome()
         self:_applyContentScale()
+        if self._uiScaleSlider then
+            self._uiScaleSlider:Set(self:_contentScalePercent(), true)
+        end
     end
     local size = fitWindowSize(self.customSize, compact)
     local changed = modeChanged or size ~= self.size
@@ -48131,9 +48201,12 @@ function Window:_applyWindowSize()
     self:_syncDragBar()
 end
 
+function Window:_contentScalePercent()
+    return if self._compactTouch then self.settings.mobileUiScale or 90 else self.settings.uiScale
+end
+
 function Window:_applyContentScale()
-    local percent = self.settings.uiScale
-    self.contentScale.Scale = (if self._compactTouch then math.max(100, percent) else percent) / 100
+    self.contentScale.Scale = self:_contentScalePercent() / 100
     self:_layoutContentViewport()
 end
 
@@ -48652,15 +48725,18 @@ function Window:_buildSettingsUI()
         end,
     })
 
-    -- Compact touch layout keeps the effective scale at 100% or higher.
-    self.rfSettings:CreateSlider({
+    self._uiScaleSlider = self.rfSettings:CreateSlider({
         name = "UI Scale",
         icon = "lucide:scale",
-        range = { if self._compactTouch then 100 else 85, 115 },
-        value = if self._compactTouch then math.max(100, self.settings.uiScale) else self.settings.uiScale,
+        range = { 85, 115 },
+        value = self:_contentScalePercent(),
         suffix = "%",
         callback = function(value)
-            self.settings.uiScale = value
+            if self._compactTouch then
+                self.settings.mobileUiScale = value
+            else
+                self.settings.uiScale = value
+            end
             self:_applyContentScale()
             self:SaveSettings()
         end,
@@ -49303,7 +49379,7 @@ function Window:_installTouchHelp(control)
         return
     end
     control._helpInstalled = true
-    if not self:IsMobile() then
+    if not self:IsMobile() and not self._compactTouch then
         return
     end
     -- Descriptive help is a separate target, outside the control's tap/drag area.
@@ -49328,6 +49404,9 @@ function Window:_installTouchHelp(control)
         self:ShowControlHelp(control)
     end)
     control.helpButton = button
+    descriptor.helpButton = button
+    descriptor.helpPadding = self:Create("UIPadding", { Parent = descriptor.titleLabel })
+    descriptor:_layoutTouchPage()
 end
 
 function Window:GetDiagnostics()
@@ -59703,6 +59782,7 @@ type SettingsWindow = {
         haptics: boolean,
         soundEffects: boolean,
         uiScale: number,
+        mobileUiScale: number?,
         densityByWindow: { [string]: string }?,
         favoritesByWindow: { [string]: { [string]: boolean } }?,
         customThemesByWindow: { [string]: { [string]: string } }?,
@@ -59731,6 +59811,7 @@ type DecodedSettings = {
     haptics: unknown?,
     soundEffects: unknown?,
     uiScale: unknown?,
+    mobileUiScale: unknown?,
     densityByWindow: unknown?,
     favoritesByWindow: unknown?,
     customThemesByWindow: unknown?,
@@ -59783,6 +59864,7 @@ function persistenceSettings.saveSettings(window: SettingsWindow): boolean
         haptics = window.settings.haptics,
         soundEffects = window.settings.soundEffects,
         uiScale = window.settings.uiScale,
+        mobileUiScale = window.settings.mobileUiScale,
         densityByWindow = window.settings.densityByWindow,
         favoritesByWindow = window.settings.favoritesByWindow,
         customThemesByWindow = window.settings.customThemesByWindow,
@@ -59935,6 +60017,9 @@ function persistenceSettings.loadSettings(window: SettingsWindow): boolean
     end
     if type(settings.uiScale) == "number" then
         window.settings.uiScale = math.clamp(settings.uiScale, 85, 115)
+    end
+    if type(settings.mobileUiScale) == "number" and settings.mobileUiScale == settings.mobileUiScale then
+        window.settings.mobileUiScale = math.clamp(settings.mobileUiScale, 85, 115)
     end
 
     if type(settings.tourSeen) == "boolean" then
@@ -61189,7 +61274,11 @@ function windowSizing.fit(viewport: Vector2?, target: Vector2?, compactTouch: bo
             local fitted = windowSizing.clampUserSize(viewport, target, true)
             return UDim2.fromOffset(fitted.X, fitted.Y)
         end
-        return UDim2.fromOffset(width, height)
+        local landscape = viewport.X >= viewport.Y
+        return UDim2.fromOffset(
+            math.min(width, math.floor(viewport.X * (if landscape then 0.85 else 0.92))),
+            math.min(height, math.floor(viewport.Y * (if landscape then 0.74 else 0.72)))
+        )
     end
 
     local availableX = math.min(viewport.X * maxOccupancyX, viewport.X - marginFloorX)
