@@ -26911,7 +26911,7 @@ function Resize.new(window)
 
     local function applyResize(mouseLocation: Vector2, dt: number)
         local delta = mouseLocation - dragStartMouse
-        local clamped = windowSizing.clampUserSize(currentViewport(), dragStartSize + delta)
+        local clamped = windowSizing.clampUserSize(currentViewport(), dragStartSize + delta, self.window._compactTouch)
         local consumed = clamped - dragStartSize -- how much of the drag survived clamping
 
         local newCentrePositionSpace = dragStartCentreAbs + consumed / 2 + insetOffset()
@@ -27032,7 +27032,7 @@ function Resize.new(window)
     -- drag. Tweens main and the drag bar together (same shape as the "Reset Window Position"
     -- settings button) so the bar doesn't lag a frame behind and read as detached mid-tween.
     function self:_snapToDefault()
-        local target = windowSizing.fit(currentViewport(), self.window.defaultSize)
+        local target = windowSizing.fit(currentViewport(), self.window.defaultSize, self.window._compactTouch)
 
         local centreAbs = self.window.main.AbsolutePosition
             + self.window.main.AbsoluteSize * self.window.main.AnchorPoint
@@ -27952,17 +27952,56 @@ end
 -- neglected tabs aren't pages you search). Sections are headers, so skip them.
 -- The field awake (searching) or at rest: wider or back to its width, the edge and the glyph in
 -- the accent or back to the quiet stroke.
+function search.layoutHeader(window)
+    if not window.searchField then
+        return
+    end
+    window.searchInput.Visible = window._searchFieldShown == true
+        and (not window._compactTouch or window._searching == true)
+    if not window._compactTouch then
+        window.topContainer.Visible = true
+        window.topContainer.Size = UDim2.fromOffset(300, 24)
+        local width = if window._searching then fieldOpenWidth else fieldWidth
+        window.searchField.Size =
+            UDim2.fromOffset(math.min(width, math.max(80, window.main.AbsoluteSize.X - 240)), slotHeight)
+        return
+    end
+
+    local controls = 0
+    for _, child in window.actionContainer:GetChildren() do
+        if child ~= window.searchField and child:IsA("GuiObject") and child.Visible then
+            controls += child.Size.X.Offset + 6
+        end
+    end
+    local windowWidth = window.main.Size.X.Offset
+    if windowWidth <= 0 then
+        windowWidth = window.size.X.Offset
+    end
+    local room = math.max(32, windowWidth - (window._headerLeft or 12) - controls - 16)
+    local width = if window._searching then math.min(room, fieldOpenWidth) else 32
+    window.searchField.Size = UDim2.fromOffset(width, slotHeight)
+    window.topContainer.Size = UDim2.fromOffset(math.max(0, room - width), 24)
+    window.topContainer.Visible = not window._searching
+end
+
 local function setPillShown(window, shown, info)
     local theme = window.theme
     local tweenService = variables.tweenService
-    tweenService
-        :Create(window.searchField, info or focusInfo, {
-            Size = UDim2.fromOffset(
-                math.min(if shown then fieldOpenWidth else fieldWidth, math.max(80, window.main.AbsoluteSize.X - 240)),
-                slotHeight
-            ),
-        })
-        :Play()
+    if window._compactTouch then
+        search.layoutHeader(window)
+    else
+        tweenService
+            :Create(window.searchField, info or focusInfo, {
+                Size = UDim2.fromOffset(
+                    math.min(
+                        if shown then fieldOpenWidth else fieldWidth,
+                        math.max(80, window.main.AbsoluteSize.X - 240)
+                    ),
+                    slotHeight
+                ),
+            })
+            :Play()
+    end
     if window._searchFieldShown == false then
         return -- the window is hidden: nothing to light
     end
@@ -28274,7 +28313,7 @@ function search.setShown(window, shown: boolean, info: TweenInfo?)
             ImageTransparency = if not shown then 1 elseif window._searching then 0 else 0.5,
         })
         :Play()
-    window.searchInput.Visible = shown
+    window.searchInput.Visible = shown and (not window._compactTouch or window._searching == true)
 end
 
 -- Kept for callers from before the field moved into the header: there is nothing beside the rail
@@ -28401,13 +28440,12 @@ function search._buildField(window)
     }, { BackgroundColor3 = "StatBackground" })
     window.searchField = slot
     window:Connect(window.main:GetPropertyChangedSignal("AbsoluteSize"), function()
-        slot.Size = UDim2.fromOffset(
-            math.min(
-                if window._searching then fieldOpenWidth else fieldWidth,
-                math.max(80, window.main.AbsoluteSize.X - 240)
-            ),
-            slotHeight
-        )
+        search.layoutHeader(window)
+    end)
+    window:Connect(window.actionsListLayout:GetPropertyChangedSignal("AbsoluteContentSize"), function()
+        if window._compactTouch then
+            search.layoutHeader(window)
+        end
     end)
     window.searchPill = field
     window:Create("UICorner", { CornerRadius = UDim.new(0, 7), Parent = field })
@@ -34541,6 +34579,15 @@ end
 -- A tile in the Rail: the icon over the name, centred, in a rounded square the rail's width (the
 -- Airflow hub's tabs). The selected tile's icon takes the accent, with a soft glow of its colour.
 local tileWidth, tileHeight = 84, 66
+
+function tabSelector.layoutTile(tab)
+    local compact = tab.window._compactTouch
+    tab.topbarItem.Size = if compact then UDim2.fromOffset(66, 48) else UDim2.fromOffset(tileWidth, tileHeight)
+    tab.topbarItemLayout.Padding = UDim.new(0, if compact then 2 else 5)
+    if tab.topbarItemTitle then
+        tab.topbarItemTitle.TextSize = if compact then 12 else 13
+    end
+end
 local function buildTile(tab)
     local window = tab.window
     tab.topbarIsTile = true
@@ -40379,16 +40426,8 @@ function Window.new(properties)
         })
     end
 
-    -- UI Scale setting: parented to self.elements specifically, not self.main - main itself
-    -- (and everything measured directly off it: resize.luau's corner math, drag.luau's own
-    -- follow target, _clampedPosition, _syncDragBar) stays completely unscaled, so none of that
-    -- carefully-tuned physics has to become scale-aware. Only the tab content visually grows/
-    -- shrinks. Deliberately NOT giving self.main its own ClipsDescendants to cap an oversized
-    -- scale at the window's edge - the resize grip depends on main staying unclipped to straddle
-    -- the corner (see resize.luau's own header comment: "main has no ClipsDescendants, so a
-    -- child is free to render past its edge"), and clipping main would cut that grip in half.
-    -- The slider's own range (see the Settings toggle below) is kept modest specifically so this
-    -- never needs testing at a scale extreme enough for the overflow to matter in practice.
+    -- Scale the controls while _layoutContentViewport compensates the pane size.
+    -- The window chrome and drag/resize geometry stay in screen units.
     self.contentScale = self:Create("UIScale", {
         Scale = 1,
         Parent = self.elements,
@@ -40557,7 +40596,7 @@ function Window.new(properties)
         Parent = self.tabList,
     })
 
-    self:Create("UIPadding", {
+    self.tabListPadding = self:Create("UIPadding", {
         -- Sidebar: no horizontal padding here at all - each row already insets itself by
         -- rowInset*2 in tabSelector.luau's own buildRow (matching upstream Rayfield Gen2 1.2
         -- exactly), so padding here too was a double inset, live-reported as a huge dead gap
@@ -40854,7 +40893,7 @@ function Window.new(properties)
     if self.inboxConfig ~= false then
         self.inbox = require(script.Parent.inbox).new(self, self.inboxConfig)
     end
-    self.contentScale.Scale = self.settings.uiScale / 100
+    self:_applyContentScale()
 
     -- Devlog 8 corner grip: a size saved from a previous session becomes the new basis for every
     -- size decision from here on (the reveal target, _applyWindowSize's own viewport refit) -
@@ -40892,6 +40931,10 @@ function Window.new(properties)
     self:_bindKeybind()
     self:_bindMouseOverride()
     self:_bindTopbarDrag()
+    self:_applyWindowSize()
+    self:Connect(self.contentScale:GetPropertyChangedSignal("Scale"), function()
+        self:_layoutContentViewport()
+    end)
     self:_watchViewport()
     self:_buildSettingsUI()
 
@@ -41027,9 +41070,9 @@ core.viewportReconcileInterval = 2
 
 -- The size the current screen calls for. Everything downstream (the reveal target, drag
 -- clamp, collapse) reads self.size, so it all inherits whatever this returns.
-function core.fitWindowSize(customSize: Vector2?): UDim2
+function core.fitWindowSize(customSize: Vector2?, compactTouch: boolean?): UDim2
     local camera = variables.workspace.CurrentCamera
-    return windowSizing.fit(camera and camera.ViewportSize, customSize)
+    return windowSizing.fit(camera and camera.ViewportSize, customSize, compactTouch)
 end
 
 -- WindowProps.size: a dev-supplied starting size, still screen-fit the same way the built-in
@@ -43750,7 +43793,7 @@ end
 -- Sidebar's leaves room for the profile chip.
 function Window:_tabListSize(withProfile: boolean?): UDim2
     if self.railStyle then
-        return UDim2.new(1, 0, 1, -(self._railTop + (if withProfile then constants.railFooter else 0)))
+        return UDim2.new(1, 0, 1, -(self._railTop + (if withProfile then self.profileFooterHeight else 0)))
     end
     return UDim2.new(1, 0, 1, if withProfile then -self._tabListFooterReserve else 0)
 end
@@ -43873,17 +43916,31 @@ end
 
 -- The rail's geometry, again whenever the Sidebar would have re-derived its own.
 function Window:_layoutRail()
-    local width = constants.railWidth
+    local compact = self._compactTouch
+    local width = self.sidebarWidth
+    self._railTop = if self.icon then (if compact then 46 else constants.railTop) else (if compact then 6 else 20)
+    self.profileFooterHeight = if compact then 46 else constants.railFooter
     self.tabDock.Position = UDim2.new(0, 0, 0, 0)
     self.tabDock.Size = UDim2.new(0, width, 1, 0)
     self.tabList.Position = UDim2.new(0, 0, 0, self._railTop)
     local showProfile = self.profile ~= nil and (self.settings == nil or self.settings.showProfile ~= false)
     self.tabList.Size = self:_tabListSize(showProfile)
     if self.profile then
-        self.profile.Size = UDim2.fromOffset(width, constants.railFooter)
-        self.profileContainer.Position = UDim2.fromOffset(0, 20)
-        self.profileContainer.Size = UDim2.new(1, 0, 1, -20)
-        self.profileLabels.Visible = true
+        local inset = if compact then 8 else 20
+        self.profile.Size = UDim2.fromOffset(width, self.profileFooterHeight)
+        self.profileContainer.Position = UDim2.fromOffset(0, inset)
+        self.profileContainer.Size = UDim2.new(1, 0, 1, -inset)
+        self.profileAvatar.Size = if compact then UDim2.fromOffset(30, 30) else UDim2.fromOffset(40, 40)
+        self.profileLabels.Visible = not compact
+    end
+    if self.railLogo then
+        self.railLogo.Size = if compact then UDim2.fromOffset(30, 30) else UDim2.fromOffset(46, 46)
+        self.railLogo.Position = UDim2.new(0.5, 0, 0, if compact then 8 else 18)
+    end
+    for _, tab in self.tabs do
+        if tab.topbarIsTile then
+            tabSelector.layoutTile(tab)
+        end
     end
 end
 
@@ -46382,9 +46439,9 @@ end
 -- harmless method to call instead of erroring.
 function Window:_applySidebarWidth(_width: number?)
     if self.railStyle then
-        self.sidebarWidth = self.sidebarFullWidth
-        self.elements.Size = UDim2.new(1, -self.sidebarWidth, 1, -70)
+        self.sidebarWidth = if self._compactTouch then 76 else self.sidebarFullWidth
         self:_layoutRail()
+        self:_layoutContentViewport()
         return
     end
     -- The window's own width is the only input: narrow enough and the rail collapses to icons
@@ -46397,10 +46454,11 @@ function Window:_applySidebarWidth(_width: number?)
     local width = if collapsed then self.sidebarCollapsedWidth else self.sidebarFullWidth
     self.sidebarWidth = width
 
-    self.tabDock.Size = UDim2.new(0, width, 1, -85)
+    self.tabDock.Size = UDim2.new(0, width, 1, if self._compactTouch then -63 else -85)
+    self.tabDock.Position = UDim2.fromOffset(0, if self._compactTouch then 52 else 65)
     -- self.elements is anchored (1,1) now (flush against the window's own right/bottom edges -
     -- see window.luau's own construction comment), so only its Size needs re-deriving here.
-    self.elements.Size = UDim2.new(1, -width, 1, -70)
+    self:_layoutContentViewport()
 
     for _, tab in self.tabs do
         if not tab.neglectSelector then
@@ -47619,13 +47677,66 @@ end
 -- Take the size the current screen calls for. Only a live window is resized on the spot;
 -- hidden, minimised or mid-animation ones just bank the size and pick it up on their next
 -- show, so a rotation cant yank a collapsed pill back open.
+-- Keep the physical viewport fixed while UIScale changes text and control dimensions inside it.
+function Window:_layoutContentViewport()
+    local scale = self.contentScale.Scale
+    local side = if self.tabsMode == "Sidebar" then self.sidebarWidth else 0
+    local chromeHeight = if self.tabsMode == "Sidebar"
+        then (if self._compactTouch then 54 else 70)
+        else (if self._compactTouch then 102 else 134)
+    self.elements.Size = UDim2.new(1 / scale, -math.round(side / scale), 1 / scale, -math.round(chromeHeight / scale))
+end
+
+function Window:_layoutTouchChrome()
+    local compact = self._compactTouch
+    self.topbar.Size = UDim2.new(1, 0, 0, if compact then 52 else 66)
+    if self.tabsMode == "Sidebar" then
+        local inset = if compact then 6 else 17
+        self.tabListPadding.PaddingTop = UDim.new(0, inset)
+        self.tabListPadding.PaddingBottom = UDim.new(0, inset)
+        self.tabList.ScrollBarThickness = if compact then 2 else 0
+        self.tabList.ScrollBarImageTransparency = if compact then 0.4 else 1
+    end
+    if self.tabsMode == "Sidebar" then
+        self:_applySidebarWidth()
+    else
+        self.tabDock.Position = UDim2.fromOffset(16, if compact then 53 else 78)
+        self:_layoutContentViewport()
+    end
+    local left = if self.railStyle
+        then self.sidebarWidth + (if compact then 12 else 20)
+        else (if compact then 12 else 24)
+    self._headerLeft = left
+    self.topContainer.Position = UDim2.new(0, left, 0.5, 0)
+    self.topContainer.ClipsDescendants = compact
+    self.actionContainer.Position = if compact
+        then UDim2.new(1, -8, 0.5, 0)
+        elseif self.subheading then UDim2.new(1, -16, 0, 27)
+        else UDim2.new(1, -16, 0.5, 0)
+    if self.title then
+        self.title.TextSize = if compact then 17 else 21
+    end
+    search.layoutHeader(self)
+end
+
 function Window:_applyWindowSize()
     if self.unloaded then
         return
     end
 
-    local size = fitWindowSize(self.customSize)
-    local changed = size ~= self.size
+    local camera = variables.workspace.CurrentCamera
+    local compact = core.windowSizing.isCompactTouch(
+        camera and camera.ViewportSize,
+        self:IsMobile() or variables.userInputService.TouchEnabled == true
+    )
+    local modeChanged = compact ~= self._compactTouch
+    self._compactTouch = compact
+    if modeChanged then
+        self:_layoutTouchChrome()
+        self:_applyContentScale()
+    end
+    local size = fitWindowSize(self.customSize, compact)
+    local changed = modeChanged or size ~= self.size
     self.size = size
 
     -- a window mid-animation is already tweening toward the old size, so bank the change and
@@ -47643,6 +47754,12 @@ function Window:_applyWindowSize()
     self.main.Size = size
     self:_clampToScreen()
     self:_syncDragBar()
+end
+
+function Window:_applyContentScale()
+    local percent = self.settings.uiScale
+    self.contentScale.Scale = (if self._compactTouch then math.max(100, percent) else percent) / 100
+    self:_layoutContentViewport()
 end
 
 -- Follow the screen. The property signal is the fast path, but CurrentCamera gets swapped
@@ -48160,18 +48277,16 @@ function Window:_buildSettingsUI()
         end,
     })
 
-    -- Kept to 85-115 rather than a wider range on purpose - see self.contentScale's own
-    -- construction comment on why an extreme scale isn't safe to let the content area reach
-    -- (main has no ClipsDescendants, deliberately, for the resize grip's sake).
+    -- Compact touch layout keeps the effective scale at 100% or higher.
     self.rfSettings:CreateSlider({
         name = "UI Scale",
         icon = "lucide:scale",
-        range = { 85, 115 },
-        value = self.settings.uiScale,
+        range = { if self._compactTouch then 100 else 85, 115 },
+        value = if self._compactTouch then math.max(100, self.settings.uiScale) else self.settings.uiScale,
         suffix = "%",
         callback = function(value)
             self.settings.uiScale = value
-            self.contentScale.Scale = value / 100
+            self:_applyContentScale()
             self:SaveSettings()
         end,
     })
@@ -60651,11 +60766,28 @@ end
 -- target: a dev-supplied starting size (WindowProps.size) to fit from instead of the built-in
 -- default - it's still subject to the same screen-occupancy caps and floor below, so a custom
 -- size that's too big for the current screen still shrinks instead of hanging off the edge.
-function windowSizing.fit(viewport: Vector2?, target: Vector2?): UDim2
+function windowSizing.isCompactTouch(viewport: Vector2?, touch: boolean): boolean
+    return touch and viewport ~= nil and math.min(viewport.X, viewport.Y) <= 720
+end
+
+local function touchBounds(viewport: Vector2): (number, number)
+    -- Keep symmetric space for the Roblox top bar and for touching the game around the window.
+    return math.max(1, math.floor(viewport.X - 24)), math.max(1, math.floor(viewport.Y - 80))
+end
+
+function windowSizing.fit(viewport: Vector2?, target: Vector2?, compactTouch: boolean?): UDim2
     local baseSize = target or defaultSize
 
     if not viewport or viewport.X < minPlausibleViewport or viewport.Y < minPlausibleViewport then
         return UDim2.fromOffset(baseSize.X, baseSize.Y)
+    end
+    if compactTouch then
+        local width, height = touchBounds(viewport)
+        if target then
+            local fitted = windowSizing.clampUserSize(viewport, target, true)
+            return UDim2.fromOffset(fitted.X, fitted.Y)
+        end
+        return UDim2.fromOffset(width, height)
     end
 
     local availableX = math.min(viewport.X * maxOccupancyX, viewport.X - marginFloorX)
@@ -60680,13 +60812,18 @@ end
 -- floor, and short-screen fallback) rather than inventing a separate ceiling that could drift out
 -- of sync with it. Unlike `fit`, this never shrinks the window on its own - it just clamps
 -- whatever size the drag produced into the same sane range fit would have chosen from scratch.
-function windowSizing.clampUserSize(viewport: Vector2?, size: Vector2): Vector2
+function windowSizing.clampUserSize(viewport: Vector2?, size: Vector2, compactTouch: boolean?): Vector2
     if not viewport or viewport.X < minPlausibleViewport or viewport.Y < minPlausibleViewport then
         return Vector2.new(math.max(size.X, minSize.X), math.max(size.Y, minSize.Y))
     end
 
-    local maxX = math.min(viewport.X * maxOccupancyX, viewport.X - marginFloorX)
-    local maxY = math.min(viewport.Y * maxOccupancyY, viewport.Y - marginFloorY)
+    local maxX, maxY
+    if compactTouch then
+        maxX, maxY = touchBounds(viewport)
+    else
+        maxX = math.min(viewport.X * maxOccupancyX, viewport.X - marginFloorX)
+        maxY = math.min(viewport.Y * maxOccupancyY, viewport.Y - marginFloorY)
+    end
 
     return Vector2.new(
         math.clamp(size.X, math.min(minSize.X, maxX), maxX),
