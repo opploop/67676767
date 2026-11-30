@@ -3392,12 +3392,8 @@ function Collapsible.new(tab, properties)
     -- string) since this isn't Group's own _add dispatch table.
     self._group = require(script.Parent.group).new(self, { direction = "column" })
 
-    self.window:ConnectFor(self, self._group.main:GetPropertyChangedSignal("AbsoluteSize"), function()
-        -- the card follows its content even while closed, so opening never shows a stale height
-        self:_syncCard()
-        if self.expanded then
-            self:_setHeight(self:_contentHeight(), true)
-        end
+    self.window:ConnectFor(self, self._group.layout:GetPropertyChangedSignal("AbsoluteContentSize"), function()
+        self:_queueContentResize()
     end)
 
     self:_syncCard()
@@ -3418,10 +3414,10 @@ function Collapsible.new(tab, properties)
     return self
 end
 
--- the group's own real height plus the breathing room above/below it (UIPadding doesn't count
--- toward a sibling's AbsoluteSize, so it has to be added back in by hand here)
 function Collapsible:_cardHeight()
-    return self._group.main.AbsoluteSize.Y + contentPadTop + contentPadBottom
+    local scale = self.window.contentScale
+    local height = self._group.layout.AbsoluteContentSize.Y / (if scale then math.max(scale.Scale, 0.01) else 1)
+    return math.ceil(height - 0.001) + contentPadTop + contentPadBottom
 end
 
 -- how tall the clipping wrapper has to be to show everything: with a card that is the gap above
@@ -3441,16 +3437,55 @@ function Collapsible:_syncCard()
     end
 end
 
+function Collapsible:_queueContentResize()
+    if self._contentResizeQueued then
+        return
+    end
+    self._contentResizeQueued = true
+    task.defer(function()
+        self._contentResizeQueued = false
+        if self._removed or self.window.unloaded then
+            return
+        end
+        self:_syncCard()
+        if self.expanded then
+            local height = self:_contentHeight()
+            if height ~= self._targetHeight then
+                self:_setHeight(height, self._heightTween ~= nil)
+            end
+        end
+    end)
+end
+
+function Collapsible:_stopLoop()
+    local wrapperTween, cardTween = self._heightTween, self._cardTween
+    self._heightTween, self._cardTween = nil, nil
+    if wrapperTween then
+        wrapperTween:Cancel()
+        cardTween:Cancel()
+    end
+end
+
 -- Drives contentWrapper's height AND main's own height together (see the comment on self.main's
 -- own Create() call above for why main can't just auto-follow this itself). targetContentHeight
 -- is contentWrapper's own target - main's is headerHeight taller, header + content stacked.
 function Collapsible:_setHeight(targetContentHeight, animate)
+    self:_stopLoop()
+    self._targetHeight = targetContentHeight
     local headerHeight = self.window:GetDensityMetrics().rowHeight
     local contentSize = UDim2.new(1, 0, 0, targetContentHeight)
     local mainSize = UDim2.new(1, -20, 0, headerHeight + targetContentHeight)
     if animate then
-        variables.tweenService:Create(self.contentWrapper, heightInfo, { Size = contentSize }):Play()
-        variables.tweenService:Create(self.main, heightInfo, { Size = mainSize }):Play()
+        local wrapper = variables.tweenService:Create(self.contentWrapper, heightInfo, { Size = contentSize })
+        local card = variables.tweenService:Create(self.main, heightInfo, { Size = mainSize })
+        self._heightTween, self._cardTween = wrapper, card
+        wrapper.Completed:Once(function()
+            if self._heightTween == wrapper then
+                self._heightTween, self._cardTween = nil, nil
+            end
+        end)
+        card:Play()
+        wrapper:Play()
     else
         self.contentWrapper.Size = contentSize
         self.main.Size = mainSize
@@ -3601,6 +3636,7 @@ function Collapsible:SetExpanded(expanded, skipAnimation: boolean?)
     self.value = expanded
     self.window:_persist(self)
 
+    self:_syncCard()
     self:_setHeight(if expanded then self:_contentHeight() else 0, not skipAnimation)
     local glyph = if expanded then "lucide:minus" else "lucide:plus"
     self.chevronGlyph = glyph
@@ -11262,6 +11298,7 @@ function ESPPreview:_buildViewport(parent)
         Size = UDim2.fromScale(1, 1),
         BackgroundTransparency = 1,
         ImageTransparency = 1,
+        Visible = false,
         Ambient = Color3.fromRGB(185, 185, 190),
         LightColor = Color3.fromRGB(255, 255, 255),
         LightDirection = Vector3.new(-0.35, -0.6, -1),
@@ -12114,6 +12151,7 @@ function ESPPreview:SetCharacter(model: Instance?)
     self:_applyChams()
     self:_syncStudio()
     self._drawDirty = true
+    self:_syncRenderLoop()
     return true
 end
 
@@ -12231,6 +12269,7 @@ function ESPPreview:_setChamFill()
             Name = "ChamFill",
             Size = UDim2.fromScale(1, 1),
             BackgroundTransparency = 1,
+            Visible = false,
             Ambient = Color3.new(1, 1, 1),
             LightColor = outline,
             CurrentCamera = self.camera,
@@ -12275,7 +12314,7 @@ function ESPPreview:_setChamFill()
     end
     self.chamViewport.ImageTransparency = transparency
     self.chamViewport.ImageColor3 = self.options.chamsFillColor or self:_color("chams")
-    self.chamViewport.Visible = self._shown
+    self.chamViewport.Visible = self._stageVisible == true
 end
 
 function ESPPreview:_applyChams()
@@ -12360,20 +12399,65 @@ function ESPPreview:_isVisible()
     return self.main.Parent ~= nil
 end
 
-function ESPPreview:_tick(delta)
+function ESPPreview:_canRenderStage()
     if not self.model or not self:_isVisible() then
-        if self._wasVisible or self._gesture then
-            self._wasVisible = false
-            self:_releaseGesture()
-            self._spin, self._hoverPoint = nil, nil
-            self:_setHover(nil)
-        end
-        return
+        return false
     end
     local size = self.viewport.AbsoluteSize
     if size.X <= 0 or size.Y <= 0 then
+        return false
+    end
+    local upperLeft = self.viewport.AbsolutePosition
+    local lowerRight = upperLeft + size
+    local node = self.viewport.Parent
+    while node do
+        local scroller = node:IsA("ScrollingFrame")
+        if scroller or (node:IsA("GuiObject") and node.ClipsDescendants) then
+            local start = node.AbsolutePosition
+            local last = start + (if scroller then node.AbsoluteWindowSize else node.AbsoluteSize)
+            if lowerRight.X <= start.X or lowerRight.Y <= start.Y or upperLeft.X >= last.X or upperLeft.Y >= last.Y then
+                return false
+            end
+        end
+        node = node.Parent
+    end
+    return true
+end
+
+function ESPPreview:_setStageVisible(shown)
+    if self._stageVisible == shown then
         return
     end
+    self._stageVisible = shown
+    self.viewport.Visible = shown
+    if self.chamViewport then
+        self.chamViewport.Visible = shown and self.options.chams == true and self.chamModel ~= nil
+    end
+    if not shown and self.overlay then
+        self.overlay.Visible = false
+    end
+end
+
+function ESPPreview:_pauseRender()
+    self:_setStageVisible(false)
+    if self._renderConnection then
+        self.window:Disconnect(self._renderConnection)
+        self._renderConnection = nil
+    end
+    if self._wasVisible or self._gesture then
+        self._wasVisible = false
+        self:_releaseGesture()
+        self._spin, self._hoverPoint = nil, nil
+        self:_setHover(nil)
+    end
+end
+
+function ESPPreview:_tick(delta)
+    if not self:_canRenderStage() then
+        self:_pauseRender()
+        return
+    end
+    local size = self.viewport.AbsoluteSize
     local scale = if self.window.contentScale then math.max(self.window.contentScale.Scale, 0.01) else 1
     size /= scale
     local changed = not self._wasVisible or self._drawDirty
@@ -12419,20 +12503,77 @@ function ESPPreview:_tick(delta)
     elseif healthChanged and self._healthBounds then
         self:_drawHealth(table.unpack(self._healthBounds))
     end
+    self:_setStageVisible(true)
+end
+
+function ESPPreview:_syncRenderLoop()
+    if self._removed or self.window.unloaded then
+        return
+    end
+    if not self:_canRenderStage() then
+        self:_pauseRender()
+    elseif not self._renderConnection then
+        -- Prepare the first frame before revealing either viewport.
+        self:_tick(0)
+        if self._previewStepped then
+            self._renderConnection = self.window:Connect(self._previewStepped, function(delta)
+                self:_tick(delta)
+            end)
+        end
+    end
+end
+
+function ESPPreview:_watchStageAncestors()
+    for _, connection in self._stageAncestors or {} do
+        self.window:Disconnect(connection)
+    end
+    self._stageAncestors = {}
+    local node = self.main
+    while node do
+        local property = if node:IsA("GuiObject") then "Visible" elseif node:IsA("ScreenGui") then "Enabled" else nil
+        if property then
+            table.insert(
+                self._stageAncestors,
+                self.window:Connect(node:GetPropertyChangedSignal(property), function()
+                    self:_syncRenderLoop()
+                end)
+            )
+        end
+        node = node.Parent
+    end
+    self:_syncRenderLoop()
 end
 
 function ESPPreview:_startLoop()
-    local stepped = signal(service("RunService"), "RenderStepped")
-    if not stepped then
-        return
+    self._previewStepped = signal(service("RunService"), "RenderStepped")
+    self:_watchStageAncestors()
+    local ancestry = signal(self.main, "AncestryChanged")
+    if ancestry then
+        self.window:ConnectFor(self, ancestry, function()
+            if not self._removed and not self.window.unloaded then
+                self:_watchStageAncestors()
+            end
+        end)
     end
-    self.window:ConnectFor(self, stepped, function(delta)
-        self:_tick(delta)
-    end)
+    for _, property in { "AbsolutePosition", "AbsoluteSize" } do
+        self.window:ConnectFor(self, self.viewport:GetPropertyChangedSignal(property), function()
+            self:_syncRenderLoop()
+        end)
+    end
+    local layout = self.window.elementsLayout
+    if layout then
+        self.window:ConnectFor(self, layout:GetPropertyChangedSignal("CurrentPage"), function()
+            self:_syncRenderLoop()
+        end)
+    end
 end
 
 function ESPPreview:_stopLoop()
-    self:_releaseGesture()
+    self:_pauseRender()
+    for _, connection in self._stageAncestors or {} do
+        self.window:Disconnect(connection)
+    end
+    self._stageAncestors = nil
 end
 
 -- Place one stroke of the box: a line from a to b, over its dark edge.
@@ -12819,11 +12960,8 @@ function ESPPreview:_setShown(shown, animate)
     window:_reveal(self.stageLight, { ImageTransparency = if shown then 0.86 + 0.14 * glass else 1 }, animate)
     window:_reveal(self.floorShadow, { ImageTransparency = if shown then 0.5 + 0.5 * glass else 1 }, animate)
     window:_reveal(self.hint, { TextTransparency = if shown then 0.55 else 1 }, animate)
-    if self.chamViewport then
-        self.chamViewport.Visible = shown and self.chamModel ~= nil
-    end
-    self.overlay.Visible = false
     self._drawDirty = true
+    self:_syncRenderLoop()
 end
 
 -- How see-through the window has been made (Settings > Window transparency): the stage follows
@@ -27096,6 +27234,7 @@ local presentation = require(utility.itemPresentation)
 
 local defaultRowHeight = 38
 local rowGap = 6
+local rowInset = 2
 local sidePadding = 15
 local headerTop = 15
 local headerHeight = 16
@@ -27524,6 +27663,7 @@ function ReorderList:_build()
         CanvasSize = UDim2.fromOffset(0, 0),
         AutomaticCanvasSize = Enum.AutomaticSize.None,
         ScrollBarThickness = 3,
+        VerticalScrollBarInset = Enum.ScrollBarInset.ScrollBar,
         ClipsDescendants = true,
         ScrollingDirection = Enum.ScrollingDirection.Y,
         Name = "Stack",
@@ -27538,7 +27678,7 @@ function ReorderList:_build()
     if self.rich then
         self.dropTarget = window:Create("Frame", {
             Name = "DropTarget",
-            Size = UDim2.new(1, -4, 0, 2),
+            Size = UDim2.new(1, -2 * rowInset, 0, 2),
             BorderSizePixel = 0,
             Visible = false,
             ZIndex = 35,
@@ -27632,8 +27772,8 @@ function ReorderList:_buildRow(entry, index)
 
     row.frame = window:Create("Frame", {
         Name = entry.name,
-        Size = UDim2.new(1, 0, 0, self.rowHeight),
-        Position = UDim2.new(0, 0, 0, (index - 1) * self:_slot()),
+        Size = UDim2.new(1, -2 * rowInset, 0, self.rowHeight),
+        Position = UDim2.fromOffset(rowInset, rowInset + (index - 1) * self:_slot()),
         BackgroundColor3 = Color3.fromRGB(255, 255, 255),
         BorderSizePixel = 0,
 
@@ -27885,7 +28025,7 @@ function ReorderList:_layout(skip, instant)
             row.badgeLabel.Text = tostring(index)
         end
         if row ~= skip then
-            local goal = UDim2.new(0, 0, 0, (index - 1) * slot)
+            local goal = UDim2.fromOffset(rowInset, rowInset + (index - 1) * slot)
             if instant then
                 row.frame.Position = goal
             else
@@ -27902,11 +28042,11 @@ function ReorderList:_syncHeight()
     local stackHeight = if placeholders
         then self.skeleton.height
         elseif count == 0 then emptyHeight
-        else count * self.rowHeight + (count - 1) * (self:_slot() - self.rowHeight)
+        else (count - 1) * self:_slot() + self.rowHeight + 2 * rowInset
 
     self._stackHeight = stackHeight
     local height = if self.maxHeight
-        then math.min(stackHeight, math.max(self.maxHeight, self.rowHeight))
+        then math.min(stackHeight, math.max(self.maxHeight, self.rowHeight + 2 * rowInset))
         else stackHeight
     self.stack.Size = UDim2.new(1, -(sidePadding * 2), 0, height)
     self.stack.CanvasSize = UDim2.fromOffset(0, stackHeight)
@@ -27973,7 +28113,7 @@ function ReorderList:_showDropTarget(index)
     end
     self.dropTarget.Visible = index ~= nil and self._shown ~= false and not self.window.hidden
     if index then
-        self.dropTarget.Position = UDim2.fromOffset(2, (index - 1) * self:_slot() + 1)
+        self.dropTarget.Position = UDim2.fromOffset(rowInset, rowInset + (index - 1) * self:_slot() + 1)
         self.dropLabel.Text = "Move to #" .. tostring(index)
     end
 end
@@ -28041,11 +28181,12 @@ function ReorderList:_follow(dt)
     self:_autoScroll(self:_pointerY(), dt or 1 / 60, scale)
     local top = (self:_pointerY() - self._grabOffset - self.stack.AbsolutePosition.Y) / scale
         + self.stack.CanvasPosition.Y
+        - rowInset
     top = math.clamp(top, 0, math.max((count - 1) * slot, 0))
 
     -- written, never tweened: a tween here trails the cursor by its own duration, which reads as
     -- the row being on a rubber band
-    row.frame.Position = UDim2.new(0, 0, 0, top)
+    row.frame.Position = UDim2.fromOffset(rowInset, rowInset + top)
 
     local target = math.clamp(math.floor(top / slot + 0.5) + 1, 1, count)
     self:_showDropTarget(target)
@@ -31182,6 +31323,10 @@ SkinPreview.__index = SkinPreview
 
 local inset = 8
 local target = 44
+local modeWidth = 46
+local modeHeight = 28
+local arrowSize = 32
+local chromeInfo = TweenInfo.new(0.16, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
 
 local function isModel(source)
     return typeof(source) == "Instance" and (source:IsA("Model") or source:IsA("Tool") or source:IsA("BasePart"))
@@ -31410,29 +31555,9 @@ function SkinPreview:_build()
     })
     self.emptyLabel = label(stage, "", UDim2.new(), UDim2.fromScale(1, 1))
     self.emptyLabel.TextTransparency = 0.35
-    local function button(parent, text, position, action)
-        local control = w:Create("TextButton", {
-            Text = text,
-            TextSize = 13,
-            Selectable = false,
-            BorderSizePixel = 0,
-            BackgroundTransparency = 0.55,
-            Size = UDim2.fromOffset(target, target),
-            Position = position,
-            Parent = parent,
-        }, { BackgroundColor3 = "StatBackground", TextColor3 = "ContentColor", FontFace = "TitleFont" })
-        w:Create("UICorner", { CornerRadius = UDim.new(0, 7), Parent = control })
-        w:ConnectFor(self, control.Activated, action)
-        return control
-    end
-    self.modeButtons = {}
     if self.showModeSwitch then
-        self.title.Size = UDim2.new(1, -104, 0, target)
-        for index, mode in { "3D", "IMG" } do
-            self.modeButtons[mode] = button(self.main, mode, UDim2.new(1, -6 - (3 - index) * target, 0, 0), function()
-                self:SetMode(mode)
-            end)
-        end
+        self.title.Size = UDim2.new(1, -2 * modeWidth - 28, 0, target)
+        self:_buildModeSwitch()
     end
     self.picker = w:Create("Frame", {
         BackgroundTransparency = 1,
@@ -31441,30 +31566,149 @@ function SkinPreview:_build()
         Parent = self.main,
     })
     self.itemLabel = label(self.picker, "", UDim2.fromOffset(target, 0), UDim2.new(1, -2 * target, 1, 0))
-    button(self.picker, "‹", UDim2.new(), function()
-        self:_stepItem(-1)
-    end)
-    button(self.picker, "›", UDim2.new(1, -target, 0, 0), function()
-        self:_stepItem(1)
+    self:_buildArrow(-1)
+    self:_buildArrow(1)
+end
+
+function SkinPreview:_buildModeSwitch()
+    local w = self.window
+    local host = w:Create("Frame", {
+        Name = "ModeSwitch",
+        Size = UDim2.fromOffset(2 * modeWidth, target),
+        Position = UDim2.new(1, -2 * modeWidth - inset, 0, 0),
+        BackgroundTransparency = 1,
+        Parent = self.main,
+    })
+    local rail = w:Create("Frame", {
+        Name = "Rail",
+        Size = UDim2.new(1, 0, 0, modeHeight),
+        Position = UDim2.fromOffset(0, (target - modeHeight) * 0.5),
+        BorderSizePixel = 0,
+        Parent = host,
+    }, { BackgroundColor3 = "StatBackground" })
+    w:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = rail })
+    w:Create("UIStroke", {
+        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+        Thickness = 1,
+        Transparency = 0.25,
+        Parent = rail,
+    }, { Color = "ElementStroke" })
+    self.modeThumb = w:Create("Frame", {
+        Name = "SelectedMode",
+        Size = UDim2.fromOffset(modeWidth - 6, modeHeight - 6),
+        BorderSizePixel = 0,
+        BackgroundTransparency = 0.82,
+        Parent = rail,
+    }, { BackgroundColor3 = "FieldGlow" })
+    w:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = self.modeThumb })
+    self.modeButtons, self.modeHover = {}, {}
+    for index, mode in { "3D", "IMG" } do
+        local button = w:Create("TextButton", {
+            Name = mode,
+            Text = mode,
+            TextSize = 12,
+            AutoButtonColor = false,
+            Selectable = false,
+            BackgroundTransparency = 1,
+            Size = UDim2.fromOffset(modeWidth, target),
+            Position = UDim2.fromOffset((index - 1) * modeWidth, 0),
+            ZIndex = 2,
+            Parent = host,
+        }, { TextColor3 = "ContentColor", FontFace = "TitleFont" })
+        self.modeButtons[mode] = button
+        w:ConnectFor(self, button.Activated, function()
+            self:SetMode(mode)
+        end)
+        w:ConnectFor(self, button.MouseEnter, function()
+            if w:_interactive() then
+                self.modeHover[mode] = true
+                self:_paintModeLabel(mode, true)
+            end
+        end)
+        w:ConnectFor(self, button.MouseLeave, function()
+            self.modeHover[mode] = nil
+            self:_paintModeLabel(mode, self._shown)
+        end)
+    end
+end
+
+function SkinPreview:_paintModeLabel(mode, animate)
+    self.window:_reveal(
+        self.modeButtons[mode],
+        { TextTransparency = if self.mode == mode or self.modeHover[mode] then 0 else 0.28 },
+        animate,
+        chromeInfo
+    )
+end
+
+function SkinPreview:_syncModeSwitch()
+    if not self.modeThumb or self.mode == self.displayedMode then
+        return
+    end
+    local animate = self._shown and self.displayedMode ~= nil
+    self.displayedMode = self.mode
+    local left = if self.mode == "3D" then 0 else modeWidth
+    self.window:_reveal(self.modeThumb, { Position = UDim2.fromOffset(left + 3, 3) }, animate, chromeInfo)
+    for mode in self.modeButtons do
+        self:_paintModeLabel(mode, animate)
+    end
+end
+
+function SkinPreview:_buildArrow(step)
+    local w = self.window
+    local hit = w:Create("TextButton", {
+        Name = if step < 0 then "PreviousSkin" else "NextSkin",
+        Text = "",
+        AutoButtonColor = false,
+        Selectable = false,
+        Size = UDim2.fromOffset(target, target),
+        Position = if step < 0 then UDim2.new() else UDim2.new(1, -target, 0, 0),
+        BackgroundTransparency = 1,
+        Parent = self.picker,
+    })
+    local face = w:Create("Frame", {
+        Name = "Face",
+        Size = UDim2.fromOffset(arrowSize, arrowSize),
+        Position = UDim2.fromScale(0.5, 0.5),
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        BorderSizePixel = 0,
+        Parent = hit,
+    }, { BackgroundColor3 = "StatBackground" })
+    w:Create("UICorner", { CornerRadius = UDim.new(0, 9), Parent = face })
+    local stroke = w:Create("UIStroke", {
+        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+        Thickness = 1,
+        Parent = face,
+    }, { Color = "ElementStroke", Transparency = "ElementStrokeTransparency" })
+    local cover = w:CreateHoverOverlay(face)
+    local glyph = w:Create("TextLabel", {
+        Text = if step < 0 then "‹" else "›",
+        TextSize = 25,
+        Size = UDim2.fromScale(1, 1),
+        BackgroundTransparency = 1,
+        ZIndex = 2,
+        Parent = face,
+    }, { TextColor3 = "ContentColor", FontFace = "TitleFont" })
+    w:_wireElementHover({ main = hit, interact = hit, stroke = stroke, title = glyph, hoverOverlay = cover }, self)
+    w:ConnectFor(self, hit.Activated, function()
+        self:_stepItem(step)
     end)
 end
 
 function SkinPreview:_syncChrome()
     local is3D = self.mode == "3D"
-    self.viewport.Visible = is3D
     self.image.Visible = not is3D
     self.drag.Visible = is3D and self.model ~= nil
     self.emptyLabel.Text = if is3D and not self.model
         then "No model"
         elseif not is3D and self.image.Image == "" then "No image"
         else ""
-    for mode, button in self.modeButtons do
-        button.BackgroundTransparency = if mode == self.mode then 0.05 else 0.75
-    end
+    self:_syncModeSwitch()
     local entry = self.items[self.index]
     self.picker.Visible = entry ~= nil
     self.itemLabel.Text = if entry then ("%s  ·  %d / %d"):format(entry.item.name, self.index, #self.items) else ""
     self.main.Size = UDim2.new(1, -20, 0, self.height + target + inset + (if entry then target + 4 else 0))
+    self:_syncRenderLoop()
 end
 
 function SkinPreview:_mount(model)
@@ -31715,14 +31959,12 @@ function SkinPreview:_stepItem(step)
     end
 end
 
-function SkinPreview:_tick(delta)
-    if self.mode == "3D" then
-        ESPPreview._tick(self, delta)
-    end
+function SkinPreview:_canRenderStage()
+    return self.mode == "3D" and ESPPreview._canRenderStage(self)
 end
 
 function SkinPreview:_stopLoop()
-    self:_releaseGesture()
+    ESPPreview._stopLoop(self)
     self.baseModel, self.model, self._appearance = nil, nil, nil
     self.items, self.byName = {}, {}
 end
@@ -31741,6 +31983,7 @@ function SkinPreview:_setShown(shown, animate)
         self._spin, self._lastTap = nil, nil
     end
     self.viewport.ImageTransparency = if shown then self:_glass() * 0.6 else 1
+    self:_syncRenderLoop()
 end
 
 function SkinPreview:_refreshTheme()
@@ -35786,6 +36029,7 @@ function Tab.new(window, properties)
 
         Parent = self.window.elements,
     })
+    self.window:_trackTabPage(self)
 
     -- the top fade follows how far the page on screen has scrolled
     self.window:Connect(self.tabPage:GetPropertyChangedSignal("CanvasPosition"), function()
@@ -42857,6 +43101,11 @@ function Window.new(properties)
 
         Parent = self.elements,
     })
+    self._culledPages = setmetatable({}, { __mode = "k" })
+    self._culledChildren = setmetatable({}, { __mode = "kv" })
+    self:Connect(self.elementsLayout.Stopped, function(page)
+        self:_finishPageTransition(page)
+    end)
 
     -- Tabs Preparation - each tab builds its own row/pill (see tabSelector.luau) and owns its own
     -- selected/hover/unselected background, ported from upstream Rayfield Gen2 1.2. Sidebar mode:
@@ -45286,13 +45535,104 @@ function Window:RegisterFlag(flag: string, initial: unknown, onChanged: ((unknow
     return control
 end
 
--- Jump to a tab by handle, name, or its page instance. No-ops on an unknown tab rather
--- than handing JumpTo something it cant resolve.
--- Move the page view only. Tab:Select owns the selection state and the pill, and calls this
--- for the scroll; nothing else should jump pages without going through it.
+function Window:_setPageChildVisible(child, visible)
+    local page = child.Parent
+    local culled = self._culledPages and page and self._culledPages[page]
+    self._culledChildren[child] = if culled and visible then page else nil
+    child.Visible = visible and not culled
+end
+
+function Window:_cullPageChild(page, child)
+    if child.Parent == page and child:IsA("GuiObject") and child.Visible then
+        self._culledChildren[child] = page
+        child.Visible = false
+    end
+end
+
+function Window:_trackTabPage(tab)
+    local page = tab.tabPage
+    if self._settledPage and self._settledPage ~= page and not self._pageTransition then
+        self._culledPages[page] = page.CanvasPosition
+    end
+    self:ConnectFor(tab, page.ChildAdded, function(child)
+        if not self._culledPages[page] or not child:IsA("GuiObject") then
+            return
+        end
+        -- Let constructors finish assigning properties before recording visibility.
+        task.defer(function()
+            if not self.unloaded and self._culledPages[page] then
+                self:_cullPageChild(page, child)
+            end
+        end)
+    end)
+    self:ConnectFor(tab, page.ChildRemoved, function(child)
+        if self._culledChildren[child] ~= page then
+            return
+        end
+        task.defer(function()
+            if not self.unloaded and child.Parent ~= page and self._culledChildren[child] == page then
+                self._culledChildren[child] = nil
+                if child.Parent then
+                    self:_setPageChildVisible(child, true)
+                end
+            end
+        end)
+    end)
+end
+
+function Window:_restorePageChildren(page)
+    local canvas = self._culledPages[page]
+    if not canvas then
+        return
+    end
+    self._culledPages[page] = nil
+    for _, child in page:GetChildren() do
+        if self._culledChildren[child] == page then
+            self._culledChildren[child] = nil
+            child.Visible = true
+        end
+    end
+    page.CanvasPosition = canvas
+    if page.CanvasPosition ~= canvas then
+        local current = page.CanvasPosition
+        task.defer(function()
+            if not self.unloaded and not self._culledPages[page] and page.Parent and page.CanvasPosition == current then
+                page.CanvasPosition = canvas
+            end
+        end)
+    end
+end
+
+function Window:_finishPageTransition(page)
+    if self.unloaded or self._pageTransition ~= page or not page or page.Parent ~= self.elements then
+        return
+    end
+    self._pageTransition = nil
+    self._settledPage = page
+    for _, tab in self.tabs do
+        local inactive = tab.tabPage
+        if inactive and inactive ~= page and inactive ~= self.searchPage and inactive.Parent == self.elements then
+            self._culledPages[inactive] = self._culledPages[inactive] or inactive.CanvasPosition
+            for _, child in inactive:GetChildren() do
+                self:_cullPageChild(inactive, child)
+            end
+        end
+    end
+end
+
+-- Tab:Select owns the selection and pill; both it and search navigate through this method.
 function Window:_jumpTo(page)
-    if page then
-        self.elementsLayout:JumpTo(page)
+    if not page or page.Parent ~= self.elements or self._pageTransition == page then
+        return
+    end
+    local interrupting = self._pageTransition ~= nil
+    self:_restorePageChildren(page)
+    self._pageTransition = page
+    local layout = self.elementsLayout
+    local alreadyCurrent = not interrupting and layout.CurrentPage == page and self._settledPage == page
+    layout:JumpTo(page)
+    if alreadyCurrent or not layout.Animated or self.hidden then
+        self:_finishPageTransition(page)
     end
 end
 
@@ -45344,7 +45684,6 @@ function Window:Create(className, properties, themeProperties)
             end
         end
     end
-
     table.insert(self.instances, instance)
     return instance
 end
@@ -60741,14 +61080,17 @@ local function moveable<T>(class: T): T
             if visible then
                 self._userHidden = false
                 if self._loadHint and self._dataState then
-                    self._loadHint.main.Visible = not self._embeddedLoadError
-                        and (self._dataState.status == "loading" or self._dataState.status == "error")
+                    self.window:_setPageChildVisible(
+                        self._loadHint.main,
+                        not self._embeddedLoadError
+                            and (self._dataState.status == "loading" or self._dataState.status == "error")
+                    )
                 end
                 if self.main then
-                    self.main.Visible = true
+                    self.window:_setPageChildVisible(self.main, true)
                 end
                 if self.descriptor and self.descriptor.main then
-                    self.descriptor.main.Visible = true
+                    self.window:_setPageChildVisible(self.descriptor.main, true)
                 end
                 if self.window and not self.window.hidden then
                     self:_setShown(true, self.window:_interactive())
@@ -60756,7 +61098,13 @@ local function moveable<T>(class: T): T
             else
                 self._userHidden = true
                 if self._loadHint then
-                    self._loadHint.main.Visible = false
+                    self.window:_setPageChildVisible(self._loadHint.main, false)
+                end
+                if self.main and self.window._culledChildren[self.main] then
+                    self.window:_setPageChildVisible(self.main, false)
+                end
+                if self.descriptor and self.window._culledChildren[self.descriptor.main] then
+                    self.window:_setPageChildVisible(self.descriptor.main, false)
                 end
                 self:_setShown(false, true)
 
@@ -60765,10 +61113,10 @@ local function moveable<T>(class: T): T
                 task.delay(hideDelay, function()
                     if self._userHidden and self._hideToken == token then
                         if self.main then
-                            self.main.Visible = false
+                            self.window:_setPageChildVisible(self.main, false)
                         end
                         if self.descriptor and self.descriptor.main then
-                            self.descriptor.main.Visible = false
+                            self.window:_setPageChildVisible(self.descriptor.main, false)
                         end
                     end
                 end)
