@@ -64,8 +64,7 @@ function Action.new(window, properties)
         Parent = self.action,
     }, { ImageColor3 = "ActionColor" })
 
-    -- the whole 30px square is the target: already finger-sized, and the 6px gap between
-    -- neighbours keeps two buttons from sharing a tap
+    -- The whole frame is the target, including when the window enlarges it for touch.
     self.interact = self.window:Create("TextButton", {
         BackgroundTransparency = 1,
         Size = UDim2.fromScale(1, 1),
@@ -76,6 +75,7 @@ function Action.new(window, properties)
 
         Parent = self.action,
     })
+    local activation = if properties.useActivated then self.interact.Activated else self.interact.MouseButton1Click
 
     -- drop the icon back to its resting brightness, unless this action opens a tab that's
     -- currently selected (the settings cog stays lit while its page is open), or it reports
@@ -99,7 +99,7 @@ function Action.new(window, properties)
             :Play()
     end
 
-    self.window:Connect(self.interact.MouseButton1Click, function()
+    self.window:Connect(activation, function()
         hapticEngine.click()
         soundEngine.click()
         task.spawn(function()
@@ -8768,6 +8768,15 @@ function Drag.new(window, properties)
     local dragging = false
     local touchInput = nil
     local relative = nil
+    local mainSettle, barSettle
+    function self:_cancelDrag()
+        dragging, touchInput = false, nil
+        if mainSettle then
+            mainSettle:Cancel()
+            barSettle:Cancel()
+            mainSettle, barSettle = nil, nil
+        end
+    end
     local function pointer()
         return if touchInput
             then Vector2.new(touchInput.Position.X, touchInput.Position.Y)
@@ -8846,7 +8855,7 @@ function Drag.new(window, properties)
         end
         dragging = false
 
-        if not self.window:_interactive() then
+        if self.window.maximized or not self.window:_interactive() then
             return
         end
 
@@ -8863,8 +8872,10 @@ function Drag.new(window, properties)
         local mainTarget, dragTarget = getTargets()
         -- where it will settle, not where it lags to this frame: that is the spot to reopen at
         self.window:_rememberWindowPosition(self.window:_openCentre(mainTarget))
-        variables.tweenService:Create(self.window.main, settle, { Position = mainTarget }):Play()
-        variables.tweenService:Create(self.drag, settle, { Position = dragTarget }):Play()
+        mainSettle = variables.tweenService:Create(self.window.main, settle, { Position = mainTarget })
+        barSettle = variables.tweenService:Create(self.drag, settle, { Position = dragTarget })
+        mainSettle:Play()
+        barSettle:Play()
     end
 
     self.window:Connect(self.dragInteract.InputBegan, function(input, processed)
@@ -8875,7 +8886,7 @@ function Drag.new(window, properties)
         local inputType = input.UserInputType.Name
         if inputType == "MouseButton1" or inputType == "Touch" then
             -- a grab started mid-reveal would fight the tween thats still moving the window
-            if not self.window:_interactive() then
+            if self.window.maximized or not self.window:_interactive() then
                 return
             end
 
@@ -8928,7 +8939,7 @@ function Drag.new(window, properties)
 
         -- hidden or mid-animation means the grab went stale under us, so drop it here rather
         -- than let it wake up later and yank the window to wherever the cursor drifted
-        if not self.window:_interactive() then
+        if self.window.maximized or not self.window:_interactive() then
             releaseDrag()
             return
         end
@@ -28786,6 +28797,21 @@ function Resize.new(window)
     -- true corner, same elastic constant as the window's own resize follow, then eased back to
     -- zero (onto the corner) on release.
     local gripDragOffset = Vector2.zero
+    local mainSettle, barSettle
+
+    function self:_cancelResize()
+        self.resizing, touchInput, self._lastClickAt = false, nil, nil
+        if mainSettle then
+            mainSettle:Cancel()
+            mainSettle = nil
+        end
+        if barSettle then
+            barSettle:Cancel()
+            barSettle = nil
+        end
+        self.grip.Position = UDim2.new(1, 0, 1, 0)
+        setIconState(arcRestTransparency, arcImageSize)
+    end
 
     local function insetOffset(): Vector2
         if screenGui and screenGui.IgnoreGuiInset then
@@ -28889,6 +28915,7 @@ function Resize.new(window)
     -- _applyWindowSize's viewport refit, the drag bar's own math - reads those, not main.Size
     -- directly) and persist it.
     local function commitResize()
+        self.window._restoredWindowSize = nil
         local size = UDim2.fromOffset(lastTargetSize.X, lastTargetSize.Y)
         self.window.size = size
         self.window.customSize = lastTargetSize
@@ -28912,7 +28939,9 @@ function Resize.new(window)
         -- _syncDragBar deliberately (same as releaseDrag) - both would read main's still-old
         -- Position synchronously and instantly overwrite it, fighting the tween just started.
         local settle = TweenInfo.new(0.3, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
-        variables.tweenService:Create(self.window.main, settle, { Size = size, Position = lastTargetPosition }):Play()
+        mainSettle =
+            variables.tweenService:Create(self.window.main, settle, { Size = size, Position = lastTargetPosition })
+        mainSettle:Play()
         if self.window.drag and self.window.drag.drag then
             local barTarget = UDim2.new(
                 lastTargetPosition.X.Scale,
@@ -28920,7 +28949,8 @@ function Resize.new(window)
                 lastTargetPosition.Y.Scale,
                 lastTargetPosition.Y.Offset + lastTargetSize.Y / 2 + 15
             )
-            variables.tweenService:Create(self.window.drag.drag, settle, { Position = barTarget }):Play()
+            barSettle = variables.tweenService:Create(self.window.drag.drag, settle, { Position = barTarget })
+            barSettle:Play()
         end
 
         -- Ease the icon's own cursor-chase back onto the corner (Position UDim2.new(1,0,1,0), no
@@ -28944,6 +28974,10 @@ function Resize.new(window)
     -- drag. Tweens main and the drag bar together (same shape as the "Reset Window Position"
     -- settings button) so the bar doesn't lag a frame behind and read as detached mid-tween.
     function self:_snapToDefault()
+        if self.window.maximized then
+            return
+        end
+        self.window._restoredWindowSize = nil
         local target = windowSizing.fit(currentViewport(), self.window.defaultSize, self.window._compactTouch)
 
         local centreAbs = self.window.main.AbsolutePosition
@@ -28956,9 +28990,9 @@ function Resize.new(window)
             Vector2.new(target.X.Offset, target.Y.Offset)
         )
 
-        variables.tweenService
-            :Create(self.window.main, snapBackInfo, { Size = target, Position = targetPosition })
-            :Play()
+        mainSettle =
+            variables.tweenService:Create(self.window.main, snapBackInfo, { Size = target, Position = targetPosition })
+        mainSettle:Play()
         if self.window.drag and self.window.drag.drag then
             local barTarget = UDim2.new(
                 targetPosition.X.Scale,
@@ -28966,7 +29000,8 @@ function Resize.new(window)
                 targetPosition.Y.Scale,
                 targetPosition.Y.Offset + target.Y.Offset / 2 + 15
             )
-            variables.tweenService:Create(self.window.drag.drag, snapBackInfo, { Position = barTarget }):Play()
+            barSettle = variables.tweenService:Create(self.window.drag.drag, snapBackInfo, { Position = barTarget })
+            barSettle:Play()
         end
 
         self.window.size = target
@@ -28987,7 +29022,7 @@ function Resize.new(window)
         -- animating/hidden) - a collapsed bar isn't something you'd resize, and Window:
         -- ToggleMinimise already hides the grip once collapsed, but the mouse can still be
         -- sitting where the grip used to be the instant the collapse starts.
-        if not self.window:_interactive() or self.window.minimised then
+        if self.window.maximized or not self.window:_interactive() or self.window.minimised then
             return
         end
 
@@ -29040,7 +29075,7 @@ function Resize.new(window)
 end
 
 function Resize:SetEnabled(enabled: boolean)
-    self.grip.Visible = enabled and true or false
+    self.grip.Visible = enabled and not self.window.maximized and not self.window.minimised
     if not self.grip.Visible and self.resizing then
         self.resizing = false
     end
@@ -43479,7 +43514,7 @@ function Window.new(properties)
     require(script.Parent.action).new(self, {
         name = "Close",
         icon = constants.icons.close,
-        order = 1,
+        order = 0,
 
         callback = function()
             self:ToggleHide()
@@ -43496,6 +43531,18 @@ function Window.new(properties)
         end,
     })
 
+    self.maximizeAction = require(script.Parent.action).new(self, {
+        name = "Maximize",
+        icon = "lucide:maximize-2",
+        order = 1,
+        useActivated = true,
+        callback = function()
+            self:ToggleMaximize()
+        end,
+    })
+    self.maximizeAction.interact.Text = "Maximize window"
+    self.maximizeAction.interact.Selectable = false
+
     self.settingsAction = require(script.Parent.action).new(self, {
         name = "Settings",
         icon = constants.icons.settings,
@@ -43511,6 +43558,7 @@ function Window.new(properties)
 
     self.unloaded = false
     self.minimised = false
+    self.maximized = false
     self.hidden = true
     self.animating = false
     self._revealing = false
@@ -44781,7 +44829,9 @@ end
 
 function Window:_quickRestore()
     -- the screen can have changed while we were hidden, so where it sat may no longer fit
-    local target = self:_clampedPosition(self._restorePosition or UDim2.new(0.5, 0, 0.5, 0))
+    local target = if self.maximized
+        then self._maximizedPosition
+        else self:_clampedPosition(self._restorePosition or UDim2.new(0.5, 0, 0.5, 0))
     self._restorePosition = target
 
     -- slowed down from 0.35/0.28 (read as too fast, opening almost instantly) - kept in named
@@ -44824,7 +44874,7 @@ function Window:_quickRestore()
     -- open tab's elements. Other tabs snap ready off-screen - nobody's looking, so no animation.
     task.delay(contentAt, function()
         -- respects the setting rather than hardcoding true, same as the minimise restore path
-        self.resize.grip.Visible = self.settings.resizeGripEnabled
+        self.resize.grip.Visible = self.settings.resizeGripEnabled and not self.maximized
         if self.profile then
             self.profile.Visible = self.settings.showProfile
             self.tabList.Size = self:_tabListSize(self.settings.showProfile)
@@ -44889,7 +44939,7 @@ function Window:_quickRestore()
             UDim2.new(target.X.Scale, target.X.Offset, target.Y.Scale, target.Y.Offset + self.size.Y.Offset / 2 + 15)
         self.drag.dragCosmetic.Size = UDim2.fromOffset(0, 4)
         self.drag.dragCosmetic.BackgroundTransparency = 1
-        self.drag.drag.Visible = true
+        self.drag.drag.Visible = not self.maximized
         variables.tweenService
             :Create(self.drag.dragCosmetic, growInfo, { Size = UDim2.fromOffset(100, 4), BackgroundTransparency = 0.7 })
             :Play()
@@ -45188,7 +45238,9 @@ end
 
 function Window:_firstShow()
     -- a position restored from a previous session was saved against whatever screen that was
-    self.main.Position = self:_clampedPosition(self.main.Position, true)
+    self.main.Position = if self.maximized
+        then self._maximizedPosition
+        else self:_clampedPosition(self.main.Position, true)
 
     -- Intro animation
     self.elements.Visible = true
@@ -45343,7 +45395,7 @@ function Window:_firstShow()
     -- already looks finished by this point
     task.wait(0.35)
 
-    self.drag.drag.Visible = true
+    self.drag.drag.Visible = not self.maximized
     variables.tweenService
         :Create(
             self.drag.dragCosmetic,
@@ -50200,7 +50252,7 @@ function Window:_openCentre(position: UDim2): UDim2
     return UDim2.new(position.X.Scale, position.X.Offset, position.Y.Scale, position.Y.Offset + self:_rollShift())
 end
 
-function Window:ToggleMinimise()
+local function toggleMinimise(self, restorePosition: UDim2?)
     if self.animating or self.hidden then
         return
     end
@@ -50219,17 +50271,15 @@ function Window:ToggleMinimise()
     -- the window's own edge does the hiding: whatever is below the bar is cut off as it passes
     self.main.ClipsDescendants = true
 
-    local function rollTo(height: number, centreY: number)
-        local target = UDim2.new(position.X.Scale, position.X.Offset, position.Y.Scale, centreY)
-        ts:Create(self.main, rollInfo, { Size = UDim2.fromOffset(self.size.X.Offset, height), Position = target })
-            :Play()
+    local function rollTo(size: UDim2, target: UDim2)
+        ts:Create(self.main, rollInfo, { Size = size, Position = target }):Play()
         if self.drag and self.drag.drag then
             ts:Create(self.drag.drag, rollInfo, {
                 Position = UDim2.new(
                     target.X.Scale,
                     target.X.Offset,
                     target.Y.Scale,
-                    target.Y.Offset + height / 2 + 15
+                    target.Y.Offset + size.Y.Offset / 2 + 15
                 ),
             }):Play()
         end
@@ -50252,7 +50302,12 @@ function Window:ToggleMinimise()
         ts:Create(self.topFade, edgeFadeInfo, { BackgroundTransparency = 0 }):Play()
         self:_setAmbientShown(true, edgeFadeInfo)
 
-        rollTo(self.size.Y.Offset, position.Y.Offset + shift)
+        rollTo(
+            self.size,
+            restorePosition
+                or self._maximizedPosition
+                or UDim2.new(position.X.Scale, position.X.Offset, position.Y.Scale, position.Y.Offset + shift)
+        )
 
         task.delay(rollInfo.Time, function()
             if self.minimised or self.unloaded then
@@ -50260,7 +50315,7 @@ function Window:ToggleMinimise()
             end
             -- nothing left to cut off, and the resize grip hangs past the corner on purpose
             self.main.ClipsDescendants = false
-            self.resize.grip.Visible = self.settings.resizeGripEnabled
+            self.resize.grip.Visible = self.settings.resizeGripEnabled and not self.maximized
             self.animating = false
         end)
     else
@@ -50279,7 +50334,10 @@ function Window:ToggleMinimise()
             self.profile.Visible = false
         end
 
-        rollTo(barHeight, position.Y.Offset - shift)
+        rollTo(
+            UDim2.fromOffset(self.size.X.Offset, barHeight),
+            UDim2.new(position.X.Scale, position.X.Offset, position.Y.Scale, position.Y.Offset - shift)
+        )
 
         task.delay(rollInfo.Time, function()
             if not self.minimised or self.unloaded then
@@ -50299,6 +50357,114 @@ function Window:ToggleMinimise()
             self.animating = false
         end)
     end
+end
+
+function Window:ToggleMinimise()
+    toggleMinimise(self)
+end
+
+function Window:_maximizedRect(): (UDim2, UDim2)
+    local gui = variables.guiService
+    local screen = self.screenGui
+    local screenSize = screen.AbsoluteSize
+    if screenSize.X <= 0 or screenSize.Y <= 0 then
+        local camera = variables.workspace.CurrentCamera
+        screenSize = if camera then camera.ViewportSize else Vector2.new(self.size.X.Offset, self.size.Y.Offset)
+    end
+    local minimum, maximum = Vector2.zero, screenSize
+    local ok, safe, root = pcall(function()
+        return gui:GetInsetArea(Enum.ScreenInsets.CoreUISafeInsets), gui:GetInsetArea(screen.ScreenInsets)
+    end)
+    if ok and safe and root and safe.Width > 0 and safe.Height > 0 then
+        -- GuiService describes both rectangles in the same space. Window offsets are local
+        -- to its ScreenGui, which may already exclude the device's unsafe edges.
+        minimum = (safe.Min - root.Min):Max(Vector2.zero)
+        maximum = (safe.Max - root.Min):Min(screenSize)
+    elseif screen.IgnoreGuiInset and screen.ScreenInsets ~= Enum.ScreenInsets.CoreUISafeInsets then
+        local topLeft, bottomRight = gui:GetGuiInset()
+        minimum = topLeft
+        maximum -= bottomRight or Vector2.zero
+    end
+    local margin = Vector2.new(8, 8)
+    local origin = minimum + margin
+    local span = maximum - minimum - margin * 2
+    local size = Vector2.new(math.max(1, math.floor(span.X)), math.max(1, math.floor(span.Y)))
+    local position = origin + size * self.main.AnchorPoint
+    return UDim2.fromOffset(size.X, size.Y), UDim2.fromOffset(position.X, position.Y)
+end
+
+function Window:SetMaximized(maximized: boolean): boolean
+    maximized = maximized == true
+    if self.unloaded or self.animating then
+        return false
+    end
+    if self.maximized == maximized then
+        return true
+    end
+    self:_cancelTopbarDrag()
+    self.drag:_cancelDrag()
+    self.resize:_cancelResize()
+    for _, tween in self._positionResetTweens or {} do
+        tween:Cancel()
+    end
+    self._positionResetTweens = nil
+
+    local screen = self.screenGui.AbsoluteSize
+    local size, position
+    local screenChanged = false
+    if maximized then
+        local previousPosition = if self.hidden and self.hasShownOnce
+            then self._restorePosition or self.main.Position
+            else self:_openCentre(self.main.Position)
+        self._normalGeometry = {
+            size = if self.hidden or self.minimised then self.size else self.main.Size,
+            position = previousPosition,
+            screen = screen,
+        }
+        size, position = self:_maximizedRect()
+        self._maximizedPosition = position
+    else
+        local previous = self._normalGeometry
+        self._normalGeometry = nil
+        self._maximizedPosition = nil
+        size = previous.size
+        position = previous.position
+        screenChanged = previous.screen ~= screen
+        if screenChanged then
+            local fitted =
+                core.windowSizing.clampUserSize(screen, Vector2.new(size.X.Offset, size.Y.Offset), self._compactTouch)
+            size = UDim2.fromOffset(fitted.X, fitted.Y)
+        end
+        self._restoredWindowSize = { size = size, screen = screen, customSize = self.customSize }
+    end
+    self.maximized = maximized
+    self.size = size
+    if screenChanged then
+        -- Only a changed screen can invalidate the saved normal position.
+        position = self:_clampedPosition(position, true)
+    end
+    self._restorePosition = position
+    self._pendingResize = false
+
+    if self.minimised then
+        toggleMinimise(self, position)
+    elseif not self.hidden then
+        self.main.Size, self.main.Position = size, position
+        self:_syncDragBar()
+    elseif not self.hasShownOnce then
+        self.main.Position = position
+    end
+    self.drag.drag.Visible = not self.hidden and not maximized
+    self.resize:SetEnabled(self.settings.resizeGripEnabled and not self.hidden and not self.animating and not maximized)
+    local icon = if maximized then "lucide:minimize-2" else "lucide:maximize-2"
+    self.maximizeAction.icon = icon
+    self.maximizeAction.interact.Text = if maximized then "Restore window" else "Maximize window"
+    image.assign(self.maximizeAction.iconLabel, "Image", icon)
+    return true
+end
+
+function Window:ToggleMaximize(): boolean
+    return self:SetMaximized(not self.maximized)
 end
 
 -- Park the drag bar under the window's bottom edge, matching whichever positioning the window
@@ -50378,6 +50544,9 @@ function Window:_savedPosition(map: string, key: string): UDim2?
 end
 
 function Window:_rememberWindowPosition(position: UDim2, skipSave: boolean?)
+    if self.maximized then
+        return
+    end
     self:_rememberPosition("windowPositions", self.name, position, skipSave)
 end
 
@@ -50420,7 +50589,7 @@ function Window:_clampedPosition(position: UDim2, always: boolean?): UDim2
 end
 
 function Window:_clampToScreen()
-    self.main.Position = self:_clampedPosition(self.main.Position)
+    self.main.Position = if self.maximized then self._maximizedPosition else self:_clampedPosition(self.main.Position)
 end
 
 -- Take the size the current screen calls for. Only a live window is resized on the spot;
@@ -50471,6 +50640,9 @@ function Window:_layoutTouchChrome()
         then UDim2.new(1, -8, 0.5, 0)
         elseif self.subheading then UDim2.new(1, -16, 0, 27)
         else UDim2.new(1, -16, 0.5, 0)
+    local actionHeight = if compact or self:IsMobile() then 44 else 30
+    self.actionContainer.Size = UDim2.fromOffset(0, actionHeight)
+    self.maximizeAction.action.Size = UDim2.fromOffset(actionHeight, actionHeight)
     if self.title then
         self.title.TextSize = if compact then 17 else 21
     end
@@ -50496,9 +50668,21 @@ function Window:_applyWindowSize()
             self._uiScaleSlider:Set(self:_contentScalePercent(), true)
         end
     end
-    local size = fitWindowSize(self.customSize, compact)
-    local changed = modeChanged or size ~= self.size
+    local size, position
+    if self.maximized then
+        size, position = self:_maximizedRect()
+    else
+        local restored = self._restoredWindowSize
+        if restored and restored.screen == self.screenGui.AbsoluteSize and restored.customSize == self.customSize then
+            size = restored.size
+        else
+            self._restoredWindowSize = nil
+            size = fitWindowSize(self.customSize, compact)
+        end
+    end
+    local changed = modeChanged or size ~= self.size or position ~= self._maximizedPosition
     self.size = size
+    self._maximizedPosition = position
 
     -- a window mid-animation is already tweening toward the old size, so bank the change and
     -- let the reconcile apply it once the tween is done rather than fighting it
@@ -50558,6 +50742,9 @@ function Window:_watchViewport()
     end
 
     self:Connect(variables.workspace:GetPropertyChangedSignal("CurrentCamera"), bind)
+    self:Connect(self.screenGui:GetPropertyChangedSignal("AbsoluteSize"), request)
+    self:Connect(self.screenGui:GetPropertyChangedSignal("ScreenInsets"), request)
+    self:Connect(variables.guiService:GetPropertyChangedSignal("TopbarInset"), request)
     bind()
 
     -- Backstop for anything the signals miss. Heartbeat rather than a wait loop so it rides the
@@ -50729,6 +50916,9 @@ function Window:_bindTopbarDrag()
     local dragging = false
     local touchInput = nil
     local relative = Vector2.zero
+    self._cancelTopbarDrag = function()
+        dragging, touchInput = false, nil
+    end
     local function pointer()
         return if touchInput then Vector2.new(touchInput.Position.X, touchInput.Position.Y) else uis:GetMouseLocation()
     end
@@ -50784,7 +50974,7 @@ function Window:_bindTopbarDrag()
         end
 
         -- a grab started mid-reveal would fight the tween thats still moving the window
-        if not self:_interactive() then
+        if self.maximized or not self:_interactive() then
             return
         end
 
@@ -50813,7 +51003,7 @@ function Window:_bindTopbarDrag()
         -- A grab that went stale under a collapse (minimised with the button still down) must not
         -- write the pill's corner into the window's own memory - those are two different spots,
         -- see _collapsedRect - so only a release on a window that is still a window counts.
-        if not self:_interactive() then
+        if self.maximized or not self:_interactive() then
             return
         end
         self:_rememberWindowPosition(self:_openCentre(self.main.Position))
@@ -50837,7 +51027,7 @@ function Window:_bindTopbarDrag()
 
         -- hidden or mid-animation means the grab went stale under us, so drop it here rather
         -- than let it wake up later and yank the window to wherever the cursor drifted
-        if not self:_interactive() then
+        if self.maximized or not self:_interactive() then
             -- a grab that went stale still moved the window, so keep where it ended up
             releaseTopbar()
             return
@@ -51145,16 +51335,17 @@ function Window:_buildSettingsUI()
         name = "Reset Window Position",
         icon = "lucide:move",
         callback = function()
-            variables.tweenService
-                :Create(self.main, TweenInfo.new(0.5, Enum.EasingStyle.Exponential, Enum.EasingDirection.Out), {
-                    Position = UDim2.new(0.5, 0, 0.5, 0),
-                })
-                :Play()
-            variables.tweenService
-                :Create(self.drag.drag, TweenInfo.new(0.5, Enum.EasingStyle.Exponential, Enum.EasingDirection.Out), {
-                    Position = UDim2.new(0.5, 0, 0.5, self.size.Y.Offset / 2 + 15),
-                })
-                :Play()
+            if self.maximized then
+                return
+            end
+            local info = TweenInfo.new(0.5, Enum.EasingStyle.Exponential, Enum.EasingDirection.Out)
+            local windowTween = variables.tweenService:Create(self.main, info, { Position = UDim2.new(0.5, 0, 0.5, 0) })
+            local barTween = variables.tweenService:Create(self.drag.drag, info, {
+                Position = UDim2.new(0.5, 0, 0.5, self.size.Y.Offset / 2 + 15),
+            })
+            self._positionResetTweens = { windowTween, barTween }
+            windowTween:Play()
+            barTween:Play()
         end,
     })
 
@@ -55051,6 +55242,8 @@ export type Window = {
     Hide: (self: Window) -> (),
     ToggleHide: (self: Window) -> (),
     ToggleMinimise: (self: Window) -> (),
+    ToggleMaximize: (self: Window) -> boolean,
+    SetMaximized: (self: Window, maximized: boolean) -> boolean,
     Navigate: (self: Window, tab: string | Tab) -> (),
     ChangeTheme: (self: Window, theme: Theme) -> (),
     -- live font swap: "Auto" (brand font) or any built-in Roblox font name
