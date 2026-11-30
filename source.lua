@@ -3668,6 +3668,7 @@ for _, name in
         "CreateItemDetails",
         "CreateDashboard",
         "CreateESPPreview",
+        "CreateSkinPreview",
         "CreateColorSwatch",
         "CreateCountdown",
         "CreateFAQ",
@@ -10759,8 +10760,7 @@ sources["components/esppreview"] = [=====[
 -- License, v. 2.0. If a copy of the MPL was not distributed with this
 -- file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
--- ESP preview: what the hub's ESP settings will draw, on the player's own character, turning on
--- a little stage. The shape of the Airflow hub's preview.
+-- A local avatar preview with configurable overlays and an optional appearance editor.
 --
 --   local preview = column:CreateESPPreview({
 --       box = "Full",            -- "Full", "Corner", or false
@@ -10771,12 +10771,6 @@ sources["components/esppreview"] = [=====[
 --   })
 --   espBoxToggle.callback = function(on) preview:Set({ box = if on then "Full" else false }) end
 --
--- The character is a copy of the player's own (or the model given), turning by itself; dragging
--- across it turns it by hand, and it carries on turning a moment after it is let go. Over it the
--- ESP is drawn the way a real one is: the model's box projected through the camera every frame,
--- so the box follows the turn - a full outline or its four corners, each with a dark edge - the
--- name over it, the distance and the weapon under it, and a health bar down its left side.
-
 local ESPPreview = {}
 ESPPreview.__index = ESPPreview
 ESPPreview.__type = "ESPPreview"
@@ -10785,9 +10779,11 @@ local utility = script.Parent.Parent.utility
 local variables = require(utility.variables)
 local locale = require(utility.locale)
 local moveable = require(utility.moveable)
+local elementLifecycle = require(utility.elementLifecycle)
 
 local defaultHeight = 170
-local fieldOfView = 38
+local fieldOfView = 32
+local initialAngle = 18
 -- degrees a second while it turns by itself, and per pixel dragged
 local turnSpeed = 32
 local dragTurn = 0.6
@@ -10796,22 +10792,73 @@ local healthCycle = 1.05
 -- how long after a drag it waits before turning by itself again
 local resumeAfter = 1.2
 local cornerLength = 0.3 -- of the box's shorter side
--- how much of the stage's height the box takes (the Airflow hub's: 117 of 165), and the room
--- over it for the name - what is left under it takes the distance and the weapon
-local boxShare = 0.71
-local roomAbove = 19
 local outline = Color3.new(0, 0, 0)
+local studioHeader = 36
+local studioFooter = 80
+local tapTolerance = 6
+local touchTolerance = 8
+local touchTapTime = 0.4
+local scrollLocks = setmetatable({}, { __mode = "k" })
+local doubleTapTime = 0.28
+local maxBadges = 6
+local feedbackTween = TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+local signs = { -1, 1 }
+local rigLinks = {
+    { "Head", "UpperTorso" },
+    { "UpperTorso", "LowerTorso" },
+    { "UpperTorso", "LeftUpperArm" },
+    { "LeftUpperArm", "LeftLowerArm" },
+    { "LeftLowerArm", "LeftHand" },
+    { "UpperTorso", "RightUpperArm" },
+    { "RightUpperArm", "RightLowerArm" },
+    { "RightLowerArm", "RightHand" },
+    { "LowerTorso", "LeftUpperLeg" },
+    { "LeftUpperLeg", "LeftLowerLeg" },
+    { "LeftLowerLeg", "LeftFoot" },
+    { "LowerTorso", "RightUpperLeg" },
+    { "RightUpperLeg", "RightLowerLeg" },
+    { "RightLowerLeg", "RightFoot" },
+    { "Head", "Torso" },
+    { "Torso", "Left Arm" },
+    { "Torso", "Right Arm" },
+    { "Torso", "Left Leg" },
+    { "Torso", "Right Leg" },
+}
+local bodyNames = {}
+for _, pair in rigLinks do
+    bodyNames[pair[1]], bodyNames[pair[2]] = true, true
+end
+
+local naturalJoints = {
+    LeftShoulder = { "LeftUpperArm", "Left Arm", CFrame.Angles(math.rad(-4), 0, math.rad(-10)) },
+    RightShoulder = { "RightUpperArm", "Right Arm", CFrame.Angles(math.rad(-4), 0, math.rad(10)) },
+    LeftElbow = { "LeftLowerArm", "", CFrame.Angles(math.rad(8), 0, 0) },
+    RightElbow = { "RightLowerArm", "", CFrame.Angles(math.rad(8), 0, 0) },
+    LeftHip = { "LeftUpperLeg", "Left Leg", CFrame.Angles(0, 0, math.rad(-5)) },
+    RightHip = { "RightUpperLeg", "Right Leg", CFrame.Angles(0, 0, math.rad(5)) },
+    LeftAnkle = { "LeftFoot", "", CFrame.Angles(0, 0, math.rad(5)) },
+    RightAnkle = { "RightFoot", "", CFrame.Angles(0, 0, math.rad(-5)) },
+}
 
 local defaults = {
+    pose = "Natural",
     box = "Full",
+    boxThickness = 1,
+    boxFill = false,
+    boxFillTransparency = 0.82,
     name = true,
     distance = true,
     weapon = false,
     healthBar = true,
     healthText = false,
+    healthGradient = false,
     tracer = false,
+    skeleton = false,
+    headDot = false,
+    resetAngleOnDoubleClick = true,
     chams = false,
     chamsTransparency = 0.4,
+    chamsOutlineTransparency = 1,
 }
 
 local function service(name: string)
@@ -10832,45 +10879,114 @@ local function signal(object, name: string)
     return if ok then found else nil
 end
 
--- Put a character copy back in its standing pose. A copy keeps whatever frame of an animation
--- the real one was in - mid-stride, leaning, turned at the waist - and a copy turning on the
--- stage in that pose looked like it was facing every way but the one it turned to. Every joint
--- is walked from the root and each part put where its joint puts it at rest (a Motor6D with no
--- animation on it, a weld as it is), so accessories and a held tool come along.
-function ESPPreview.restPose(model: Model)
+local function naturalJoint(name)
+    local key = name:gsub("%s", ""):gsub("RigAttachment$", "")
+    return naturalJoints[key]
+end
+
+local function posedOffset(from, to, first, second, stance)
+    local offset = first * second:Inverse()
+    if not stance then
+        return offset
+    end
+    local function rotateAt(pivot, rest)
+        local at = CFrame.new(pivot.Position)
+        return at * stance[3] * at:Inverse() * rest
+    end
+    if to.Name == stance[1] or to.Name == stance[2] then
+        return rotateAt(first, offset)
+    elseif from.Name == stance[1] or from.Name == stance[2] then
+        return rotateAt(second, offset:Inverse()):Inverse()
+    end
+    return offset
+end
+
+-- Place the cloned rig at rest. Capture rigid accessory offsets before moving any parts.
+function ESPPreview.restPose(model: Model, pose: string?, wearableOffsets)
     local root = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
     if not root or not root:IsA("BasePart") then
         return
     end
-    -- every joint, from both of its ends
-    local links = {}
-    local function link(part, joint)
-        links[part] = links[part] or {}
-        table.insert(links[part], joint)
+    local links, rigidLinks, accessoryLinks = {}, {}, {}
+    local function link(from, to, offset)
+        links[from] = links[from] or {}
+        table.insert(links[from], { to, offset })
+    end
+    local function connect(from, to, offset)
+        link(from, to, offset)
+        link(to, from, offset:Inverse())
     end
     for _, joint in model:GetDescendants() do
-        if (joint:IsA("Motor6D") or joint:IsA("Weld")) and joint.Part0 and joint.Part1 then
-            link(joint.Part0, joint)
-            link(joint.Part1, joint)
+        local from, to, firstFrame, secondFrame, stance
+        if pose == "Natural" then
+            stance = naturalJoint(joint.Name)
+        end
+        if joint:IsA("Motor6D") or joint:IsA("Weld") then
+            from, to = joint.Part0, joint.Part1
+            firstFrame, secondFrame = joint.C0, joint.C1
+            if joint:IsA("Motor6D") then
+                joint.Transform = CFrame.identity
+            end
+        elseif joint:IsA("AnimationConstraint") or joint:IsA("RigidConstraint") then
+            local first, second = joint.Attachment0, joint.Attachment1
+            if first and second then
+                from, to = first.Parent, second.Parent
+                firstFrame, secondFrame = first.CFrame, second.CFrame
+                if pose == "Natural" then
+                    stance = stance or naturalJoint(first.Name) or naturalJoint(second.Name)
+                end
+            end
+            if joint:IsA("AnimationConstraint") then
+                joint.Transform = CFrame.identity
+            end
+        elseif joint:IsA("WeldConstraint") then
+            from, to = joint.Part0, joint.Part1
+        end
+        if
+            from
+            and to
+            and from:IsA("BasePart")
+            and to:IsA("BasePart")
+            and from:IsDescendantOf(model)
+            and to:IsDescendantOf(model)
+        then
+            if firstFrame then
+                local offset = posedOffset(from, to, firstFrame, secondFrame, stance)
+                if joint:IsA("RigidConstraint") then
+                    table.insert(rigidLinks, { from, to, offset })
+                else
+                    connect(from, to, offset)
+                end
+            else
+                table.insert(accessoryLinks, { from, to, from.CFrame:ToObjectSpace(to.CFrame) })
+            end
         end
     end
+    for _, joint in rigidLinks do
+        connect(joint[1], joint[2], joint[3])
+    end
+    for _, joint in accessoryLinks do
+        connect(joint[1], joint[2], joint[3])
+    end
+    model:PivotTo(root.CFrame:ToObjectSpace(model:GetPivot()))
     local placed = { [root] = true }
     local queue = { root }
-    while #queue > 0 do
-        local part = table.remove(queue, 1)
+    local index = 1
+    while index <= #queue do
+        local part = queue[index]
+        index += 1
         for _, joint in links[part] or {} do
-            -- Part0 * C0 == Part1 * C1 at rest, whichever end is already placed
-            local other, cframe
-            if joint.Part0 == part then
-                other, cframe = joint.Part1, part.CFrame * joint.C0 * joint.C1:Inverse()
-            else
-                other, cframe = joint.Part0, part.CFrame * joint.C1 * joint.C0:Inverse()
-            end
-            if other and not placed[other] then
-                other.CFrame = cframe
+            local other = joint[1]
+            if not placed[other] then
+                other.CFrame = part.CFrame * joint[2]
                 placed[other] = true
                 table.insert(queue, other)
             end
+        end
+    end
+    for part, binding in wearableOffsets or {} do
+        if not placed[part] and placed[binding.owner] then
+            part.CFrame = binding.owner.CFrame * binding.offset
         end
     end
 end
@@ -10885,12 +11001,8 @@ function ESPPreview.projectRelative(relative: Vector3, fov: number, size: Vector
     if relative.Z >= 0 then
         return nil
     end
-    local depth = -relative.Z
-    local tanHalf = math.tan(math.rad(fov) / 2)
-    local aspect = if size.Y > 0 then size.X / size.Y else 1
-    local x = (relative.X / depth) / (tanHalf * aspect)
-    local y = (relative.Y / depth) / tanHalf
-    return Vector2.new((x * 0.5 + 0.5) * size.X, (0.5 - y * 0.5) * size.Y)
+    local scale = size.Y / (2 * math.tan(math.rad(fov) / 2) * -relative.Z)
+    return Vector2.new(size.X * 0.5 + relative.X * scale, size.Y * 0.5 - relative.Y * scale)
 end
 
 function ESPPreview.new(tab, properties)
@@ -10899,6 +11011,7 @@ function ESPPreview.new(tab, properties)
     local self = setmetatable({
         tab = tab,
         window = tab.window,
+        guiService = service("GuiService"),
         name = tostring(properties.title or properties.Title or "ESP Preview"),
         height = math.max(tonumber(properties.height or properties.Height) or defaultHeight, 110),
         autoRotate = properties.autoRotate ~= false and properties.AutoRotate ~= false,
@@ -10907,8 +11020,17 @@ function ESPPreview.new(tab, properties)
         forgetState = true,
         options = {},
         colors = {},
-        angle = 0,
+        angle = initialAngle,
+        _renderAngle = initialAngle,
+        _drawDirty = true,
+        badges = {},
         _shown = false,
+        studio = properties.studio == true or properties.partSelection == true or properties.skins ~= nil,
+        partSelection = properties.partSelection == true,
+        onPartSelect = properties.onPartSelect,
+        onSkinChange = properties.onSkinChange,
+        skins = {},
+        skinsById = {},
     }, ESPPreview)
 
     for key, value in defaults do
@@ -10917,6 +11039,12 @@ function ESPPreview.new(tab, properties)
     self:_readOptions(properties)
 
     self:_build()
+    if self.studio then
+        self:_buildStudio()
+        if properties.skins then
+            self:SetSkins(properties.skins, properties.selectedSkin, true)
+        end
+    end
     self:SetCharacter(properties.character or properties.Character)
     self:_startLoop()
 
@@ -10942,7 +11070,7 @@ function ESPPreview:_readOptions(properties)
         if value == nil then
             value = properties[string.upper(string.sub(key, 1, 1)) .. string.sub(key, 2)]
         end
-        if value ~= nil then
+        if value ~= nil and (key ~= "pose" or value == "Natural" or value == "Neutral") then
             self.options[key] = value
         end
     end
@@ -10960,6 +11088,31 @@ function ESPPreview:_readOptions(properties)
             end
         end
     end
+    for _, key in { "chamsFillColor", "chamsOutlineColor" } do
+        if typeof(properties[key]) == "Color3" then
+            self.options[key] = properties[key]
+        end
+    end
+    if type(properties.chamsFillTransparency) == "number" then
+        self.options.chamsFillTransparency = properties.chamsFillTransparency
+    elseif properties.chamsTransparency ~= nil or properties.ChamsTransparency ~= nil then
+        self.options.chamsFillTransparency = nil
+    end
+    if type(properties.badges) == "table" then
+        local badges = {}
+        for _, badge in ipairs(properties.badges) do
+            if type(badge) == "table" and type(badge.text) == "string" and badge.text ~= "" then
+                table.insert(badges, {
+                    text = badge.text,
+                    color = if typeof(badge.color) == "Color3" then badge.color else nil,
+                })
+                if #badges == maxBadges then
+                    break
+                end
+            end
+        end
+        self.badges = badges
+    end
 end
 
 -- A piece's colour: the dev's, or the theme's accent (the box, the chams) or white (the text).
@@ -10969,8 +11122,9 @@ function ESPPreview:_color(key: string): Color3
         return given
     end
     local theme = self.window.theme
-    if key == "box" or key == "tracer" or key == "chams" then
-        return theme.AccentStroke or theme.AccentColor
+    if key == "box" or key == "tracer" or key == "chams" or key == "selection" or key == "hover" then
+        local accent = theme.AccentStroke or theme.AccentColor
+        return if key == "hover" then accent:Lerp(Color3.new(1, 1, 1), 0.55) else accent
     end
     return Color3.new(1, 1, 1)
 end
@@ -11014,21 +11168,7 @@ function ESPPreview:_build()
         Parent = self.main,
     })
 
-    self.viewport = window:Create("ViewportFrame", {
-        Name = "Stage",
-        Size = UDim2.fromScale(1, 1),
-        BackgroundTransparency = 1,
-        ImageTransparency = 1,
-        Ambient = Color3.fromRGB(150, 145, 152),
-        LightColor = Color3.fromRGB(255, 255, 255),
-        LightDirection = Vector3.new(-0.6, -1, -0.8),
-        ZIndex = 2,
-        Parent = self.main,
-    })
-    self.camera = Instance.new("Camera")
-    self.camera.FieldOfView = fieldOfView
-    self.camera.Parent = self.viewport
-    self.viewport.CurrentCamera = self.camera
+    self:_buildViewport(self.main)
 
     -- the ESP drawn over the stage
     self.overlay = window:Create("Frame", {
@@ -11036,27 +11176,39 @@ function ESPPreview:_build()
         Size = UDim2.fromScale(1, 1),
         BackgroundTransparency = 1,
         Visible = false,
-        ZIndex = 3,
+        ZIndex = 4,
         Parent = self.main,
     })
     local function line(parent, z)
-        return window:Create("Frame", {
-            BorderSizePixel = 0,
-            BackgroundColor3 = Color3.new(1, 1, 1),
-            ZIndex = z,
-            Parent = parent,
-        })
+        return self:_line(parent, z)
     end
+    self.boxFill = line(self.overlay, 4)
+    self.boxFill.Visible = false
+    window:Create("UIGradient", {
+        Rotation = 90,
+        Transparency = NumberSequence.new(0, 0.75),
+        Parent = self.boxFill,
+    })
     -- the box as eight strokes (a full outline uses four long ones, the corners all eight short),
     -- each over a dark one a pixel wider on every side
     self.boxParts = {}
     for index = 1, 8 do
-        self.boxParts[index] = { edge = line(self.overlay, 4), stroke = line(self.overlay, 5) }
+        self.boxParts[index] = { edge = line(self.overlay, 5), stroke = line(self.overlay, 6) }
         self.boxParts[index].edge.BackgroundColor3 = outline
     end
     self.healthBack = line(self.overlay, 4)
     self.healthBack.BackgroundColor3 = outline
     self.healthFill = line(self.healthBack, 5)
+    self.healthGradient = window:Create("UIGradient", {
+        Rotation = 90,
+        Color = ColorSequence.new({
+            ColorSequenceKeypoint.new(0, Color3.fromRGB(95, 238, 153)),
+            ColorSequenceKeypoint.new(0.53, Color3.fromRGB(255, 213, 91)),
+            ColorSequenceKeypoint.new(1, Color3.fromRGB(243, 81, 91)),
+        }),
+        Enabled = false,
+        Parent = self.healthFill,
+    })
     self.tracerLine = line(self.overlay, 4)
     self.tracerLine.AnchorPoint = Vector2.new(0.5, 0.5)
 
@@ -11066,6 +11218,7 @@ function ESPPreview:_build()
             AnchorPoint = anchor,
             BackgroundTransparency = 1,
             TextSize = 13,
+            TextTruncate = Enum.TextTruncate.AtEnd,
             ZIndex = 6,
             Parent = self.overlay,
         }, { FontFace = "TitleFont" })
@@ -11078,6 +11231,13 @@ function ESPPreview:_build()
     self.healthLabel.Size = UDim2.fromOffset(40, 12)
     self.healthLabel.TextSize = 12
     self.healthLabel.TextXAlignment = Enum.TextXAlignment.Right
+    window:Create("UIStroke", {
+        Color = outline,
+        Thickness = 1,
+        Transparency = 0.12,
+        Parent = self.healthLabel,
+    })
+    self.boneLines, self.badgeLabels, self.chamLines = {}, {}, {}
 
     self.hint = window:Create("TextLabel", {
         Text = locale.resolve("drag to rotate"),
@@ -11092,55 +11252,760 @@ function ESPPreview:_build()
         Parent = self.main,
     }, { TextColor3 = "ContentColor", FontFace = "Font" })
 
+    self:_buildDrag(self.main)
+end
+
+function ESPPreview:_buildViewport(parent)
+    local window = self.window
+    self.viewport = window:Create("ViewportFrame", {
+        Name = "Stage",
+        Size = UDim2.fromScale(1, 1),
+        BackgroundTransparency = 1,
+        ImageTransparency = 1,
+        Ambient = Color3.fromRGB(185, 185, 190),
+        LightColor = Color3.fromRGB(255, 255, 255),
+        LightDirection = Vector3.new(-0.35, -0.6, -1),
+        ZIndex = 2,
+        Parent = parent,
+    })
+    self.camera = Instance.new("Camera")
+    self.camera.FieldOfView = fieldOfView
+    self.camera.Parent = self.viewport
+    self.viewport.CurrentCamera = self.camera
+    self.world = Instance.new("WorldModel")
+    self.world.Parent = self.viewport
+end
+
+function ESPPreview:_buildDrag(parent)
+    local window = self.window
     -- dragging across the stage turns the character
     self.drag = window:Create("TextButton", {
         Name = "Drag",
         Text = "",
         AutoButtonColor = false,
+        Selectable = false,
         Size = UDim2.fromScale(1, 1),
         BackgroundTransparency = 1,
         ZIndex = 7,
-        Parent = self.main,
+        Parent = parent,
     })
     local userInput = variables.userInputService
     local changed, ended = signal(userInput, "InputChanged"), signal(userInput, "InputEnded")
     window:ConnectFor(self, self.drag.InputBegan, function(input)
-        local kind = input.UserInputType
-        if kind == Enum.UserInputType.MouseButton1 or kind == Enum.UserInputType.Touch then
-            self._dragging = true
-            self._dragFrom = input.Position.X
-        end
+        self:_beginGesture(input)
     end)
+    if self.partSelection then
+        window:ConnectFor(self, self.drag.MouseLeave, function()
+            self._hoverPoint = nil
+            self:_setHover(nil)
+        end)
+    end
     if not changed or not ended then
         return
     end
     window:ConnectFor(self, changed, function(input)
-        if not self._dragging then
-            return
-        end
-        local kind = input.UserInputType
-        if kind == Enum.UserInputType.MouseMovement or kind == Enum.UserInputType.Touch then
-            local x = input.Position.X
-            self.angle += (x - (self._dragFrom or x)) * dragTurn
-            self._dragFrom = x
-            self._lastDrag = os.clock()
-        end
+        self:_moveGesture(input)
     end)
     window:ConnectFor(self, ended, function(input)
-        local kind = input.UserInputType
-        if self._dragging and (kind == Enum.UserInputType.MouseButton1 or kind == Enum.UserInputType.Touch) then
-            self._dragging = false
-            self._lastDrag = os.clock()
-        end
+        self:_endGesture(input)
     end)
+end
+
+function ESPPreview:_line(parent, z)
+    return self.window:Create("Frame", {
+        BorderSizePixel = 0,
+        BackgroundColor3 = Color3.new(1, 1, 1),
+        ZIndex = z,
+        Parent = parent,
+    })
+end
+
+local function pointOf(input)
+    return Vector2.new(input.Position.X, input.Position.Y)
+end
+
+local function inside(point, size)
+    return point.X >= 0 and point.Y >= 0 and point.X < size.X and point.Y < size.Y
+end
+
+function ESPPreview:_lockTouchScroll()
+    local pages = {}
+    local node = self.main.Parent
+    while node do
+        if node:IsA("ScrollingFrame") then
+            local lock = scrollLocks[node]
+            if not lock then
+                lock = { count = 0, enabled = node.ScrollingEnabled }
+                scrollLocks[node] = lock
+                node.ScrollingEnabled = false
+            end
+            lock.count += 1
+            table.insert(pages, node)
+        end
+        node = node.Parent
+    end
+    self._touchScrollPages = pages
+end
+
+function ESPPreview:_releaseGesture()
+    self._gesture = nil
+    self._dragging = false
+    for _, node in self._touchScrollPages or {} do
+        local lock = scrollLocks[node]
+        lock.count -= 1
+        if lock.count == 0 then
+            scrollLocks[node] = nil
+            if node.Parent then
+                node.ScrollingEnabled = lock.enabled
+            end
+        end
+    end
+    self._touchScrollPages = nil
+end
+
+function ESPPreview:_beginGesture(input)
+    local kind = input.UserInputType
+    if
+        self._gesture
+        or (kind ~= Enum.UserInputType.MouseButton1 and kind ~= Enum.UserInputType.Touch)
+        or not self:_isVisible()
+    then
+        return
+    end
+    local origin = pointOf(input)
+    local touch = kind == Enum.UserInputType.Touch
+    local correction = Vector2.zero
+    if touch then
+        local pixel = origin - self.viewport.AbsolutePosition
+        local size = self.viewport.AbsoluteSize
+        -- GUI InputBegan already hit the drag surface. Try the alternate inset convention only
+        -- when the raw point falls outside that surface.
+        if not inside(pixel, size) and self.guiService and signal(self.guiService, "GetGuiInset") then
+            local inset = self.guiService:GetGuiInset()
+            if inside(pixel - inset, size) then
+                correction = -inset
+            elseif inside(pixel + inset, size) then
+                correction = inset
+            end
+        end
+        self:_lockTouchScroll()
+        self._hoverPoint = nil
+        self:_setHover(nil)
+    end
+    local now = os.clock()
+    self._gesture = {
+        input = input,
+        touch = touch,
+        correction = correction,
+        start = origin,
+        previous = origin,
+        moved = false,
+        time = now,
+        started = now,
+    }
+    self._dragging = true
+    self._spin = nil
+end
+
+function ESPPreview:_moveGesture(input)
+    local gesture = self._gesture
+    if not gesture then
+        if self.partSelection and input.UserInputType == Enum.UserInputType.MouseMovement then
+            self:_hoverAt(pointOf(input))
+        end
+        return
+    end
+    local touch = gesture.touch
+    if
+        (touch and input ~= gesture.input) or (not touch and input.UserInputType ~= Enum.UserInputType.MouseMovement)
+    then
+        return
+    end
+    local at = pointOf(input)
+    if not gesture.moved and (at - gesture.start).Magnitude >= (if touch then touchTolerance else tapTolerance) then
+        gesture.moved = true
+    end
+    if gesture.moved then
+        local now = os.clock()
+        local change = (at.X - gesture.previous.X) * dragTurn
+        self.angle += change
+        if change ~= 0 then
+            gesture.speed = math.clamp(change / math.max(now - gesture.time, 1 / 120), -250, 250)
+            self._lastDrag = now
+        end
+        gesture.time = now
+        gesture.previous = at
+        self._hoverPoint = nil
+        self:_setHover(nil)
+    end
+end
+
+function ESPPreview:_endGesture(input)
+    local gesture = self._gesture
+    if not gesture or input ~= gesture.input then
+        return
+    end
+    local now = os.clock()
+    local at = pointOf(input)
+    if input.UserInputState == Enum.UserInputState.Cancel or not self:_isVisible() then
+        self:_releaseGesture()
+        return
+    end
+    if gesture.touch and at ~= gesture.previous then
+        self:_moveGesture(input)
+    end
+    local lastMovement = self._lastDrag
+    self._lastDrag = now
+    self:_releaseGesture()
+    if gesture.moved or (at - gesture.start).Magnitude >= (if gesture.touch then touchTolerance else tapTolerance) then
+        self._lastTap = nil
+        if lastMovement and now - lastMovement < 0.1 then
+            self._spin = gesture.speed
+        end
+        return
+    end
+    if gesture.touch and now - gesture.started > touchTapTime then
+        self._lastTap = nil
+        return
+    end
+    local previous = self._lastTap
+    if
+        self.options.resetAngleOnDoubleClick
+        and previous
+        and now - previous.time <= doubleTapTime
+        and (at - previous.at).Magnitude <= 12
+    then
+        self._lastTap = nil
+        local startAngle = self.initialAngle or initialAngle
+        self.angle = startAngle + math.floor((self._renderAngle - startAngle + 180) / 360) * 360
+    else
+        self._lastTap = { at = at, time = now }
+    end
+    if self.partSelection then
+        local part = self:_pickPart(at + gesture.correction - self.viewport.AbsolutePosition)
+        local name = part and part.Name
+        self:SelectPart(if gesture.touch and name == self.selectedPart then nil else name)
+    end
+end
+
+function ESPPreview:_hoverAt(at)
+    if not self:_isVisible() then
+        return
+    end
+    local pixel = at - self.viewport.AbsolutePosition
+    local size = self.viewport.AbsoluteSize
+    self._hoverPoint = if pixel.X >= 0 and pixel.Y >= 0 and pixel.X < size.X and pixel.Y < size.Y then at else nil
+    local part = self._hoverPoint and self:_pickPart(pixel)
+    self:_setHover(part and part.Name)
+end
+
+function ESPPreview:_setHover(name)
+    if self.hoveredPart == name then
+        return
+    end
+    local previous = self.hoveredPart
+    self.hoveredPart = name
+    self:_updatePartTint(previous)
+    self:_updatePartTint(name)
+    self:_syncPartFeedback()
+end
+
+local function slab(origin, direction, half, near, far)
+    if math.abs(direction) < 1e-7 then
+        if math.abs(origin) > half then
+            return nil
+        end
+        return near, far
+    end
+    local a, b = (-half - origin) / direction, (half - origin) / direction
+    near = math.max(near, math.min(a, b))
+    far = math.min(far, math.max(a, b))
+    if far >= near and far > 0 then
+        return near, far
+    end
+    return nil
+end
+
+-- Origin and direction are already in the part's local space.
+function ESPPreview.rayBoxDistance(origin: Vector3, direction: Vector3, half: Vector3): number?
+    if direction == Vector3.zero then
+        return nil
+    end
+    local near, far = slab(origin.X, direction.X, half.X, -math.huge, math.huge)
+    if near == nil then
+        return nil
+    end
+    near, far = slab(origin.Y, direction.Y, half.Y, near, far)
+    if near == nil then
+        return nil
+    end
+    near, far = slab(origin.Z, direction.Z, half.Z, near, far)
+    if near == nil then
+        return nil
+    end
+    return if near > 0 then near else far
+end
+
+function ESPPreview:_pickPart(pixel)
+    if not self.partSelection or not self.model then
+        return nil
+    end
+    local size = self.viewport.AbsoluteSize
+    if size.X <= 0 or size.Y <= 0 or pixel.X < 0 or pixel.Y < 0 or pixel.X >= size.X or pixel.Y >= size.Y then
+        return nil
+    end
+    local tanHalf = math.tan(math.rad(self.camera.FieldOfView / 2))
+    local direction = Vector3.new(
+        (pixel.X * 2 / size.X - 1) * tanHalf * size.X / size.Y,
+        (1 - pixel.Y * 2 / size.Y) * tanHalf,
+        -1
+    ).Unit
+    local camera = self.camera.CFrame
+    local worldDirection = camera:VectorToWorldSpace(direction)
+    local hit, closest = nil, math.huge
+    for _, part in self.selectableParts do
+        local pose = part.CFrame
+        local distance = ESPPreview.rayBoxDistance(
+            pose:PointToObjectSpace(camera.Position),
+            pose:VectorToObjectSpace(worldDirection),
+            part.Size * 0.5
+        )
+        if distance and distance < closest then
+            hit, closest = self.pickOwners and self.pickOwners[part] or part, distance
+        end
+    end
+    return hit
+end
+
+function ESPPreview:_buildStudio()
+    local w = self.window
+    self.main.Size = UDim2.new(1, -20, 0, self.height + studioHeader + studioFooter)
+    local chrome = w:Create("Frame", {
+        Name = "StudioChrome",
+        Size = UDim2.fromScale(1, 1),
+        BackgroundTransparency = 1,
+        Visible = self._shown,
+        Parent = self.main,
+    })
+    self.studioChrome = chrome
+    local stage = w:Create("Frame", {
+        Name = "Studio",
+        Size = UDim2.new(1, -16, 0, self.height),
+        Position = UDim2.fromOffset(8, studioHeader),
+        BorderSizePixel = 0,
+        ClipsDescendants = true,
+        Parent = chrome,
+    }, { BackgroundColor3 = "StatBackground" })
+    w:Create("UICorner", { CornerRadius = UDim.new(0, 10), Parent = stage })
+    self.studioStage = stage
+    for _, item in { self.stageLight, self.floorShadow, self.viewport, self.overlay, self.hint, self.drag } do
+        item.Parent = stage
+    end
+    for index = 1, 7 do
+        w:Create("Frame", {
+            Position = UDim2.fromScale(index / 8, 0.12),
+            Size = UDim2.new(0, 1, 0.76, 0),
+            BackgroundTransparency = 0.94,
+            BorderSizePixel = 0,
+            Parent = stage,
+        }, { BackgroundColor3 = "AccentStroke" })
+    end
+    for index = 1, 5 do
+        w:Create("Frame", {
+            Position = UDim2.fromScale(0.04, index / 6),
+            Size = UDim2.new(0.92, 0, 0, 1),
+            BackgroundTransparency = 0.94,
+            BorderSizePixel = 0,
+            Parent = stage,
+        }, { BackgroundColor3 = "AccentStroke" })
+    end
+    local function label(text, y, height, color)
+        return w:Create("TextLabel", {
+            Text = text,
+            TextSize = 13,
+            TextTruncate = Enum.TextTruncate.AtEnd,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            BackgroundTransparency = 1,
+            Position = UDim2.fromOffset(14, y),
+            Size = UDim2.new(1, -28, 0, height),
+            Parent = chrome,
+        }, { TextColor3 = color, FontFace = "TitleFont" })
+    end
+    label(self.name, 0, studioHeader, "ContentColor")
+    self.partLabel = label("", studioHeader + self.height + 3, 22, "AccentStroke")
+    self.hoverLabel = w:Create("TextLabel", {
+        Name = "HoveredPart",
+        AnchorPoint = Vector2.new(0, 0),
+        AutomaticSize = Enum.AutomaticSize.X,
+        Size = UDim2.fromOffset(0, 22),
+        Position = UDim2.fromOffset(8, 10),
+        BackgroundColor3 = Color3.fromRGB(24, 32, 44),
+        BackgroundTransparency = 1,
+        TextColor3 = Color3.fromRGB(230, 240, 255),
+        TextTransparency = 1,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextSize = 11,
+        ZIndex = 6,
+        Parent = stage,
+    }, { FontFace = "TitleFont" })
+    w:Create("UIPadding", {
+        PaddingLeft = UDim.new(0, 8),
+        PaddingRight = UDim.new(0, 8),
+        Parent = self.hoverLabel,
+    })
+    w:Create("UICorner", { CornerRadius = UDim.new(0, 5), Parent = self.hoverLabel })
+    local strip = w:Create("Frame", {
+        Name = "Skins",
+        Size = UDim2.new(1, -16, 0, 44),
+        Position = UDim2.new(0, 8, 1, -49),
+        BorderSizePixel = 0,
+        Visible = false,
+        Parent = chrome,
+    }, { BackgroundColor3 = "StatBackground" })
+    w:Create("UICorner", { CornerRadius = UDim.new(0, 8), Parent = strip })
+    self.skinStrip = strip
+    self.skinLabel = w:Create("TextLabel", {
+        Size = UDim2.new(1, -88, 1, 0),
+        Position = UDim2.fromOffset(44, 0),
+        TextSize = 13,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+        BackgroundTransparency = 1,
+        Parent = strip,
+    }, { TextColor3 = "ContentColor", FontFace = "TitleFont" })
+    for _, step in { -1, 1 } do
+        local button = w:Create("TextButton", {
+            Name = if step < 0 then "PreviousSkin" else "NextSkin",
+            Text = if step < 0 then "‹" else "›",
+            TextSize = 24,
+            Selectable = false,
+            BackgroundTransparency = 1,
+            Size = UDim2.fromOffset(44, 44),
+            Position = if step < 0 then UDim2.new() else UDim2.new(1, -44, 0, 0),
+            Parent = strip,
+        }, { TextColor3 = "ContentColor", FontFace = "TitleFont" })
+        w:ConnectFor(self, button.Activated, function()
+            local index = self.skinIndex
+            if index and #self.skins > 1 then
+                self:SetSkin(self.skins[(index + step - 1) % #self.skins + 1].id)
+            end
+        end)
+    end
+    self.hint.Visible = false
+    self:_syncStudio()
+end
+
+function ESPPreview:GetSelectedPart()
+    return self.selectedPart
+end
+
+function ESPPreview:SelectPart(name, silent)
+    if not self.partSelection or (name ~= nil and not (self.partsByName and self.partsByName[name])) then
+        return false
+    end
+    if self.selectedPart ~= name then
+        local previous = self.selectedPart
+        self.selectedPart = name
+        self:_updatePartTint(previous)
+        self:_updatePartTint(name)
+        self:_syncPartFeedback()
+        if self.onPartSelect and not silent then
+            self.window:_runGuarded(self, self.onPartSelect, name)
+        end
+    end
+    return true
+end
+
+local function makePartTint(part, parent, scale)
+    local tint = part:Clone()
+    if not tint then
+        return nil
+    end
+    for _, child in tint:GetChildren() do
+        -- Parts with a legacy mesh need its geometry to match their silhouette.
+        if child:IsA("DataModelMesh") then
+            child:ClearAllChildren()
+            child.VertexColor = Vector3.one
+            if child:IsA("FileMesh") then
+                child.TextureId = ""
+                if not child:IsA("SpecialMesh") or child.MeshType == Enum.MeshType.FileMesh then
+                    child.Scale *= scale
+                end
+            end
+        else
+            child:Destroy()
+        end
+    end
+    if tint:IsA("MeshPart") then
+        tint.TextureID = ""
+    elseif tint:IsA("PartOperation") then
+        tint.UsePartColor = true
+    end
+    tint.Name = "PartTint"
+    tint.Size = part.Size * scale
+    tint.CFrame = part.CFrame
+    tint.PivotOffset = CFrame.identity
+    tint.Material = Enum.Material.SmoothPlastic
+    tint.MaterialVariant = ""
+    tint.Reflectance = 0
+    tint.Anchored = true
+    tint.CanCollide = false
+    tint.CanTouch = false
+    tint.CanQuery = false
+    tint.CastShadow = false
+    tint.Transparency = 1
+    tint.Parent = parent
+    return tint
+end
+
+function ESPPreview:_updatePartTint(name)
+    local tint = name and self.partTints and self.partTints[name]
+    if not tint then
+        return
+    end
+    local selected, hovered = self.selectedPart == name, self.hoveredPart == name
+    local color, transparency
+    if selected then
+        color = self:_color("selection")
+        if hovered then
+            color = color:Lerp(Color3.new(1, 1, 1), 0.27)
+        end
+        transparency = if hovered then 0.18 else 0.25
+    elseif hovered then
+        color, transparency = self:_color("hover"), 0.35
+    else
+        transparency = 1
+    end
+    if color then
+        tint.Color = color
+    end
+    tint.Transparency = transparency
+    for _, entry in (self.wearableTints and self.wearableTints[name]) or {} do
+        if color then
+            entry.tint.Color = color
+        end
+        entry.tint.Transparency = transparency
+    end
+end
+
+-- Walk outward from the body through rigid joints. Body pieces are already visited so
+-- a weld crossing two body assemblies never changes their selection names.
+function ESPPreview:_mapWearables(copy)
+    local owners, links, members, handles, bodyAttachments = {}, {}, {}, {}, {}
+    local known = {}
+    for _, entry in self.parts do
+        local part = entry.part
+        if part.Name ~= "HumanoidRootPart" and not part:FindFirstAncestorWhichIsA("Tool") then
+            known[part] = true
+            local accessory = part:FindFirstAncestorWhichIsA("Accessory")
+            if accessory then
+                members[accessory] = members[accessory] or {}
+                table.insert(members[accessory], part)
+                if part.Name == "Handle" then
+                    handles[accessory] = part
+                end
+            end
+        end
+    end
+    local function link(a, b)
+        if not a or not b or a == b or not known[a] or not known[b] then
+            return
+        end
+        links[a] = links[a] or {}
+        links[b] = links[b] or {}
+        table.insert(links[a], b)
+        table.insert(links[b], a)
+    end
+    for _, joint in copy:GetDescendants() do
+        if joint:IsA("Weld") or joint:IsA("WeldConstraint") then
+            link(joint.Part0, joint.Part1)
+        elseif joint:IsA("RigidConstraint") and joint.Attachment0 and joint.Attachment1 then
+            link(joint.Attachment0.Parent, joint.Attachment1.Parent)
+        end
+    end
+    local queue = table.clone(self.selectableParts)
+    for _, body in queue do
+        owners[body] = body
+        for _, attachment in body:GetChildren() do
+            if attachment:IsA("Attachment") then
+                bodyAttachments[attachment.Name] = bodyAttachments[attachment.Name] or attachment
+            end
+        end
+    end
+    for accessory, parts in members do
+        local handle = handles[accessory] or parts[1]
+        for _, part in parts do
+            link(handle, part)
+        end
+    end
+    local index = 1
+    local function propagate()
+        while index <= #queue do
+            local part = queue[index]
+            index += 1
+            for _, neighbor in links[part] or {} do
+                if not owners[neighbor] then
+                    owners[neighbor] = owners[part]
+                    table.insert(queue, neighbor)
+                end
+            end
+        end
+    end
+    propagate()
+    -- Some imported accessories retain only named attachments in their clone.
+    local aligned = {}
+    for accessory, parts in members do
+        local handle = handles[accessory] or parts[1]
+        if not owners[handle] then
+            for _, attachment in handle:GetChildren() do
+                local target = attachment:IsA("Attachment") and bodyAttachments[attachment.Name]
+                if target then
+                    local owner = target.Parent
+                    owners[handle] = owner
+                    table.insert(queue, handle)
+                    local offset = target.CFrame * attachment.CFrame:Inverse()
+                    for _, part in parts do
+                        aligned[part] = offset * handle.CFrame:ToObjectSpace(part.CFrame)
+                    end
+                    break
+                end
+            end
+        end
+    end
+    propagate()
+    self.pickOwners = owners
+    self.wearableOffsets = {}
+    for _, part in queue do
+        local owner = owners[part]
+        if owner ~= part then
+            self.wearableOffsets[part] = {
+                owner = owner,
+                offset = aligned[part] or owner.CFrame:ToObjectSpace(part.CFrame),
+            }
+            if part.Transparency < 1 then
+                table.insert(self.selectableParts, part)
+            end
+        end
+    end
+end
+
+function ESPPreview:GetSkin()
+    return self.skinIndex and self.skins[self.skinIndex].id
+end
+
+function ESPPreview:SetSkins(skins, selected, silent)
+    if not self.studio or type(skins) ~= "table" then
+        return false
+    end
+    local nextSkins, byId = {}, {}
+    for _, config in skins do
+        if
+            type(config) ~= "table"
+            or type(config.id) ~= "string"
+            or config.id == ""
+            or byId[config.id]
+            or (config.name ~= nil and type(config.name) ~= "string")
+            or (config.color ~= nil and typeof(config.color) ~= "Color3")
+            or (config.material ~= nil and (typeof(config.material) ~= "EnumItem" or config.material.EnumType ~= Enum.Material))
+            or (config.parts ~= nil and type(config.parts) ~= "table")
+        then
+            return false
+        end
+        local parts = {}
+        for name, color in config.parts or {} do
+            if type(name) ~= "string" or typeof(color) ~= "Color3" then
+                return false
+            end
+            parts[name] = color
+        end
+        table.insert(nextSkins, {
+            id = config.id,
+            name = config.name or config.id,
+            color = config.color,
+            material = config.material,
+            parts = parts,
+        })
+        byId[config.id] = #nextSkins
+    end
+    if selected ~= nil and not byId[selected] then
+        return false
+    end
+    local previous = self:GetSkin()
+    self.skins, self.skinsById = nextSkins, byId
+    self.skinIndex = byId[selected or previous] or (if #nextSkins > 0 then 1 else nil)
+    self:_applyChams()
+    self:_syncStudio()
+    if self.onSkinChange and not silent and self:GetSkin() ~= previous then
+        self.window:_runGuarded(self, self.onSkinChange, self:GetSkin())
+    end
+    return true
+end
+
+function ESPPreview:SetSkin(id, silent)
+    local index = self.skinsById[id]
+    if not index then
+        return false
+    end
+    if index ~= self.skinIndex then
+        self.skinIndex = index
+        self:_applyChams()
+        self:_syncStudio()
+        if self.onSkinChange and not silent then
+            self.window:_runGuarded(self, self.onSkinChange, id)
+        end
+    end
+    return true
+end
+
+function ESPPreview:_syncStudio()
+    if not self.studio then
+        return
+    end
+    self:_syncPartFeedback()
+    local active = self.skinIndex and self.skins[self.skinIndex]
+    self.skinStrip.Visible = active ~= nil
+    self.skinLabel.Text = if active then ("%s  ·  %d / %d"):format(active.name, self.skinIndex, #self.skins) else ""
+    self.main.Size = UDim2.new(1, -20, 0, self.height + studioHeader + (if active then studioFooter else 30))
+end
+
+local function partLabel(name)
+    return (name:gsub("(%l)(%u)", "%1 %2"))
+end
+
+function ESPPreview:_syncPartFeedback()
+    if not self.partLabel then
+        return
+    end
+    local selected = self.selectedPart
+    local text = if selected
+        then "Selected: " .. partLabel(selected)
+        elseif self.partSelection then "Select a body part · Drag to rotate"
+        else "Drag to rotate"
+    if self.partLabel.Text ~= text then
+        self.partLabel.Text = text
+        self.partLabel.TextTransparency = if selected then 0.65 else 0
+        self.window:_reveal(self.partLabel, { TextTransparency = 0 }, self._shown and selected ~= nil, feedbackTween)
+    end
+    local hover = self.hoveredPart
+    if hover ~= self._displayedHover then
+        self._displayedHover = hover
+        if hover then
+            self.hoverLabel.Text = partLabel(hover)
+        end
+        local reduceMotion = signal(self.guiService, "ReducedMotionEnabled") == true
+        self.window:_reveal(self.hoverLabel, {
+            TextTransparency = if hover then 0 else 1,
+            BackgroundTransparency = if hover then 0.14 else 1,
+            Position = UDim2.fromOffset(8, if hover or reduceMotion then 8 else 11),
+        }, self._shown, feedbackTween)
+    end
 end
 
 -- The character on the stage: the model given, or the player's own. A copy - nothing it does
 -- touches the real one.
 function ESPPreview:SetCharacter(model: Instance?)
-    if self.model then
-        self.model:Destroy()
-        self.model = nil
+    if self._removed then
+        return false
     end
     if model == nil then
         local players = service("Players")
@@ -11158,6 +12023,9 @@ function ESPPreview:SetCharacter(model: Instance?)
     if not ok or not copy then
         return false
     end
+    if self.model then
+        self.model:Destroy()
+    end
 
     -- the weapon: whatever tool it is holding
     local tool = copy:FindFirstChildWhichIsA("Tool")
@@ -11168,6 +12036,7 @@ function ESPPreview:SetCharacter(model: Instance?)
         self.health, self.maxHealth = humanoid.Health, math.max(humanoid.MaxHealth, 1)
         humanoid.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
     end
+    self.baseHealth = self.health
     self.displayName = model.Name
     local players = service("Players")
     local owner = players and players:GetPlayerFromCharacter(model)
@@ -11175,78 +12044,255 @@ function ESPPreview:SetCharacter(model: Instance?)
         self.displayName = owner.DisplayName
     end
 
-    pcall(ESPPreview.restPose, copy)
-
     self.parts = {}
+    local visibleParts, canonicalParts = {}, {}
+    self.partsByName = {}
     for _, descendant in copy:GetDescendants() do
         if descendant:IsA("BaseScript") or descendant:IsA("Sound") or descendant:IsA("ParticleEmitter") then
             descendant:Destroy()
         elseif descendant:IsA("BasePart") then
             descendant.Anchored = true
             descendant.CanCollide = false
+            descendant.LocalTransparencyModifier = 0
+            local visibleBody = descendant.Transparency < 1
+                and descendant.Name ~= "HumanoidRootPart"
+                and not descendant:FindFirstAncestorWhichIsA("Accessory")
+                and not descendant:FindFirstAncestorWhichIsA("Tool")
+            descendant.CanQuery = false
+            if visibleBody then
+                table.insert(visibleParts, descendant)
+                if bodyNames[descendant.Name] and descendant.Parent == copy then
+                    table.insert(canonicalParts, descendant)
+                end
+            end
             table.insert(self.parts, {
                 part = descendant,
                 color = descendant.Color,
                 material = descendant.Material,
-                transparency = descendant.Transparency,
             })
         end
     end
-
-    -- stand it at the origin, facing the camera
-    local root = copy.PrimaryPart or copy:FindFirstChild("HumanoidRootPart")
-    if root and root:IsA("BasePart") then
-        copy:PivotTo(root.CFrame:ToObjectSpace(copy:GetPivot()))
+    self.bodyParts = if humanoid and #canonicalParts > 0 then canonicalParts else visibleParts
+    self.selectableParts = {}
+    for _, part in self.bodyParts do
+        if not self.partsByName[part.Name] then
+            self.partsByName[part.Name] = part
+            table.insert(self.selectableParts, part)
+        end
     end
-    self.basePivot = copy:GetPivot()
-    copy.Parent = self.viewport
+
     self.model = copy
-
-    local box, size = copy:GetBoundingBox()
-    self.modelHeight = size.Y
-    self.modelCentre = box.Position
-    self:_frame(box.Position, size)
-
-    self:_applyChams()
-    self:_draw()
-    return true
-end
-
--- The camera: far enough back that the box - its nearest face, turned whichever way - fits the
--- room between the name over it and the words under it, and aimed so it sits in that room.
-function ESPPreview:_frame(centre: Vector3, size: Vector3)
-    local stage = self.height
-    local target = stage * boxShare
-    local tanHalf = math.tan(math.rad(fieldOfView / 2))
-    -- turned, the model reaches this far towards the camera
-    local reach = math.max(size.X, size.Z) / 2
-    local distance = size.Y * stage / (2 * tanHalf * target) + reach
-    -- the box's middle sits this far over the stage's
-    local lift = (roomAbove + target / 2) - stage / 2
-    local shift = -lift * (2 * distance * tanHalf) / stage
-    local aim = centre + Vector3.new(0, -shift, 0)
-    self.camera.CFrame = CFrame.lookAt(aim + Vector3.new(0, 0, -distance), aim)
-end
-
--- The chams: every part in one colour, see-through by the option's amount.
-function ESPPreview:_applyChams()
-    local on = self.options.chams == true
-    local color = self:_color("chams")
-    local transparency = math.clamp(tonumber(self.options.chamsTransparency) or 0.4, 0, 0.95)
-    for _, entry in self.parts or {} do
-        local part = entry.part
-        if part.Parent then
-            if on and entry.transparency < 1 then
-                part.Color = color
-                part.Material = Enum.Material.SmoothPlastic
-                part.Transparency = transparency
+    self.hoveredPart, self._hoverPoint = nil, nil
+    if self.selectedPart and not self.partsByName[self.selectedPart] then
+        self.selectedPart = nil
+    end
+    self.partTints = {}
+    self.wearableTints = {}
+    self:_mapWearables(copy)
+    self:_poseModel()
+    if self.partSelection and #self.selectableParts > 0 then
+        local tints = Instance.new("Folder")
+        tints.Name = "PartTints"
+        -- Keep editor feedback out of the separate Chams render.
+        tints.Archivable = false
+        tints.Parent = copy
+        for _, part in self.selectableParts do
+            local body = self.pickOwners[part] or part
+            if body == part then
+                self.partTints[part.Name] = makePartTint(part, tints, 1.025)
             else
-                part.Color = entry.color
-                part.Material = entry.material
-                part.Transparency = entry.transparency
+                local tint = makePartTint(part, tints, 1.02)
+                if tint then
+                    local group = self.wearableTints[body.Name] or {}
+                    self.wearableTints[body.Name] = group
+                    table.insert(group, { part = part, tint = tint })
+                end
             end
         end
     end
+    copy.Parent = self.world
+    self:_applyChams()
+    self:_syncStudio()
+    self._drawDirty = true
+    return true
+end
+
+function ESPPreview:_poseModel()
+    ESPPreview.restPose(self.model, self.options.pose, self.wearableOffsets)
+    self.basePivot = self.model:GetPivot()
+    self._posedAngle, self._framedSize, self._healthBounds = nil, nil, nil
+    if self.chamModel then
+        self.chamModel:Destroy()
+        self.chamModel = nil
+    end
+    for name, tint in self.partTints do
+        tint.CFrame = self.partsByName[name].CFrame
+    end
+    for _, group in self.wearableTints do
+        for _, entry in group do
+            entry.tint.CFrame = entry.part.CFrame
+        end
+    end
+
+    self:_measureBody()
+end
+
+function ESPPreview:_measureBody()
+    local points = {}
+    local minimum = Vector3.new(math.huge, math.huge, math.huge)
+    local maximum = -minimum
+    local function addPart(part)
+        local half = part.Size * 0.5
+        for _, x in signs do
+            for _, y in signs do
+                for _, z in signs do
+                    local at = part.CFrame:PointToWorldSpace(Vector3.new(x * half.X, y * half.Y, z * half.Z))
+                    minimum = minimum:Min(at)
+                    maximum = maximum:Max(at)
+                    table.insert(points, at)
+                end
+            end
+        end
+    end
+    for _, part in self.bodyParts do
+        addPart(part)
+    end
+    -- Also allow models made entirely of accessories or otherwise unnamed display geometry.
+    if #points == 0 then
+        for _, entry in self.parts do
+            if entry.part.Transparency < 1 and entry.part.Name ~= "HumanoidRootPart" then
+                addPart(entry.part)
+            end
+        end
+    end
+    local centre = if #points > 0 then (minimum + maximum) * 0.5 else self.basePivot.Position
+    self.modelCentre = centre
+    self.modelExtent = if #points > 0 then maximum - minimum else Vector3.zero
+    self.modelHeight = self.modelExtent.Y
+    for index, at in points do
+        points[index] = at - centre
+    end
+    self.bodyOffsets = points
+end
+
+function ESPPreview:_compactBadgeGrid(stage)
+    if #self.badges == 0 or not (self.window._compactTouch or stage.X < 210) then
+        return nil
+    end
+    local cols = math.clamp(math.floor((stage.X - 12) / 47), 1, #self.badges)
+    return cols, math.ceil(#self.badges / cols)
+end
+
+function ESPPreview:_frame(stage: Vector2)
+    local options = self.options
+    local top = if options.name then 18 else 6
+    local _, badgeRows = self:_compactBadgeGrid(stage)
+    local bottom = 6
+        + (if options.distance then 14 else 0)
+        + (if options.weapon then 14 else 0)
+        + (if badgeRows then badgeRows * 16 else 0)
+    local labeled = options.name or options.distance or options.weapon
+    local coverage = math.min(if labeled then 0.82 else 0.88, (stage.Y - top - bottom) / stage.Y)
+    local tanHalf = math.tan(math.rad(self.camera.FieldOfView / 2))
+    local verticalSlope = tanHalf * math.max(0.2, coverage)
+    local horizontalSlope = tanHalf * 0.88 * stage.X / stage.Y
+    -- Fit the posed body across a full turn without adding the deepest point's margin to every limb.
+    local horizontalFit = math.sqrt(1 + 1 / horizontalSlope ^ 2)
+    local distance = 0.15
+    for _, at in self.bodyOffsets do
+        local radius = math.sqrt(at.X ^ 2 + at.Z ^ 2)
+        distance = math.max(distance, math.abs(at.Y) / verticalSlope + radius, radius * horizontalFit)
+    end
+    local shift = (top - bottom) * distance * tanHalf / stage.Y
+    local aim = self.modelCentre + Vector3.new(0, shift, 0)
+    self.camera.CFrame = CFrame.lookAt(aim + Vector3.new(0, 0, -distance), aim)
+end
+
+-- ViewportFrame doesn't composite native Highlight. Render the filled shape in its own
+-- viewport, so clothing and mesh textures on the original remain intact underneath the tint.
+function ESPPreview:_setChamFill()
+    if not self.model then
+        return
+    end
+    local transparency =
+        math.clamp(tonumber(self.options.chamsFillTransparency or self.options.chamsTransparency) or 0.4, 0, 1)
+    if self.options.chams ~= true or transparency == 1 then
+        if self.chamViewport then
+            self.chamViewport.Visible = false
+        end
+        if self.chamModel then
+            self.chamModel:Destroy()
+            self.chamModel = nil
+        end
+        return
+    end
+    if not self.chamViewport then
+        self.chamViewport = self.window:Create("ViewportFrame", {
+            Name = "ChamFill",
+            Size = UDim2.fromScale(1, 1),
+            BackgroundTransparency = 1,
+            Ambient = Color3.new(1, 1, 1),
+            LightColor = outline,
+            CurrentCamera = self.camera,
+            ZIndex = 3,
+            Parent = self.viewport.Parent,
+        })
+    end
+    if not self.chamModel then
+        local mask = self.model:Clone()
+        if not mask then
+            return
+        end
+        for _, item in mask:GetDescendants() do
+            if
+                item:IsA("Decal")
+                or item:IsA("SurfaceAppearance")
+                or item:IsA("Clothing")
+                or item:IsA("ShirtGraphic")
+                or item:IsA("BodyColors")
+                or item:IsA("CharacterMesh")
+                or item:IsA("Humanoid")
+            then
+                item:Destroy()
+            elseif item:IsA("DataModelMesh") then
+                item.VertexColor = Vector3.one
+                if item:IsA("SpecialMesh") then
+                    item.TextureId = ""
+                end
+            elseif item:IsA("BasePart") then
+                if item:IsA("MeshPart") then
+                    item.TextureID = ""
+                end
+                item.Material = Enum.Material.SmoothPlastic
+                item.MaterialVariant = ""
+                item.Reflectance = 0
+                item.Color = Color3.new(1, 1, 1)
+                item.Transparency = if item.Transparency < 1 then 0 else 1
+            end
+        end
+        mask.Parent = self.chamViewport
+        self.chamModel = mask
+    end
+    self.chamViewport.ImageTransparency = transparency
+    self.chamViewport.ImageColor3 = self.options.chamsFillColor or self:_color("chams")
+    self.chamViewport.Visible = self._shown
+end
+
+function ESPPreview:_applyChams()
+    self:_setChamFill()
+    local skin = self.skinIndex and self.skins[self.skinIndex]
+    for _, entry in self.parts or {} do
+        local part = entry.part
+        if part.Parent then
+            part.Color = skin and (skin.parts[part.Name] or skin.color) or entry.color
+            part.Material = skin and skin.material or entry.material
+        end
+    end
+    self:_updatePartTint(self.selectedPart)
+    if self.hoveredPart ~= self.selectedPart then
+        self:_updatePartTint(self.hoveredPart)
+    end
+    self._drawDirty = true
 end
 
 -- Any of the options CreateESPPreview takes; the preview redraws at once.
@@ -11254,13 +12300,28 @@ function ESPPreview:Set(properties)
     if type(properties) ~= "table" then
         return
     end
+    local previousPose = self.options.pose
     self:_readOptions(properties)
+    if self.model and self.options.pose ~= previousPose then
+        self:_poseModel()
+    end
+    if properties.autoRotate ~= nil then
+        self:SetAutoRotate(properties.autoRotate)
+    end
+    if properties.animateHealth ~= nil then
+        self:SetAnimateHealth(properties.animateHealth)
+    end
     self:_applyChams()
-    self:_draw()
+    self._framedSize = nil
 end
 
 function ESPPreview:Get()
-    return table.clone(self.options)
+    local options = table.clone(self.options)
+    options.badges = {}
+    for _, badge in self.badges do
+        table.insert(options.badges, table.clone(badge))
+    end
+    return options
 end
 
 function ESPPreview:SetAutoRotate(on: boolean)
@@ -11271,8 +12332,92 @@ end
 function ESPPreview:SetAnimateHealth(on: boolean)
     self.animateHealth = on == true
     if not self.animateHealth then
-        self.health = self.maxHealth
-        self:_draw()
+        self.health = self.baseHealth or self.maxHealth
+        self._drawDirty = true
+    end
+end
+
+function ESPPreview:_isVisible()
+    local window = self.window
+    if not self._shown or window.hidden or window.minimised or window.unloaded then
+        return false
+    end
+    local node = self.main
+    while node do
+        if node:IsA("GuiObject") and not node.Visible then
+            return false
+        elseif node:IsA("ScreenGui") and not node.Enabled then
+            return false
+        end
+        if node.Parent == window.elements then
+            local current = window.elementsLayout and window.elementsLayout.CurrentPage
+            if (current and current ~= node) or (window.selectedTab and node ~= window.selectedTab.tabPage) then
+                return false
+            end
+        end
+        node = node.Parent
+    end
+    return self.main.Parent ~= nil
+end
+
+function ESPPreview:_tick(delta)
+    if not self.model or not self:_isVisible() then
+        if self._wasVisible or self._gesture then
+            self._wasVisible = false
+            self:_releaseGesture()
+            self._spin, self._hoverPoint = nil, nil
+            self:_setHover(nil)
+        end
+        return
+    end
+    local size = self.viewport.AbsoluteSize
+    if size.X <= 0 or size.Y <= 0 then
+        return
+    end
+    local scale = if self.window.contentScale then math.max(self.window.contentScale.Scale, 0.01) else 1
+    size /= scale
+    local changed = not self._wasVisible or self._drawDirty
+    self._wasVisible = true
+    local compact = self.window._compactTouch == true
+    if size ~= self._framedSize or compact ~= self._framedCompact then
+        self:_frame(size)
+        self._framedSize, self._framedCompact = size, compact
+        changed = true
+    end
+    local step = math.min(delta, 0.05)
+    if self._spin then
+        self.angle += self._spin * step
+        self._spin *= math.exp(-9 * step)
+        if math.abs(self._spin) < 2 then
+            self._spin = nil
+        end
+    elseif
+        self.autoRotate
+        and not self._dragging
+        and (not self._lastDrag or os.clock() - self._lastDrag > resumeAfter)
+    then
+        self.angle += turnSpeed * step
+    end
+    if self.angle ~= self._renderAngle then
+        local remaining = self.angle - self._renderAngle
+        self._renderAngle = if math.abs(remaining) < 0.06
+            then self.angle
+            else self._renderAngle + remaining * (1 - math.exp(-22 * step))
+        changed = true
+    end
+    local healthChanged = false
+    if self.animateHealth and (self.options.healthBar or self.options.healthText) then
+        self._healthTime = (self._healthTime or 0) + step
+        local share = 0.53 + 0.47 * math.cos(self._healthTime * healthCycle)
+        local health = math.floor((self.maxHealth or 100) * share + 0.5)
+        healthChanged = self.health ~= health
+        self.health = health
+    end
+    if changed then
+        self._drawDirty = false
+        self:_draw(size)
+    elseif healthChanged and self._healthBounds then
+        self:_drawHealth(table.unpack(self._healthBounds))
     end
 end
 
@@ -11282,24 +12427,12 @@ function ESPPreview:_startLoop()
         return
     end
     self.window:ConnectFor(self, stepped, function(delta)
-        if not self._shown or not self.model or self.window.hidden or self.window.minimised then
-            return
-        end
-        -- only while it is on screen: a hidden tab's page has no size
-        if self.main.AbsoluteSize.X <= 0 then
-            return
-        end
-        local idle = not self._dragging and (not self._lastDrag or os.clock() - self._lastDrag > resumeAfter)
-        if self.autoRotate and idle then
-            self.angle += turnSpeed * delta
-        end
-        if self.animateHealth then
-            -- down to a sliver and back to full, about every six seconds
-            local share = 0.53 + 0.47 * math.cos(os.clock() * healthCycle)
-            self.health = (self.maxHealth or 100) * share
-        end
-        self:_draw()
+        self:_tick(delta)
     end)
+end
+
+function ESPPreview:_stopLoop()
+    self:_releaseGesture()
 end
 
 -- Place one stroke of the box: a line from a to b, over its dark edge.
@@ -11314,32 +12447,35 @@ local function placeStroke(part, a: Vector2, b: Vector2, thickness: number)
     part.edge.Visible = true
 end
 
-function ESPPreview:_draw()
-    if not self.model or not self.basePivot then
-        self.overlay.Visible = false
-        return
+function ESPPreview:_positionModel()
+    if self._posedAngle ~= self._renderAngle then
+        local centre = self.modelCentre
+        self._bodyPose = CFrame.new(centre) * CFrame.Angles(0, math.rad(self._renderAngle), 0)
+        local pivot = self._bodyPose * CFrame.new(-centre) * self.basePivot
+        self.model:PivotTo(pivot)
+        if self.chamModel then
+            self.chamModel:PivotTo(pivot)
+        end
+        self._posedAngle = self._renderAngle
     end
-    self.model:PivotTo(CFrame.Angles(0, math.rad(self.angle), 0) * self.basePivot)
+end
 
-    local size = self.viewport.AbsoluteSize
-    if size.X <= 0 or size.Y <= 0 then
-        return
+function ESPPreview:_draw(size)
+    self:_positionModel()
+    if self._hoverPoint and not self._dragging then
+        self:_hoverAt(self._hoverPoint)
     end
 
-    -- the model's box, projected: its eight corners through the camera
-    local box, extent = self.model:GetBoundingBox()
-    local half = extent / 2
+    local bodyInCamera = self.camera.CFrame:ToObjectSpace(self._bodyPose)
+    local focalLength = size.Y / (2 * math.tan(math.rad(self.camera.FieldOfView / 2)))
     local minX, minY, maxX, maxY = math.huge, math.huge, -math.huge, -math.huge
-    for _, sx in { -1, 1 } do
-        for _, sy in { -1, 1 } do
-            for _, sz in { -1, 1 } do
-                local point = box:PointToWorldSpace(Vector3.new(half.X * sx, half.Y * sy, half.Z * sz))
-                local screen = ESPPreview.project(self.camera.CFrame, fieldOfView, size, point)
-                if screen then
-                    minX, minY = math.min(minX, screen.X), math.min(minY, screen.Y)
-                    maxX, maxY = math.max(maxX, screen.X), math.max(maxY, screen.Y)
-                end
-            end
+    for _, point in self.bodyOffsets do
+        local at = bodyInCamera:PointToWorldSpace(point)
+        if at.Z < 0 then
+            local scale = focalLength / -at.Z
+            local x, y = size.X * 0.5 + at.X * scale, size.Y * 0.5 - at.Y * scale
+            minX, minY = math.min(minX, x), math.min(minY, y)
+            maxX, maxY = math.max(maxX, x), math.max(maxY, y)
         end
     end
     if minX == math.huge then
@@ -11355,6 +12491,14 @@ function ESPPreview:_draw()
 
     local options = self.options
     local boxColor = self:_color("box")
+    local thickness = math.clamp(tonumber(options.boxThickness) or 1, 1, 8)
+    self.boxFill.Visible = options.boxFill == true
+    if self.boxFill.Visible then
+        self.boxFill.BackgroundColor3 = self.colors.boxFill or boxColor
+        self.boxFill.BackgroundTransparency = math.clamp(tonumber(options.boxFillTransparency) or 0.82, 0, 1)
+        self.boxFill.Position = UDim2.fromOffset(minX, minY)
+        self.boxFill.Size = UDim2.fromOffset(width, height)
+    end
     for _, part in self.boxParts do
         part.stroke.Visible = false
         part.edge.Visible = false
@@ -11363,10 +12507,10 @@ function ESPPreview:_draw()
     if options.box == "Full" then
         local tl, tr, bl, br =
             Vector2.new(minX, minY), Vector2.new(maxX, minY), Vector2.new(minX, maxY), Vector2.new(maxX, maxY)
-        placeStroke(self.boxParts[1], tl, tr, 1)
-        placeStroke(self.boxParts[2], bl, br, 1)
-        placeStroke(self.boxParts[3], tl, bl, 1)
-        placeStroke(self.boxParts[4], tr, br, 1)
+        placeStroke(self.boxParts[1], tl, tr, thickness)
+        placeStroke(self.boxParts[2], bl, br, thickness)
+        placeStroke(self.boxParts[3], tl, bl, thickness)
+        placeStroke(self.boxParts[4], tr, br, thickness)
     elseif options.box == "Corner" then
         local run = math.floor(math.min(width, height) * cornerLength)
         local corners = {
@@ -11377,8 +12521,8 @@ function ESPPreview:_draw()
         }
         for index, corner in corners do
             local at, dx, dy = corner[1], corner[2], corner[3]
-            placeStroke(self.boxParts[index * 2 - 1], at, at + Vector2.new(dx * run, 0), 1)
-            placeStroke(self.boxParts[index * 2], at, at + Vector2.new(0, dy * run), 1)
+            placeStroke(self.boxParts[index * 2 - 1], at, at + Vector2.new(dx * run, 0), thickness)
+            placeStroke(self.boxParts[index * 2], at, at + Vector2.new(0, dy * run), thickness)
         end
     end
 
@@ -11386,37 +12530,38 @@ function ESPPreview:_draw()
     local centreX = (minX + maxX) / 2
     self.nameLabel.Visible = options.name == true
     self.nameLabel.Text = tostring(self.displayName or "")
+    local compact = self.window._compactTouch or size.X < 210
+    local edge = math.max(6, size.X - 6)
+    local nameLeft = 6
+    if compact and options.healthText then
+        local healthRight = if minX < 38 then 45 else minX - (if options.healthBar then 10 else 3)
+        nameLeft = math.clamp(healthRight + 4, 6, edge)
+    end
+    local nameWidth = math.min(200, edge - nameLeft)
+    local nameX = math.clamp(centreX - nameWidth * 0.5, nameLeft, math.max(nameLeft, edge - nameWidth))
+        + nameWidth * 0.5
+    self.nameLabel.Size = UDim2.fromOffset(nameWidth, 14)
     self.nameLabel.TextColor3 = self:_color("name")
-    self.nameLabel.Position = UDim2.fromOffset(centreX, minY - 3)
+    self.nameLabel.Position = UDim2.fromOffset(nameX, minY - 3)
     local below = maxY + 3
+    local belowWidth = math.clamp(size.X - 12, 0, 200)
+    local belowX = math.clamp(centreX - belowWidth * 0.5, 6, math.max(6, edge - belowWidth)) + belowWidth * 0.5
     self.distanceLabel.Visible = options.distance == true
     self.distanceLabel.Text = "24m"
     self.distanceLabel.TextColor3 = self:_color("distance")
-    self.distanceLabel.Position = UDim2.fromOffset(centreX, below)
+    self.distanceLabel.Size = UDim2.fromOffset(belowWidth, 14)
+    self.distanceLabel.Position = UDim2.fromOffset(belowX, below)
     if options.distance == true then
         below += 14
     end
     self.weaponLabel.Visible = options.weapon == true
     self.weaponLabel.Text = tostring(self.weaponName or "None")
     self.weaponLabel.TextColor3 = self:_color("weapon")
-    self.weaponLabel.Position = UDim2.fromOffset(centreX, below)
+    self.weaponLabel.Size = UDim2.fromOffset(belowWidth, 14)
+    self.weaponLabel.Position = UDim2.fromOffset(belowX, below)
 
-    -- the health bar down the left side, green when full and red when low
-    local share = math.clamp((self.health or 100) / (self.maxHealth or 100), 0, 1)
-    self.healthBack.Visible = options.healthBar == true
-    self.healthBack.Position = UDim2.fromOffset(minX - 7, minY - 1)
-    self.healthBack.Size = UDim2.fromOffset(4, height + 2)
-    self.healthFill.AnchorPoint = Vector2.new(0, 1)
-    self.healthFill.Position = UDim2.new(0, 1, 1, -1)
-    self.healthFill.Size = UDim2.new(0, 2, 0, math.max(math.floor(height * share), 1))
-    self.healthFill.BackgroundColor3 = self.colors.health
-        or Color3.fromRGB(235, 64, 64):Lerp(Color3.fromRGB(96, 221, 127), share)
-    self.healthLabel.Visible = options.healthText == true
-    self.healthLabel.Text = tostring(math.floor((self.health or 100) + 0.5))
-    self.healthLabel.TextColor3 = self:_color("healthText")
-    -- the number rides the top of the bar's fill, falling and rising with it
-    local fillTop = minY + height * (1 - share)
-    self.healthLabel.Position = UDim2.fromOffset(minX - (if options.healthBar then 10 else 3), math.floor(fillTop))
+    self._healthBounds = { minX, minY, height, compact }
+    self:_drawHealth(minX, minY, height, compact)
 
     -- the tracer: from the foot of the stage to the foot of the box
     local from = Vector2.new(size.X / 2, size.Y)
@@ -11427,6 +12572,226 @@ function ESPPreview:_draw()
     self.tracerLine.Position = UDim2.fromOffset((from.X + to.X) / 2, (from.Y + to.Y) / 2)
     self.tracerLine.Size = UDim2.fromOffset(span.Magnitude, 1)
     self.tracerLine.Rotation = math.deg(math.atan2(span.Y, span.X))
+    self:_drawRig(size)
+    self:_drawBadges(size, minX, minY, maxX)
+end
+
+function ESPPreview:_drawHealth(minX, minY, height, compact)
+    local options = self.options
+    -- the health bar down the left side, green when full and red when low
+    local share = math.clamp((self.health or 100) / (self.maxHealth or 100), 0, 1)
+    self.healthBack.Visible = options.healthBar == true
+    local barWidth = if options.healthGradient then 5 else 4
+    self.healthBack.Position = UDim2.fromOffset(if compact then math.max(2, minX - 7) else minX - 7, minY - 1)
+    self.healthBack.Size = UDim2.fromOffset(barWidth, height + 2)
+    self.healthFill.AnchorPoint = Vector2.new(0, 1)
+    self.healthFill.Position = UDim2.new(0, 1, 1, -1)
+    self.healthFill.Size = UDim2.new(0, barWidth - 2, 0, math.max(math.floor(height * share), 1))
+    self.healthFill.Visible = share > 0
+    self.healthGradient.Enabled = options.healthGradient == true
+    if self.healthGradient.Enabled then
+        self.healthFill.BackgroundColor3 = Color3.new(1, 1, 1)
+        self.healthGradient.Offset = Vector2.new(0, -(1 - share) * 0.7)
+    else
+        self.healthFill.BackgroundColor3 = self.colors.health
+            or Color3.fromRGB(235, 64, 64):Lerp(Color3.fromRGB(96, 221, 127), share)
+    end
+    self.healthLabel.Visible = options.healthText == true
+    self.healthLabel.Text = tostring(math.floor((self.health or 100) + 0.5))
+    self.healthLabel.TextColor3 = self:_color("healthText")
+    -- the number rides the top of the bar's fill, falling and rising with it
+    local fillTop = minY + height * (1 - share)
+    if compact and minX < 38 then
+        self.healthLabel.AnchorPoint = Vector2.new(0, 0.5)
+        self.healthLabel.TextXAlignment = Enum.TextXAlignment.Left
+        self.healthLabel.Position = UDim2.fromOffset(5, 9)
+    else
+        self.healthLabel.AnchorPoint = Vector2.new(1, 0.5)
+        self.healthLabel.TextXAlignment = Enum.TextXAlignment.Right
+        self.healthLabel.Position = UDim2.fromOffset(minX - (if options.healthBar then 10 else 3), math.floor(fillTop))
+    end
+end
+
+local function placeSegment(line, from, to, thickness, color, transparency)
+    local span = to - from
+    local middle = (from + to) / 2
+    line.Position = UDim2.fromOffset(middle.X, middle.Y)
+    line.Size = UDim2.fromOffset(span.Magnitude + thickness * 0.5, thickness)
+    line.Rotation = math.deg(math.atan2(span.Y, span.X))
+    line.BackgroundColor3 = color
+    line.BackgroundTransparency = transparency
+    line.Visible = true
+end
+
+function ESPPreview:_segment(pool, index, z)
+    if not pool[index] then
+        local segment = self:_line(self.overlay, z)
+        segment.AnchorPoint = Vector2.new(0.5, 0.5)
+        pool[index] = segment
+    end
+    return pool[index]
+end
+
+local function hideUnused(pool, count)
+    for index = count + 1, #pool do
+        pool[index].Visible = false
+    end
+end
+
+-- A small convex hull gives the projected outline of each rig part, even when rotated.
+local function projectedHull(part, project)
+    local points = {}
+    local half = part.Size * 0.5
+    for _, x in { -1, 1 } do
+        for _, y in { -1, 1 } do
+            for _, z in { -1, 1 } do
+                local at = project(part.CFrame:PointToWorldSpace(Vector3.new(x * half.X, y * half.Y, z * half.Z)))
+                if not at then
+                    return {}
+                end
+                table.insert(points, at)
+            end
+        end
+    end
+    table.sort(points, function(a, b)
+        return a.X < b.X or (a.X == b.X and a.Y < b.Y)
+    end)
+    local hull = {}
+    local function add(p, limit)
+        while #hull > limit do
+            local first = hull[#hull] - hull[#hull - 1]
+            local second = p - hull[#hull]
+            if first.X * second.Y - first.Y * second.X > 0 then
+                break
+            end
+            table.remove(hull)
+        end
+        table.insert(hull, p)
+    end
+    for _, p in points do
+        add(p, 1)
+    end
+    local lowerCount = #hull
+    for index = #points - 1, 1, -1 do
+        add(points[index], lowerCount)
+    end
+    table.remove(hull)
+    return hull
+end
+
+function ESPPreview:_drawRig(size)
+    local options = self.options
+    local camera = self.camera.CFrame
+    local fov = self.camera.FieldOfView
+    local function project(point)
+        return ESPPreview.project(camera, fov, size, point)
+    end
+    local boneCount = 0
+    if options.skeleton == true then
+        local projected = {}
+        local color = self:_color("skeleton")
+        local function joint(name)
+            if projected[name] == nil then
+                local part = self.partsByName[name]
+                projected[name] = part and project(part.Position) or false
+            end
+            return projected[name]
+        end
+        for _, pair in rigLinks do
+            local from, to = joint(pair[1]), joint(pair[2])
+            if from and to then
+                boneCount += 1
+                placeSegment(self:_segment(self.boneLines, boneCount, 6), from, to, 1.35, color, 0.08)
+            end
+        end
+    end
+    hideUnused(self.boneLines, boneCount)
+
+    local head = options.headDot and self.partsByName.Head
+    local dotAt = head and project(head.Position)
+    if dotAt then
+        if not self.dot then
+            self.dot = self:_line(self.overlay, 7)
+            self.dot.Size = UDim2.fromOffset(6, 6)
+            self.dot.AnchorPoint = Vector2.new(0.5, 0.5)
+            self.window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = self.dot })
+            self.window:Create("UIStroke", { Color = outline, Thickness = 1, Parent = self.dot })
+        end
+        self.dot.Position = UDim2.fromOffset(dotAt.X, dotAt.Y)
+        self.dot.BackgroundColor3 = self:_color("headDot")
+        self.dot.Visible = true
+    elseif self.dot then
+        self.dot.Visible = false
+    end
+
+    local lineCount = 0
+    local function drawContour(part, thickness, color, transparency)
+        local hull = projectedHull(part, project)
+        for index, point in hull do
+            lineCount += 1
+            placeSegment(
+                self:_segment(self.chamLines, lineCount, 7),
+                point,
+                hull[index % #hull + 1],
+                thickness,
+                color,
+                transparency
+            )
+        end
+    end
+    local chamTransparency = math.clamp(tonumber(options.chamsOutlineTransparency) or 1, 0, 1)
+    if options.chams == true and chamTransparency < 1 then
+        local color = options.chamsOutlineColor or self.colors.chamsOutline or self:_color("chams")
+        for _, part in self.partsByName do
+            drawContour(part, 0.95, color, chamTransparency)
+        end
+    end
+    hideUnused(self.chamLines, lineCount)
+end
+
+function ESPPreview:_drawBadges(size, minX, minY, maxX)
+    local count = 0
+    local availableRight, availableLeft = size.X - maxX - 11, minX - 15
+    local right = availableRight >= 48 or availableRight >= availableLeft
+    local cols, rows = self:_compactBadgeGrid(size)
+    local room = if cols
+        then math.min(78, math.floor((size.X - 12) / cols) - 4)
+        else math.floor(math.min(if right then availableRight else availableLeft, 78))
+    if room >= 22 then
+        for index, badge in self.badges do
+            local top = if rows
+                then size.Y - (rows - math.floor((index - 1) / cols)) * 16 - 2
+                else minY + (index - 1) * 16
+            if top + 13 > size.Y then
+                break
+            end
+            local label = self.badgeLabels[index]
+            if not label then
+                label = self.window:Create("TextLabel", {
+                    ZIndex = 7,
+                    TextSize = 10,
+                    TextTruncate = Enum.TextTruncate.AtEnd,
+                    BackgroundColor3 = Color3.fromRGB(19, 26, 36),
+                    BackgroundTransparency = 0.24,
+                    Parent = self.overlay,
+                }, { FontFace = "TitleFont" })
+                self.window:Create("UICorner", { CornerRadius = UDim.new(0, 3), Parent = label })
+                self.badgeLabels[index] = label
+            end
+            local width = math.min(room, math.max(26, #badge.text * 6 + 9))
+            label.Text = badge.text
+            label.TextColor3 = badge.color or self:_color("badge")
+            local left = if cols
+                then 6 + ((index - 1) % cols) * (room + 4)
+                elseif right then maxX + 7
+                else minX - width - 13
+            label.Position = UDim2.fromOffset(left, top)
+            label.Size = UDim2.fromOffset(width, 13)
+            label.Visible = true
+            count += 1
+        end
+    end
+    hideUnused(self.badgeLabels, count)
 end
 
 function ESPPreview:_searchText(): string
@@ -11436,6 +12801,14 @@ end
 function ESPPreview:_setShown(shown, animate)
     local window = self.window
     self._shown = shown
+    if self.studioChrome then
+        self.studioChrome.Visible = shown
+    end
+    if not shown then
+        self:_releaseGesture()
+        self._hoverPoint, self._spin, self._lastTap = nil, nil, nil
+        self:_setHover(nil)
+    end
     if shown then
         window:_revealCommon(self, animate)
     else
@@ -11443,13 +12816,14 @@ function ESPPreview:_setShown(shown, animate)
     end
     local glass = self:_glass()
     window:_reveal(self.viewport, { ImageTransparency = if shown then glass * 0.6 else 1 }, animate)
-    window:_reveal(self.stageLight, { ImageTransparency = if shown then 0.93 + 0.07 * glass else 1 }, animate)
+    window:_reveal(self.stageLight, { ImageTransparency = if shown then 0.86 + 0.14 * glass else 1 }, animate)
     window:_reveal(self.floorShadow, { ImageTransparency = if shown then 0.5 + 0.5 * glass else 1 }, animate)
     window:_reveal(self.hint, { TextTransparency = if shown then 0.55 else 1 }, animate)
-    self.overlay.Visible = shown and self.model ~= nil
-    if shown then
-        self:_draw()
+    if self.chamViewport then
+        self.chamViewport.Visible = shown and self.chamModel ~= nil
     end
+    self.overlay.Visible = false
+    self._drawDirty = true
 end
 
 -- How see-through the window has been made (Settings > Window transparency): the stage follows
@@ -11463,10 +12837,9 @@ function ESPPreview:_refreshTheme()
     if self._shown then
         local glass = self:_glass()
         self.viewport.ImageTransparency = glass * 0.6
-        self.stageLight.ImageTransparency = 0.93 + 0.07 * glass
+        self.stageLight.ImageTransparency = 0.86 + 0.14 * glass
         self.floorShadow.ImageTransparency = 0.5 + 0.5 * glass
     end
-    self:_draw()
 end
 
 function ESPPreview:_minWidth(): number
@@ -11474,10 +12847,12 @@ function ESPPreview:_minWidth(): number
 end
 
 function ESPPreview:Remove()
-    if self.model then
-        self.model:Destroy()
+    if self._removed then
+        return
     end
-    self.main:Destroy()
+    elementLifecycle.teardown(self.window, { self })
+    self.window:DestroySubtree(self.main)
+    self.model, self.chamModel = nil, nil
 end
 
 moveable(ESPPreview)
@@ -13999,6 +15374,9 @@ function Group:CreateColorSwatch(properties)
 end
 function Group:CreateESPPreview(properties)
     return self:_add("esppreview", properties)
+end
+function Group:CreateSkinPreview(properties)
+    return self:_add("skinpreview", properties)
 end
 function Group:CreateDashboard(properties)
     return self:_add("dashboard", properties)
@@ -28346,7 +29724,7 @@ end
 -- The field awake (searching) or at rest: wider or back to its width, the edge and the glyph in
 -- the accent or back to the quiet stroke.
 function search.layoutHeader(window)
-    if not window.searchField then
+    if not window.searchField or not window.searchInput then
         return
     end
     window.searchInput.Visible = window._searchFieldShown == true
@@ -28831,15 +30209,6 @@ function search._buildField(window)
 
         Parent = slot,
     }, { BackgroundColor3 = "StatBackground" })
-    window.searchField = slot
-    window:Connect(window.main:GetPropertyChangedSignal("AbsoluteSize"), function()
-        search.layoutHeader(window)
-    end)
-    window:Connect(window.actionsListLayout:GetPropertyChangedSignal("AbsoluteContentSize"), function()
-        if window._compactTouch then
-            search.layoutHeader(window)
-        end
-    end)
     window.searchPill = field
     window:Create("UICorner", { CornerRadius = UDim.new(0, 7), Parent = field })
     window.searchStroke = window:Create("UIStroke", {
@@ -28902,6 +30271,18 @@ function search._buildField(window)
     }
     window:Connect(slot.MouseButton1Click, function()
         search.toggle(window)
+    end)
+
+    -- An icon lookup can yield while Roblox is still sizing the header.
+    -- Publish the field and watch layout only once the search input exists.
+    window.searchField = slot
+    window:Connect(window.main:GetPropertyChangedSignal("AbsoluteSize"), function()
+        search.layoutHeader(window)
+    end)
+    window:Connect(window.actionsListLayout:GetPropertyChangedSignal("AbsoluteContentSize"), function()
+        if window._compactTouch then
+            search.layoutHeader(window)
+        end
     end)
 end
 
@@ -29782,6 +31163,597 @@ end
 moveable(ShimmerLabel)
 
 return ShimmerLabel
+]=====]
+
+sources["components/skinpreview"] = [=====[
+--!nonstrict
+
+-- Copyright (c) 2026 Corridon Capital
+-- This Source Code Form is subject to the terms of the Mozilla Public
+-- License, v. 2.0. If a copy of the MPL was not distributed with this
+-- file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+local ESPPreview = require(script.Parent.esppreview)
+local moveable = require(script.Parent.Parent.utility.moveable)
+local variables = require(script.Parent.Parent.utility.variables)
+
+local SkinPreview = setmetatable({ __type = "SkinPreview" }, { __index = ESPPreview })
+SkinPreview.__index = SkinPreview
+
+local inset = 8
+local target = 44
+
+local function isModel(source)
+    return typeof(source) == "Instance" and (source:IsA("Model") or source:IsA("Tool") or source:IsA("BasePart"))
+end
+
+local function clone(source)
+    local wasArchivable = source.Archivable
+    source.Archivable = true
+    local ok, copy = pcall(source.Clone, source)
+    source.Archivable = wasArchivable
+    return if ok then copy else nil
+end
+
+local function stageModel(source)
+    if not isModel(source) then
+        return nil
+    end
+    local copy = clone(source)
+    if not copy then
+        return nil
+    end
+    local model = copy
+    if not copy:IsA("Model") then
+        model = Instance.new("Model")
+        model.Name = copy.Name
+        copy.Parent = model
+    end
+    local visible = false
+    for _, object in model:GetDescendants() do
+        if not object:IsDescendantOf(model) then
+            continue
+        end
+        if object:IsA("BasePart") then
+            object.Anchored = true
+            object.CanCollide = false
+            object.CanTouch = false
+            object.CanQuery = false
+            object.LocalTransparencyModifier = 0
+            visible = visible or object.Transparency < 1
+        elseif object:IsA("Humanoid") then
+            object.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+        elseif
+            object:IsA("LuaSourceContainer")
+            or object:IsA("Sound")
+            or object:IsA("ParticleEmitter")
+            or object:IsA("Beam")
+            or object:IsA("Trail")
+            or object:IsA("Animator")
+            or object:IsA("Fire")
+            or object:IsA("Smoke")
+            or object:IsA("Sparkles")
+            or object:IsA("ProximityPrompt")
+            or object:IsA("ClickDetector")
+        then
+            object:Destroy()
+        end
+    end
+    if not visible then
+        model:Destroy()
+        return nil
+    end
+    return model
+end
+
+local function asset(value)
+    if value == nil or value == "" then
+        return ""
+    end
+    if type(value) == "number" and value > 0 and value < math.huge and value % 1 == 0 then
+        return "rbxassetid://" .. string.format("%.0f", value)
+    end
+    if type(value) == "string" then
+        if value:match("^%d+$") then
+            return "rbxassetid://" .. value
+        end
+        if value:match("^rbxassetid://%d+$") or value:match("^rbxasset://.+") or value:match("^rbxthumb://.+") then
+            return value
+        end
+    end
+    return nil
+end
+
+local function readSkin(config)
+    if type(config) ~= "table" or (config.model ~= nil and not isModel(config.model)) then
+        return nil
+    end
+    local texture = if config.textureId ~= nil then asset(config.textureId) else nil
+    local surface = config.surfaceAppearance
+    if
+        (config.textureId ~= nil and texture == nil)
+        or (config.color ~= nil and typeof(config.color) ~= "Color3")
+        or (config.material ~= nil and (typeof(config.material) ~= "EnumItem" or config.material.EnumType ~= Enum.Material))
+        or (surface ~= nil and (typeof(surface) ~= "Instance" or not surface:IsA("SurfaceAppearance")))
+    then
+        return nil
+    end
+    local values = { Color = config.color, Material = config.material }
+    for _, key in { "transparency", "reflectance" } do
+        local value = config[key]
+        if value ~= nil then
+            if type(value) ~= "number" or value ~= value or value < 0 or value > 1 then
+                return nil
+            end
+            values[if key == "transparency" then "Transparency" else "Reflectance"] = value
+        end
+    end
+    local filter
+    if config.partName ~= nil or config.partNames ~= nil then
+        filter = {}
+        if config.partName ~= nil then
+            if type(config.partName) ~= "string" then
+                return nil
+            end
+            filter[config.partName] = true
+        end
+        if config.partNames ~= nil then
+            if type(config.partNames) ~= "table" then
+                return nil
+            end
+            for _, name in config.partNames do
+                if type(name) ~= "string" then
+                    return nil
+                end
+                filter[name] = true
+            end
+        end
+    end
+    return {
+        model = config.model,
+        texture = texture,
+        values = values,
+        filter = filter,
+        surface = surface,
+        styled = texture ~= nil or surface ~= nil or next(values) ~= nil,
+    }
+end
+
+function SkinPreview.new(tab, properties)
+    properties = if type(properties) == "table" then properties else {}
+    local self = setmetatable({
+        tab = tab,
+        window = tab.window,
+        name = tostring(properties.name or properties.title or "Skin Preview"),
+        height = math.max(tonumber(properties.height) or 180, 112),
+        guiService = variables.guiService,
+        options = { resetAngleOnDoubleClick = true },
+        badges = {},
+        angle = 23,
+        _renderAngle = 23,
+        initialAngle = 23,
+        autoRotate = properties.autoRotate == true,
+        callback = properties.callback,
+        items = {},
+        byName = {},
+        _baseImage = "",
+        mode = "3D",
+        _preferredMode = "3D",
+        showModeSwitch = properties.showModeSwitch ~= false,
+        forgetState = true,
+    }, SkinPreview)
+    self:_build()
+    if properties.model then
+        self:SetModel(properties.model)
+    end
+    if properties.image then
+        self:SetImage(properties.image)
+    end
+    if properties.items then
+        self:SetItems(properties.items, properties.selected)
+    elseif not self.model and self._baseImage ~= "" then
+        self:_setMode("IMG")
+    end
+    if properties.mode then
+        self:SetMode(properties.mode)
+    end
+    self:_syncChrome()
+    self:_startLoop()
+    return self
+end
+
+function SkinPreview:_build()
+    local w = self.window
+    self.main = w:Create("Frame", {
+        Name = self.name,
+        BorderSizePixel = 0,
+        ClipsDescendants = true,
+        BackgroundTransparency = 1,
+        Parent = self.tab.tabPage,
+    }, { BackgroundTransparency = "ElementTransparency" })
+    self.stroke = w:StyleElementBody(self.main)
+    self.storage = Instance.new("Folder")
+    self.storage.Name = "StoredAppearance"
+    self.storage.Parent = self.main
+    local function label(parent, text, position, size)
+        return w:Create("TextLabel", {
+            Text = text,
+            TextSize = 13,
+            TextTruncate = Enum.TextTruncate.AtEnd,
+            BackgroundTransparency = 1,
+            Position = position,
+            Size = size,
+            Parent = parent,
+        }, { TextColor3 = "ContentColor", FontFace = "TitleFont" })
+    end
+    self.title = label(self.main, self.name, UDim2.fromOffset(12, 0), UDim2.new(1, -24, 0, target))
+    self.title.TextXAlignment = Enum.TextXAlignment.Left
+    local stage = w:Create("Frame", {
+        Name = "Display",
+        BorderSizePixel = 0,
+        ClipsDescendants = true,
+        Position = UDim2.fromOffset(inset, target),
+        Size = UDim2.new(1, -2 * inset, 0, self.height),
+        Parent = self.main,
+    }, { BackgroundColor3 = "StatBackground" })
+    w:Create("UICorner", { CornerRadius = UDim.new(0, 8), Parent = stage })
+    self:_buildViewport(stage)
+    self:_buildDrag(stage)
+    self.image = w:Create("ImageLabel", {
+        Name = "Image",
+        Image = "",
+        ScaleType = Enum.ScaleType.Fit,
+        BackgroundTransparency = 1,
+        Size = UDim2.new(1, -24, 1, -24),
+        Position = UDim2.fromOffset(12, 12),
+        Parent = stage,
+    })
+    self.emptyLabel = label(stage, "", UDim2.new(), UDim2.fromScale(1, 1))
+    self.emptyLabel.TextTransparency = 0.35
+    local function button(parent, text, position, action)
+        local control = w:Create("TextButton", {
+            Text = text,
+            TextSize = 13,
+            Selectable = false,
+            BorderSizePixel = 0,
+            BackgroundTransparency = 0.55,
+            Size = UDim2.fromOffset(target, target),
+            Position = position,
+            Parent = parent,
+        }, { BackgroundColor3 = "StatBackground", TextColor3 = "ContentColor", FontFace = "TitleFont" })
+        w:Create("UICorner", { CornerRadius = UDim.new(0, 7), Parent = control })
+        w:ConnectFor(self, control.Activated, action)
+        return control
+    end
+    self.modeButtons = {}
+    if self.showModeSwitch then
+        self.title.Size = UDim2.new(1, -104, 0, target)
+        for index, mode in { "3D", "IMG" } do
+            self.modeButtons[mode] = button(self.main, mode, UDim2.new(1, -6 - (3 - index) * target, 0, 0), function()
+                self:SetMode(mode)
+            end)
+        end
+    end
+    self.picker = w:Create("Frame", {
+        BackgroundTransparency = 1,
+        Position = UDim2.fromOffset(inset, target + self.height + 4),
+        Size = UDim2.new(1, -2 * inset, 0, target),
+        Parent = self.main,
+    })
+    self.itemLabel = label(self.picker, "", UDim2.fromOffset(target, 0), UDim2.new(1, -2 * target, 1, 0))
+    button(self.picker, "‹", UDim2.new(), function()
+        self:_stepItem(-1)
+    end)
+    button(self.picker, "›", UDim2.new(1, -target, 0, 0), function()
+        self:_stepItem(1)
+    end)
+end
+
+function SkinPreview:_syncChrome()
+    local is3D = self.mode == "3D"
+    self.viewport.Visible = is3D
+    self.image.Visible = not is3D
+    self.drag.Visible = is3D and self.model ~= nil
+    self.emptyLabel.Text = if is3D and not self.model
+        then "No model"
+        elseif not is3D and self.image.Image == "" then "No image"
+        else ""
+    for mode, button in self.modeButtons do
+        button.BackgroundTransparency = if mode == self.mode then 0.05 else 0.75
+    end
+    local entry = self.items[self.index]
+    self.picker.Visible = entry ~= nil
+    self.itemLabel.Text = if entry then ("%s  ·  %d / %d"):format(entry.item.name, self.index, #self.items) else ""
+    self.main.Size = UDim2.new(1, -20, 0, self.height + target + inset + (if entry then target + 4 else 0))
+end
+
+function SkinPreview:_mount(model)
+    if self.model == model then
+        return
+    end
+    self:_releaseGesture()
+    self._spin = nil
+    if self.model then
+        if self.model == self.baseModel then
+            self.model:PivotTo(self.basePivot)
+            self.model.Parent = self.storage
+        else
+            self.model:Destroy()
+        end
+    end
+    self.model = model
+    self._posedAngle, self._framedSize = nil, nil
+    self._drawDirty = true
+    if model then
+        self.parts, self.bodyParts = {}, {}
+        for _, part in model:GetDescendants() do
+            if part:IsA("BasePart") then
+                table.insert(self.parts, { part = part })
+                if part.Transparency < 1 then
+                    table.insert(self.bodyParts, part)
+                end
+            end
+        end
+        self.basePivot = model:GetPivot()
+        self:_measureBody()
+        self.basePivot = CFrame.new(-self.modelCentre) * self.basePivot
+        self.modelCentre = Vector3.zero
+        model:PivotTo(self.basePivot)
+        model.Parent = self.world
+        local extent = self.modelExtent
+        self.initialAngle = if extent.Z > extent.X and extent.Z > extent.Y then 67 else 23
+        self.angle, self._renderAngle = self.initialAngle, self.initialAngle
+    end
+    self:_syncChrome()
+end
+
+function SkinPreview:SetModel(source)
+    local model = if source ~= nil then stageModel(source) else nil
+    if (source ~= nil and not model) or self._removed then
+        if model then
+            model:Destroy()
+        end
+        return false
+    end
+    self:_restoreAppearance()
+    local previous = self.baseModel
+    self.baseModel = model
+    self:_mount(model)
+    if previous and previous.Parent then
+        previous:Destroy()
+    end
+    return true
+end
+
+function SkinPreview:SetImage(value)
+    local image = asset(value)
+    if image == nil or self._removed then
+        return false
+    end
+    self._baseImage = image
+    self.image.Image = image
+    self:_syncChrome()
+    return true
+end
+
+function SkinPreview:SetMode(mode)
+    if self._removed or (mode ~= "3D" and mode ~= "IMG") then
+        return false
+    end
+    self._preferredMode = mode
+    self:_setMode(mode)
+    return true
+end
+
+function SkinPreview:_setMode(mode)
+    if mode ~= self.mode then
+        self:_releaseGesture()
+        self._spin, self._lastTap = nil, nil
+        self.mode = mode
+        self._drawDirty = true
+        self:_syncChrome()
+    end
+end
+
+function SkinPreview:_restoreAppearance()
+    for _, change in self._appearance or {} do
+        for key, value in change.values do
+            change.object[key] = value
+        end
+        if change.applied then
+            change.applied:Destroy()
+            for _, original in change.originals do
+                original.Parent = change.object
+            end
+        end
+    end
+    self._appearance = nil
+end
+
+function SkinPreview:_applySkin(style, useBase)
+    local current = if useBase then self.baseModel else self.model
+    local model = if style.model then stageModel(style.model) else current
+    if not model or self._removed then
+        if style.model and model then
+            model:Destroy()
+        end
+        return false
+    end
+    self:_restoreAppearance()
+    self:_mount(model)
+    local changes = {}
+    self._appearance = changes
+    for _, part in model:GetDescendants() do
+        if not part:IsA("BasePart") or (style.filter and not style.filter[part.Name]) then
+            continue
+        end
+        local previous = { object = part, values = {} }
+        table.insert(changes, previous)
+        for key, value in style.values do
+            previous.values[key] = part[key]
+            part[key] = value
+        end
+        if style.texture ~= nil and part:IsA("MeshPart") then
+            previous.values.TextureID = part.TextureID
+            part.TextureID = style.texture
+        elseif style.texture ~= nil then
+            for _, mesh in part:GetChildren() do
+                if mesh:IsA("SpecialMesh") then
+                    table.insert(changes, { object = mesh, values = { TextureId = mesh.TextureId } })
+                    mesh.TextureId = style.texture
+                end
+            end
+        end
+        if style.surface and part:IsA("MeshPart") then
+            local appearance = clone(style.surface)
+            if appearance then
+                previous.applied, previous.originals = appearance, {}
+                for _, child in part:GetChildren() do
+                    if child:IsA("SurfaceAppearance") then
+                        table.insert(previous.originals, child)
+                        child.Parent = self.storage
+                    end
+                end
+                appearance.Parent = part
+            end
+        end
+    end
+    return true
+end
+
+function SkinPreview:ApplySkin(config)
+    local style = readSkin(config)
+    return style ~= nil and self:_applySkin(style, false)
+end
+
+function SkinPreview:ResetSkin()
+    if self._removed then
+        return false
+    end
+    self:_restoreAppearance()
+    self:_mount(self.baseModel)
+    return true
+end
+
+function SkinPreview:SetItems(items, selected)
+    if self._removed or type(items) ~= "table" then
+        return false
+    end
+    local entries, byName = {}, {}
+    for index, item in items do
+        if type(index) ~= "number" or index % 1 ~= 0 or index < 1 or index > #items then
+            return false
+        end
+        local style = readSkin(item)
+        if not style or type(item.name) ~= "string" or item.name == "" or byName[item.name] then
+            return false
+        end
+        local image = if item.image ~= nil then asset(item.image) else nil
+        if item.image ~= nil and image == nil then
+            return false
+        end
+        byName[item.name] = index
+        local publicItem = table.clone(item)
+        if item.partNames then
+            publicItem.partNames = table.clone(item.partNames)
+        end
+        entries[index] = { item = publicItem, style = style, image = image }
+    end
+    for index = 1, #items do
+        if not entries[index] then
+            return false
+        end
+    end
+    local current = self.items[self.index]
+    local wanted = selected or (current and byName[current.item.name]) or 1
+    local previousItems, previousNames, previousIndex = self.items, self.byName, self.index
+    self.items, self.byName, self.index = entries, byName, nil
+    if #entries == 0 then
+        self:ResetSkin()
+        self.image.Image = self._baseImage
+    elseif not self:Select(wanted, true) then
+        self.items, self.byName, self.index = previousItems, previousNames, previousIndex
+        return false
+    end
+    self:_syncChrome()
+    return true
+end
+
+function SkinPreview:Select(indexOrName, silent)
+    local index = if type(indexOrName) == "string" then self.byName[indexOrName] else indexOrName
+    local entry = if type(index) == "number" then self.items[index] else nil
+    if not entry or self._removed then
+        return false
+    end
+    local style = entry.style
+    if style.model or style.styled then
+        if not self:_applySkin(style, true) then
+            return false
+        end
+    else
+        self:ResetSkin()
+    end
+    local image = entry.image or self._baseImage
+    self.image.Image = image
+    if (not self.model or (entry.image and not style.model and not style.styled)) and image ~= "" then
+        self:_setMode("IMG")
+    elseif self.model then
+        self:_setMode(if image == "" then "3D" else self._preferredMode)
+    end
+    local changed = self.index ~= index
+    self.index = index
+    self:_syncChrome()
+    if changed and not silent and self.callback then
+        self.window:_runGuarded(self, self.callback, table.clone(entry.item), index)
+    end
+    return true
+end
+
+function SkinPreview:_stepItem(step)
+    if #self.items > 1 then
+        self:Select((self.index + step - 1) % #self.items + 1)
+    end
+end
+
+function SkinPreview:_tick(delta)
+    if self.mode == "3D" then
+        ESPPreview._tick(self, delta)
+    end
+end
+
+function SkinPreview:_stopLoop()
+    self:_releaseGesture()
+    self.baseModel, self.model, self._appearance = nil, nil, nil
+    self.items, self.byName = {}, {}
+end
+
+function SkinPreview:_draw()
+    self:_positionModel()
+end
+
+function SkinPreview:_setShown(shown, animate)
+    self._shown = shown
+    if shown then
+        self.window:_revealCommon(self, animate)
+    else
+        self.window:_hideCommon(self, animate)
+        self:_releaseGesture()
+        self._spin, self._lastTap = nil, nil
+    end
+    self.viewport.ImageTransparency = if shown then self:_glass() * 0.6 else 1
+end
+
+function SkinPreview:_refreshTheme()
+    self.viewport.ImageTransparency = if self._shown then self:_glass() * 0.6 else 1
+end
+
+function SkinPreview:_searchText()
+    return self.name
+end
+
+moveable(SkinPreview)
+
+return SkinPreview
 ]=====]
 
 sources["components/slider"] = [=====[
@@ -34235,6 +36207,11 @@ end
 function Tab:CreateESPPreview(properties)
     functions.validateProperties("ESPPreview", properties)
     return self:_register(require(script.Parent.esppreview).new(self, properties))
+end
+
+function Tab:CreateSkinPreview(properties)
+    functions.validateProperties("SkinPreview", properties)
+    return self:_register(require(script.Parent.skinpreview).new(self, properties))
 end
 
 -- A hub's home page in one call - see dashboard.luau's own header.
@@ -52123,22 +54100,55 @@ export type ColorSwatch = Moveable & {
     Remove: (self: ColorSwatch) -> (),
 }
 
+export type ESPPreviewSkin = {
+    id: string,
+    name: string?,
+    color: Color3?,
+    material: Enum.Material?,
+    parts: { [string]: Color3 }?,
+}
+
+export type ESPPreviewBadge = {
+    text: string,
+    color: Color3?,
+}
+
 export type ESPPreviewProps = {
     title: string?,
     height: number?, -- the stage's height (default 170)
     character: Model?, -- the model to show; default the player's own, following a respawn
+    pose: ("Natural" | "Neutral")?, -- default "Natural"
     autoRotate: boolean?, -- default true
     animateHealth: boolean?, -- the health rising and falling by itself (default true)
+    studio: boolean?,
+    partSelection: boolean?,
+    onPartSelect: ((name: string?) -> ())?,
+    skins: { ESPPreviewSkin }?,
+    selectedSkin: string?,
+    onSkinChange: ((id: string?) -> ())?,
     box: (string | boolean)?, -- "Full", "Corner" or false
+    boxThickness: number?, -- 1-8 UI pixels
+    boxFill: boolean?,
+    boxFillTransparency: number?,
     name: boolean?,
     distance: boolean?,
     weapon: boolean?,
     healthBar: boolean?,
     healthText: boolean?,
+    healthGradient: boolean?,
     tracer: boolean?,
+    skeleton: boolean?,
+    headDot: boolean?,
+    badges: { ESPPreviewBadge }?,
+    resetAngleOnDoubleClick: boolean?,
     chams: boolean?,
-    chamsTransparency: number?, -- 0-1
-    -- a colour per piece: box, name, distance, weapon, healthText, tracer, chams, health
+    chamsTransparency: number?, -- legacy fill transparency, 0-1
+    chamsFillColor: Color3?,
+    chamsFillTransparency: number?,
+    chamsOutlineColor: Color3?,
+    chamsOutlineTransparency: number?,
+    -- box, boxFill, name, distance, weapon, health, healthText, tracer, skeleton,
+    -- headDot, badge, chams, chamsOutline, selection, hover
     colors: { [string]: Color3 }?,
 }
 
@@ -52146,9 +54156,61 @@ export type ESPPreview = Moveable & {
     Set: (self: ESPPreview, props: ESPPreviewProps) -> (),
     Get: (self: ESPPreview) -> { [string]: any },
     SetCharacter: (self: ESPPreview, model: Model?) -> boolean,
+    GetSelectedPart: (self: ESPPreview) -> string?,
+    SelectPart: (self: ESPPreview, name: string?, silent: boolean?) -> boolean,
+    GetSkin: (self: ESPPreview) -> string?,
+    SetSkin: (self: ESPPreview, id: string, silent: boolean?) -> boolean,
+    SetSkins: (self: ESPPreview, skins: { ESPPreviewSkin }, selected: string?, silent: boolean?) -> boolean,
     SetAutoRotate: (self: ESPPreview, on: boolean) -> (),
     SetAnimateHealth: (self: ESPPreview, on: boolean) -> (),
     Remove: (self: ESPPreview) -> (),
+}
+
+export type SkinPreviewModel = Model | Tool | BasePart
+export type SkinPreviewMode = "3D" | "IMG"
+
+export type SkinPreviewStyle = {
+    model: SkinPreviewModel?,
+    textureId: (string | number)?,
+    partName: string?,
+    partNames: { string }?,
+    color: Color3?,
+    material: Enum.Material?,
+    transparency: number?,
+    reflectance: number?,
+    surfaceAppearance: SurfaceAppearance?,
+}
+
+export type SkinPreviewItem = SkinPreviewStyle & {
+    name: string,
+    image: (string | number)?,
+}
+
+export type SkinPreviewProps = {
+    name: string?,
+    title: string?,
+    height: number?,
+    model: SkinPreviewModel?,
+    image: (string | number)?,
+    mode: SkinPreviewMode?,
+    showModeSwitch: boolean?,
+    autoRotate: boolean?,
+    items: { SkinPreviewItem }?,
+    selected: (number | string)?,
+    callback: ((item: SkinPreviewItem, index: number) -> ())?,
+}
+
+export type SkinPreview = Moveable & {
+    mode: SkinPreviewMode,
+    SetModel: (self: SkinPreview, model: SkinPreviewModel?) -> boolean,
+    SetImage: (self: SkinPreview, image: (number | string)?) -> boolean,
+    SetMode: (self: SkinPreview, mode: SkinPreviewMode) -> boolean,
+    ApplySkin: (self: SkinPreview, skin: SkinPreviewStyle) -> boolean,
+    ResetSkin: (self: SkinPreview) -> boolean,
+    SetItems: (self: SkinPreview, items: { SkinPreviewItem }, selected: (number | string)?) -> boolean,
+    Select: (self: SkinPreview, indexOrName: number | string, silent: boolean?) -> boolean,
+    SetAutoRotate: (self: SkinPreview, enabled: boolean) -> (),
+    Remove: (self: SkinPreview) -> (),
 }
 
 export type DashboardLink = {
@@ -52393,6 +54455,7 @@ export type Collapsible = Moveable & {
     CreateItemDetails: (self: Collapsible, props: ItemDetailsProps?) -> ItemDetails,
     CreateDashboard: (self: Collapsible, props: DashboardProps?) -> Dashboard,
     CreateESPPreview: (self: Collapsible, props: ESPPreviewProps?) -> ESPPreview,
+    CreateSkinPreview: (self: Collapsible, props: SkinPreviewProps?) -> SkinPreview,
     CreateColorSwatch: (self: Collapsible, props: ColorSwatchProps) -> ColorSwatch,
     CreateCountdown: (self: Collapsible, props: CountdownProps) -> Countdown,
     CreateFAQ: (self: Collapsible, props: FAQProps) -> FAQ,
@@ -52461,6 +54524,7 @@ export type Group = Moveable & {
     CreateItemDetails: (self: Group, props: ItemDetailsProps?) -> ItemDetails,
     CreateDashboard: (self: Group, props: DashboardProps?) -> Dashboard,
     CreateESPPreview: (self: Group, props: ESPPreviewProps?) -> ESPPreview,
+    CreateSkinPreview: (self: Group, props: SkinPreviewProps?) -> SkinPreview,
     CreateColorSwatch: (self: Group, props: ColorSwatchProps) -> ColorSwatch,
     CreateCountdown: (self: Group, props: CountdownProps) -> Countdown,
     CreateFAQ: (self: Group, props: FAQProps) -> FAQ,
@@ -52518,6 +54582,7 @@ export type Tab = {
     CreateItemDetails: (self: Tab, props: ItemDetailsProps?) -> ItemDetails,
     CreateDashboard: (self: Tab, props: DashboardProps?) -> Dashboard,
     CreateESPPreview: (self: Tab, props: ESPPreviewProps?) -> ESPPreview,
+    CreateSkinPreview: (self: Tab, props: SkinPreviewProps?) -> SkinPreview,
     CreateColorSwatch: (self: Tab, props: ColorSwatchProps) -> ColorSwatch,
     CreateCountdown: (self: Tab, props: CountdownProps) -> Countdown,
     CreateFAQ: (self: Tab, props: FAQProps) -> FAQ,
@@ -54655,9 +56720,16 @@ reference.entries = {
     {
         name = "CreateESPPreview",
         code = 'local control = tab:CreateESPPreview({name = "ESPPreview"})',
-        properties = 'export type ESPPreviewProps = {\n    title: string?,\n    height: number?, -- the stage\'s height (default 170)\n    character: Model?, -- the model to show; default the player\'s own, following a respawn\n    autoRotate: boolean?, -- default true\n    animateHealth: boolean?, -- the health rising and falling by itself (default true)\n    box: (string | boolean)?, -- "Full", "Corner" or false\n    name: boolean?,\n    distance: boolean?,\n    weapon: boolean?,\n    healthBar: boolean?,\n    healthText: boolean?,\n    tracer: boolean?,\n    chams: boolean?,\n    chamsTransparency: number?, -- 0-1\n    -- a colour per piece: box, name, distance, weapon, healthText, tracer, chams, health\n    colors: { [string]: Color3 }?,\n}',
-        methods = "export type ESPPreview = Moveable & {\n    Set: (self: ESPPreview, props: ESPPreviewProps) -> (),\n    Get: (self: ESPPreview) -> { [string]: any },\n    SetCharacter: (self: ESPPreview, model: Model?) -> boolean,\n    SetAutoRotate: (self: ESPPreview, on: boolean) -> (),\n    SetAnimateHealth: (self: ESPPreview, on: boolean) -> (),\n    Remove: (self: ESPPreview) -> (),\n}",
+        properties = 'export type ESPPreviewProps = {\n    title: string?,\n    height: number?, -- the stage\'s height (default 170)\n    character: Model?, -- the model to show; default the player\'s own, following a respawn\n    pose: ("Natural" | "Neutral")?, -- default "Natural"\n    autoRotate: boolean?, -- default true\n    animateHealth: boolean?, -- the health rising and falling by itself (default true)\n    studio: boolean?,\n    partSelection: boolean?,\n    onPartSelect: ((name: string?) -> ())?,\n    skins: { ESPPreviewSkin }?,\n    selectedSkin: string?,\n    onSkinChange: ((id: string?) -> ())?,\n    box: (string | boolean)?, -- "Full", "Corner" or false\n    boxThickness: number?, -- 1-8 UI pixels\n    boxFill: boolean?,\n    boxFillTransparency: number?,\n    name: boolean?,\n    distance: boolean?,\n    weapon: boolean?,\n    healthBar: boolean?,\n    healthText: boolean?,\n    healthGradient: boolean?,\n    tracer: boolean?,\n    skeleton: boolean?,\n    headDot: boolean?,\n    badges: { ESPPreviewBadge }?,\n    resetAngleOnDoubleClick: boolean?,\n    chams: boolean?,\n    chamsTransparency: number?, -- legacy fill transparency, 0-1\n    chamsFillColor: Color3?,\n    chamsFillTransparency: number?,\n    chamsOutlineColor: Color3?,\n    chamsOutlineTransparency: number?,\n    -- box, boxFill, name, distance, weapon, health, healthText, tracer, skeleton,\n    -- headDot, badge, chams, chamsOutline, selection, hover\n    colors: { [string]: Color3 }?,\n}',
+        methods = "export type ESPPreview = Moveable & {\n    Set: (self: ESPPreview, props: ESPPreviewProps) -> (),\n    Get: (self: ESPPreview) -> { [string]: any },\n    SetCharacter: (self: ESPPreview, model: Model?) -> boolean,\n    GetSelectedPart: (self: ESPPreview) -> string?,\n    SelectPart: (self: ESPPreview, name: string?, silent: boolean?) -> boolean,\n    GetSkin: (self: ESPPreview) -> string?,\n    SetSkin: (self: ESPPreview, id: string, silent: boolean?) -> boolean,\n    SetSkins: (self: ESPPreview, skins: { ESPPreviewSkin }, selected: string?, silent: boolean?) -> boolean,\n    SetAutoRotate: (self: ESPPreview, on: boolean) -> (),\n    SetAnimateHealth: (self: ESPPreview, on: boolean) -> (),\n    Remove: (self: ESPPreview) -> (),\n}",
         props = { name = "ESPPreview" },
+    },
+    {
+        name = "CreateSkinPreview",
+        code = 'local control = tab:CreateSkinPreview({name = "SkinPreview"})',
+        properties = "export type SkinPreviewProps = {\n    name: string?,\n    title: string?,\n    height: number?,\n    model: SkinPreviewModel?,\n    image: (string | number)?,\n    mode: SkinPreviewMode?,\n    showModeSwitch: boolean?,\n    autoRotate: boolean?,\n    items: { SkinPreviewItem }?,\n    selected: (number | string)?,\n    callback: ((item: SkinPreviewItem, index: number) -> ())?,\n}",
+        methods = "export type SkinPreview = Moveable & {\n    mode: SkinPreviewMode,\n    SetModel: (self: SkinPreview, model: SkinPreviewModel?) -> boolean,\n    SetImage: (self: SkinPreview, image: (number | string)?) -> boolean,\n    SetMode: (self: SkinPreview, mode: SkinPreviewMode) -> boolean,\n    ApplySkin: (self: SkinPreview, skin: SkinPreviewStyle) -> boolean,\n    ResetSkin: (self: SkinPreview) -> boolean,\n    SetItems: (self: SkinPreview, items: { SkinPreviewItem }, selected: (number | string)?) -> boolean,\n    Select: (self: SkinPreview, indexOrName: number | string, silent: boolean?) -> boolean,\n    SetAutoRotate: (self: SkinPreview, enabled: boolean) -> (),\n    Remove: (self: SkinPreview) -> (),\n}",
+        props = { name = "SkinPreview" },
     },
     {
         name = "CreateDashboard",
@@ -54737,7 +56809,7 @@ reference.entries = {
         name = "CreateGroup",
         code = 'local control = tab:CreateGroup({name = "Group"})',
         properties = 'export type GroupProps = {\n    direction: string?, -- "row" | "column" (default row); "horizontal"/"vertical" also work\n    -- Only meaningful for a column nested in a row, where the default is an equal split:\n    -- `width` pins this column and lets the rest of the row absorb what is left, `weight`\n    -- splits proportionally instead.\n    width: number?,\n    weight: number?,\n    -- Dependency group: hides/shows every child together based on another control\'s value -\n    -- Fluent\'s own DependencyGroupbox. dependsOn is whatever CreateToggle/CreateDropdown/etc\n    -- itself returned; condition defaults to a plain truthy check (built for a toggle) - pass\n    -- one explicitly for a dropdown/slider-driven group, e.g. function(v) return v == "Advanced"\n    -- end.\n    dependsOn: any?,\n    condition: ((value: any) -> boolean)?,\n}',
-        methods = "export type Group = Moveable & {\n    CreateButton: (self: Group, props: ButtonProps) -> Button,\n    CreateFlipButton: (self: Group, props: FlipButtonProps) -> FlipButton,\n    CreateCopyButton: (self: Group, props: CopyButtonProps) -> CopyButton,\n    CreateRippleButton: (self: Group, props: RippleButtonProps) -> RippleButton,\n    CreateToggle: (self: Group, props: ToggleProps) -> Toggle,\n    CreateSwitch: (self: Group, props: ToggleProps) -> Toggle,\n    CreateCheckbox: (self: Group, props: CheckboxProps) -> Checkbox,\n    CreateSlider: (self: Group, props: SliderProps) -> Slider,\n    CreateDropdown: (self: Group, props: DropdownProps) -> Dropdown,\n    CreatePlayerDropdown: (self: Group, props: PlayerDropdownProps) -> PlayerDropdown,\n    CreateReorderList: (self: Group, props: ReorderListProps) -> ReorderList,\n    CreateItemGrid: (self: Group, props: ItemGridProps) -> ItemGrid,\n    CreateListPicker: (self: Group, props: ListPickerProps) -> ListPicker,\n    CreateTabbox: (self: Group, props: TabboxProps) -> Tabbox,\n    CreatePanel: (self: Group, props: PanelProps) -> Panel,\n    CreateInput: (self: Group, props: InputProps) -> Input,\n    CreateKeybind: (self: Group, props: KeybindProps) -> Keybind,\n    CreateColorPicker: (self: Group, props: ColorPickerProps) -> ColorPicker,\n    CreateGradientPicker: (self: Group, props: GradientPickerProps?) -> GradientPicker,\n    CreateStat: (self: Group, props: StatProps) -> Stat,\n    CreateStatusCard: (self: Group, props: StatusCardProps) -> StatusCard,\n    CreateSection: (self: Group, props: SectionProps) -> Section,\n    CreateLabel: (self: Group, props: LabelProps?) -> Label,\n    CreateParagraph: (self: Group, props: ParagraphProps?) -> Paragraph,\n    CreateRichText: (self: Group, props: RichTextProps?) -> RichText,\n    CreateDivider: (self: Group, props: DividerProps?) -> Divider,\n    CreateProgressBar: (self: Group, props: ProgressBarProps) -> ProgressBar,\n    CreateConsole: (self: Group, props: ConsoleProps) -> Console,\n    CreateChart: (self: Group, props: ChartProps) -> Chart,\n    CreateStackedChart: (self: Group, props: StackedChartProps) -> StackedChart,\n    CreateTarget: (self: Group, props: TargetProps) -> Target,\n    CreateItemPicker: (self: Group, props: ItemPickerProps) -> ItemPicker,\n    CreateItemDetails: (self: Group, props: ItemDetailsProps?) -> ItemDetails,\n    CreateDashboard: (self: Group, props: DashboardProps?) -> Dashboard,\n    CreateESPPreview: (self: Group, props: ESPPreviewProps?) -> ESPPreview,\n    CreateColorSwatch: (self: Group, props: ColorSwatchProps) -> ColorSwatch,\n    CreateCountdown: (self: Group, props: CountdownProps) -> Countdown,\n    CreateFAQ: (self: Group, props: FAQProps) -> FAQ,\n    CreateTable: (self: Group, props: TableProps) -> Table,\n    CreateStepper: (self: Group, props: StepperProps) -> Stepper,\n    CreateScrollHint: (self: Group, props: ScrollHintProps?) -> ScrollHint,\n    CreateSegmentedPicker: (self: Group, props: SegmentedPickerProps?) -> SegmentedPicker,\n    CreateShimmerLabel: (self: Group, props: ShimmerLabelProps?) -> ShimmerLabel,\n    CreateGroup: (self: Group, props: GroupProps?) -> Group,\n    CreateHoldButton: (self: Group, props: HoldButtonProps?) -> HoldButton,\n    CreateCollapsible: (self: Group, props: CollapsibleProps?) -> Collapsible,\n    CreateChangelog: (self: Group, props: ChangelogProps?) -> Changelog,\n    CreateSpacer: (self: Group, props: SpacerProps?) -> Spacer,\n}",
+        methods = "export type Group = Moveable & {\n    CreateButton: (self: Group, props: ButtonProps) -> Button,\n    CreateFlipButton: (self: Group, props: FlipButtonProps) -> FlipButton,\n    CreateCopyButton: (self: Group, props: CopyButtonProps) -> CopyButton,\n    CreateRippleButton: (self: Group, props: RippleButtonProps) -> RippleButton,\n    CreateToggle: (self: Group, props: ToggleProps) -> Toggle,\n    CreateSwitch: (self: Group, props: ToggleProps) -> Toggle,\n    CreateCheckbox: (self: Group, props: CheckboxProps) -> Checkbox,\n    CreateSlider: (self: Group, props: SliderProps) -> Slider,\n    CreateDropdown: (self: Group, props: DropdownProps) -> Dropdown,\n    CreatePlayerDropdown: (self: Group, props: PlayerDropdownProps) -> PlayerDropdown,\n    CreateReorderList: (self: Group, props: ReorderListProps) -> ReorderList,\n    CreateItemGrid: (self: Group, props: ItemGridProps) -> ItemGrid,\n    CreateListPicker: (self: Group, props: ListPickerProps) -> ListPicker,\n    CreateTabbox: (self: Group, props: TabboxProps) -> Tabbox,\n    CreatePanel: (self: Group, props: PanelProps) -> Panel,\n    CreateInput: (self: Group, props: InputProps) -> Input,\n    CreateKeybind: (self: Group, props: KeybindProps) -> Keybind,\n    CreateColorPicker: (self: Group, props: ColorPickerProps) -> ColorPicker,\n    CreateGradientPicker: (self: Group, props: GradientPickerProps?) -> GradientPicker,\n    CreateStat: (self: Group, props: StatProps) -> Stat,\n    CreateStatusCard: (self: Group, props: StatusCardProps) -> StatusCard,\n    CreateSection: (self: Group, props: SectionProps) -> Section,\n    CreateLabel: (self: Group, props: LabelProps?) -> Label,\n    CreateParagraph: (self: Group, props: ParagraphProps?) -> Paragraph,\n    CreateRichText: (self: Group, props: RichTextProps?) -> RichText,\n    CreateDivider: (self: Group, props: DividerProps?) -> Divider,\n    CreateProgressBar: (self: Group, props: ProgressBarProps) -> ProgressBar,\n    CreateConsole: (self: Group, props: ConsoleProps) -> Console,\n    CreateChart: (self: Group, props: ChartProps) -> Chart,\n    CreateStackedChart: (self: Group, props: StackedChartProps) -> StackedChart,\n    CreateTarget: (self: Group, props: TargetProps) -> Target,\n    CreateItemPicker: (self: Group, props: ItemPickerProps) -> ItemPicker,\n    CreateItemDetails: (self: Group, props: ItemDetailsProps?) -> ItemDetails,\n    CreateDashboard: (self: Group, props: DashboardProps?) -> Dashboard,\n    CreateESPPreview: (self: Group, props: ESPPreviewProps?) -> ESPPreview,\n    CreateSkinPreview: (self: Group, props: SkinPreviewProps?) -> SkinPreview,\n    CreateColorSwatch: (self: Group, props: ColorSwatchProps) -> ColorSwatch,\n    CreateCountdown: (self: Group, props: CountdownProps) -> Countdown,\n    CreateFAQ: (self: Group, props: FAQProps) -> FAQ,\n    CreateTable: (self: Group, props: TableProps) -> Table,\n    CreateStepper: (self: Group, props: StepperProps) -> Stepper,\n    CreateScrollHint: (self: Group, props: ScrollHintProps?) -> ScrollHint,\n    CreateSegmentedPicker: (self: Group, props: SegmentedPickerProps?) -> SegmentedPicker,\n    CreateShimmerLabel: (self: Group, props: ShimmerLabelProps?) -> ShimmerLabel,\n    CreateGroup: (self: Group, props: GroupProps?) -> Group,\n    CreateHoldButton: (self: Group, props: HoldButtonProps?) -> HoldButton,\n    CreateCollapsible: (self: Group, props: CollapsibleProps?) -> Collapsible,\n    CreateChangelog: (self: Group, props: ChangelogProps?) -> Changelog,\n    CreateSpacer: (self: Group, props: SpacerProps?) -> Spacer,\n}",
         props = { name = "Group" },
     },
     {
@@ -54765,7 +56837,7 @@ reference.entries = {
         name = "CreateCollapsible",
         code = 'local control = tab:CreateCollapsible({name = "Collapsible"})',
         properties = "export type CollapsibleProps = {\n    name: string?,\n    icon: (string | number)?,\n    expanded: boolean?, -- start open (default false)\n    flag: string?, -- config key for open/closed; derived from the name when omitted\n    forgetState: boolean?, -- don't persist open/closed\n}",
-        methods = "export type Collapsible = Moveable & {\n    expanded: boolean,\n    Toggle: (self: Collapsible) -> (),\n    SetExpanded: (self: Collapsible, expanded: boolean) -> (),\n    Set: (self: Collapsible, expanded: boolean, skipAnimation: boolean?) -> (),\n    Get: (self: Collapsible) -> boolean,\n    CreateButton: (self: Collapsible, props: ButtonProps) -> Button,\n    CreateFlipButton: (self: Collapsible, props: FlipButtonProps) -> FlipButton,\n    CreateCopyButton: (self: Collapsible, props: CopyButtonProps) -> CopyButton,\n    CreateRippleButton: (self: Collapsible, props: RippleButtonProps) -> RippleButton,\n    CreateToggle: (self: Collapsible, props: ToggleProps) -> Toggle,\n    CreateSwitch: (self: Collapsible, props: ToggleProps) -> Toggle,\n    CreateCheckbox: (self: Collapsible, props: CheckboxProps) -> Checkbox,\n    CreateSlider: (self: Collapsible, props: SliderProps) -> Slider,\n    CreateDropdown: (self: Collapsible, props: DropdownProps) -> Dropdown,\n    CreatePlayerDropdown: (self: Collapsible, props: PlayerDropdownProps) -> PlayerDropdown,\n    CreateReorderList: (self: Collapsible, props: ReorderListProps) -> ReorderList,\n    CreateItemGrid: (self: Collapsible, props: ItemGridProps) -> ItemGrid,\n    CreateListPicker: (self: Collapsible, props: ListPickerProps) -> ListPicker,\n    CreateTabbox: (self: Collapsible, props: TabboxProps) -> Tabbox,\n    CreatePanel: (self: Collapsible, props: PanelProps) -> Panel,\n    CreateInput: (self: Collapsible, props: InputProps) -> Input,\n    CreateKeybind: (self: Collapsible, props: KeybindProps) -> Keybind,\n    CreateColorPicker: (self: Collapsible, props: ColorPickerProps) -> ColorPicker,\n    CreateGradientPicker: (self: Collapsible, props: GradientPickerProps?) -> GradientPicker,\n    CreateStat: (self: Collapsible, props: StatProps) -> Stat,\n    CreateStatusCard: (self: Collapsible, props: StatusCardProps) -> StatusCard,\n    CreateSection: (self: Collapsible, props: SectionProps) -> Section,\n    CreateLabel: (self: Collapsible, props: LabelProps?) -> Label,\n    CreateParagraph: (self: Collapsible, props: ParagraphProps?) -> Paragraph,\n    CreateRichText: (self: Collapsible, props: RichTextProps?) -> RichText,\n    CreateDivider: (self: Collapsible, props: DividerProps?) -> Divider,\n    CreateProgressBar: (self: Collapsible, props: ProgressBarProps) -> ProgressBar,\n    CreateConsole: (self: Collapsible, props: ConsoleProps) -> Console,\n    CreateChart: (self: Collapsible, props: ChartProps) -> Chart,\n    CreateStackedChart: (self: Collapsible, props: StackedChartProps) -> StackedChart,\n    CreateTarget: (self: Collapsible, props: TargetProps) -> Target,\n    CreateItemPicker: (self: Collapsible, props: ItemPickerProps) -> ItemPicker,\n    CreateItemDetails: (self: Collapsible, props: ItemDetailsProps?) -> ItemDetails,\n    CreateDashboard: (self: Collapsible, props: DashboardProps?) -> Dashboard,\n    CreateESPPreview: (self: Collapsible, props: ESPPreviewProps?) -> ESPPreview,\n    CreateColorSwatch: (self: Collapsible, props: ColorSwatchProps) -> ColorSwatch,\n    CreateCountdown: (self: Collapsible, props: CountdownProps) -> Countdown,\n    CreateFAQ: (self: Collapsible, props: FAQProps) -> FAQ,\n    CreateTable: (self: Collapsible, props: TableProps) -> Table,\n    CreateStepper: (self: Collapsible, props: StepperProps) -> Stepper,\n    CreateScrollHint: (self: Collapsible, props: ScrollHintProps?) -> ScrollHint,\n    CreateSegmentedPicker: (self: Collapsible, props: SegmentedPickerProps?) -> SegmentedPicker,\n    CreateShimmerLabel: (self: Collapsible, props: ShimmerLabelProps?) -> ShimmerLabel,\n    CreateGroup: (self: Collapsible, props: GroupProps?) -> Group,\n    CreateHoldButton: (self: Collapsible, props: HoldButtonProps?) -> HoldButton,\n    CreateCollapsible: (self: Collapsible, props: CollapsibleProps?) -> Collapsible,\n    CreateChangelog: (self: Collapsible, props: ChangelogProps?) -> Changelog,\n    CreateSpacer: (self: Collapsible, props: SpacerProps?) -> Spacer,\n}",
+        methods = "export type Collapsible = Moveable & {\n    expanded: boolean,\n    Toggle: (self: Collapsible) -> (),\n    SetExpanded: (self: Collapsible, expanded: boolean) -> (),\n    Set: (self: Collapsible, expanded: boolean, skipAnimation: boolean?) -> (),\n    Get: (self: Collapsible) -> boolean,\n    CreateButton: (self: Collapsible, props: ButtonProps) -> Button,\n    CreateFlipButton: (self: Collapsible, props: FlipButtonProps) -> FlipButton,\n    CreateCopyButton: (self: Collapsible, props: CopyButtonProps) -> CopyButton,\n    CreateRippleButton: (self: Collapsible, props: RippleButtonProps) -> RippleButton,\n    CreateToggle: (self: Collapsible, props: ToggleProps) -> Toggle,\n    CreateSwitch: (self: Collapsible, props: ToggleProps) -> Toggle,\n    CreateCheckbox: (self: Collapsible, props: CheckboxProps) -> Checkbox,\n    CreateSlider: (self: Collapsible, props: SliderProps) -> Slider,\n    CreateDropdown: (self: Collapsible, props: DropdownProps) -> Dropdown,\n    CreatePlayerDropdown: (self: Collapsible, props: PlayerDropdownProps) -> PlayerDropdown,\n    CreateReorderList: (self: Collapsible, props: ReorderListProps) -> ReorderList,\n    CreateItemGrid: (self: Collapsible, props: ItemGridProps) -> ItemGrid,\n    CreateListPicker: (self: Collapsible, props: ListPickerProps) -> ListPicker,\n    CreateTabbox: (self: Collapsible, props: TabboxProps) -> Tabbox,\n    CreatePanel: (self: Collapsible, props: PanelProps) -> Panel,\n    CreateInput: (self: Collapsible, props: InputProps) -> Input,\n    CreateKeybind: (self: Collapsible, props: KeybindProps) -> Keybind,\n    CreateColorPicker: (self: Collapsible, props: ColorPickerProps) -> ColorPicker,\n    CreateGradientPicker: (self: Collapsible, props: GradientPickerProps?) -> GradientPicker,\n    CreateStat: (self: Collapsible, props: StatProps) -> Stat,\n    CreateStatusCard: (self: Collapsible, props: StatusCardProps) -> StatusCard,\n    CreateSection: (self: Collapsible, props: SectionProps) -> Section,\n    CreateLabel: (self: Collapsible, props: LabelProps?) -> Label,\n    CreateParagraph: (self: Collapsible, props: ParagraphProps?) -> Paragraph,\n    CreateRichText: (self: Collapsible, props: RichTextProps?) -> RichText,\n    CreateDivider: (self: Collapsible, props: DividerProps?) -> Divider,\n    CreateProgressBar: (self: Collapsible, props: ProgressBarProps) -> ProgressBar,\n    CreateConsole: (self: Collapsible, props: ConsoleProps) -> Console,\n    CreateChart: (self: Collapsible, props: ChartProps) -> Chart,\n    CreateStackedChart: (self: Collapsible, props: StackedChartProps) -> StackedChart,\n    CreateTarget: (self: Collapsible, props: TargetProps) -> Target,\n    CreateItemPicker: (self: Collapsible, props: ItemPickerProps) -> ItemPicker,\n    CreateItemDetails: (self: Collapsible, props: ItemDetailsProps?) -> ItemDetails,\n    CreateDashboard: (self: Collapsible, props: DashboardProps?) -> Dashboard,\n    CreateESPPreview: (self: Collapsible, props: ESPPreviewProps?) -> ESPPreview,\n    CreateSkinPreview: (self: Collapsible, props: SkinPreviewProps?) -> SkinPreview,\n    CreateColorSwatch: (self: Collapsible, props: ColorSwatchProps) -> ColorSwatch,\n    CreateCountdown: (self: Collapsible, props: CountdownProps) -> Countdown,\n    CreateFAQ: (self: Collapsible, props: FAQProps) -> FAQ,\n    CreateTable: (self: Collapsible, props: TableProps) -> Table,\n    CreateStepper: (self: Collapsible, props: StepperProps) -> Stepper,\n    CreateScrollHint: (self: Collapsible, props: ScrollHintProps?) -> ScrollHint,\n    CreateSegmentedPicker: (self: Collapsible, props: SegmentedPickerProps?) -> SegmentedPicker,\n    CreateShimmerLabel: (self: Collapsible, props: ShimmerLabelProps?) -> ShimmerLabel,\n    CreateGroup: (self: Collapsible, props: GroupProps?) -> Group,\n    CreateHoldButton: (self: Collapsible, props: HoldButtonProps?) -> HoldButton,\n    CreateCollapsible: (self: Collapsible, props: CollapsibleProps?) -> Collapsible,\n    CreateChangelog: (self: Collapsible, props: ChangelogProps?) -> Changelog,\n    CreateSpacer: (self: Collapsible, props: SpacerProps?) -> Spacer,\n}",
         props = { name = "Collapsible" },
     },
     {
