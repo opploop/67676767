@@ -43776,7 +43776,11 @@ core.viewportReconcileInterval = 2
 -- clamp, collapse) reads self.size, so it all inherits whatever this returns.
 function core.fitWindowSize(customSize: Vector2?, compactTouch: boolean?): UDim2
     local camera = variables.workspace.CurrentCamera
-    return windowSizing.fit(camera and camera.ViewportSize, customSize, compactTouch)
+    local viewport = camera and camera.ViewportSize
+    if compactTouch == nil then
+        compactTouch = windowSizing.isCompactTouch(viewport, variables.userInputService.TouchEnabled == true)
+    end
+    return windowSizing.fit(viewport, customSize, compactTouch)
 end
 
 -- WindowProps.size: a dev-supplied starting size, still screen-fit the same way the built-in
@@ -62383,6 +62387,7 @@ local filesystem = require(script.Parent.filesystem)
 local paths = require(script.Parent.persistencePaths)
 local atomic = require(script.Parent.persistenceWrite)
 local enums = require(script.Parent.enums)
+local windowSizing = require(script.Parent.windowSizing)
 
 local persistenceSettings = {}
 
@@ -62684,9 +62689,9 @@ function persistenceSettings.loadSettings(window: SettingsWindow): boolean
     end
 
     if type(settings.customWindowSize) == "table" then
-        local x, y = settings.customWindowSize.X, settings.customWindowSize.Y
-        if type(x) == "number" and type(y) == "number" then
-            window.settings.customWindowSize = { X = x, Y = y }
+        local size = windowSizing.readSavedSize(settings.customWindowSize.X, settings.customWindowSize.Y)
+        if size then
+            window.settings.customWindowSize = { X = size.X, Y = size.Y }
         end
     end
 
@@ -63848,6 +63853,8 @@ local maxAspectRatio = 1.95
 -- report. Sizing off one would pin the window at its floor for the session, so take the
 -- default and let the caller's reconcile correct it once the screen reports properly.
 local minPlausibleViewport = 200
+-- Largest signed pixel offset that also round-trips through Vector2's float32 components.
+local maxOffset = 2 ^ 31 - 128
 
 windowSizing.defaultSize = defaultSize
 windowSizing.minSize = minSize
@@ -63866,8 +63873,12 @@ end
 -- target: a dev-supplied starting size (WindowProps.size) to fit from instead of the built-in
 -- default - it's still subject to the same screen-occupancy caps and floor below, so a custom
 -- size that's too big for the current screen still shrinks instead of hanging off the edge.
+local function inRange(size: Vector2, minimum: number): boolean
+    return size.X >= minimum and size.X <= maxOffset and size.Y >= minimum and size.Y <= maxOffset
+end
+
 function windowSizing.isCompactTouch(viewport: Vector2?, touch: boolean): boolean
-    return touch and viewport ~= nil and math.min(viewport.X, viewport.Y) <= 720
+    return touch and viewport ~= nil and inRange(viewport, 1) and math.min(viewport.X, viewport.Y) <= 720
 end
 
 local function touchBounds(viewport: Vector2): (number, number)
@@ -63875,10 +63886,39 @@ local function touchBounds(viewport: Vector2): (number, number)
     return math.max(1, math.floor(viewport.X - 24)), math.max(1, math.floor(viewport.Y - 80))
 end
 
+local function desktopBounds(viewport: Vector2): (number, number)
+    return math.min(viewport.X * maxOccupancyX, viewport.X - marginFloorX),
+        math.min(viewport.Y * maxOccupancyY, viewport.Y - marginFloorY)
+end
+
+local smallestViewport = Vector2.new(minPlausibleViewport, minPlausibleViewport)
+local desktopMinX, desktopMinY = desktopBounds(smallestViewport)
+local touchMinX, touchMinY = touchBounds(smallestViewport)
+local minSavedX = math.floor(math.min(desktopMinX, touchMinX))
+local minSavedY = math.floor(math.min(desktopMinY, touchMinY))
+
+function windowSizing.readSavedSize(x: unknown, y: unknown): Vector2?
+    -- Accept any size the grip could have saved, including below the nominal desktop minimum.
+    if
+        type(x) == "number"
+        and type(y) == "number"
+        and x >= minSavedX
+        and x <= maxOffset
+        and y >= minSavedY
+        and y <= maxOffset
+    then
+        return Vector2.new(x, y)
+    end
+    return nil
+end
+
 function windowSizing.fit(viewport: Vector2?, target: Vector2?, compactTouch: boolean?): UDim2
+    if target and not inRange(target, 1) then
+        target = nil
+    end
     local baseSize = target or defaultSize
 
-    if not viewport or viewport.X < minPlausibleViewport or viewport.Y < minPlausibleViewport then
+    if not viewport or not inRange(viewport, minPlausibleViewport) then
         return UDim2.fromOffset(baseSize.X, baseSize.Y)
     end
     if compactTouch then
@@ -63894,14 +63934,14 @@ function windowSizing.fit(viewport: Vector2?, target: Vector2?, compactTouch: bo
         )
     end
 
-    local availableX = math.min(viewport.X * maxOccupancyX, viewport.X - marginFloorX)
-    local availableY = math.min(viewport.Y * maxOccupancyY, viewport.Y - marginFloorY)
+    local availableX, availableY = desktopBounds(viewport)
 
     -- the floor gives way to the screen: a viewport too small to hold it gets a smaller window
     -- rather than one hanging off the edge, so the occupancy caps hold at every size. settle the
     -- height to whole pixels first, so the aspect cap is measured against the height we ship
     -- rather than a fraction that rounds away underneath it.
-    local height = math.floor(math.min(math.clamp(availableY, minSize.Y, baseSize.Y), availableY))
+    local minY = math.min(minSize.Y, baseSize.Y)
+    local height = math.max(1, math.floor(math.min(math.clamp(availableY, minY, baseSize.Y), availableY)))
     local deficit = heightDeficit(height, baseSize.Y)
     local width = math.max(baseSize.X + widthCompensation * deficit, minSize.X)
 
@@ -63916,23 +63956,22 @@ end
 -- floor, and short-screen fallback) rather than inventing a separate ceiling that could drift out
 -- of sync with it. Unlike `fit`, this never shrinks the window on its own - it just clamps
 -- whatever size the drag produced into the same sane range fit would have chosen from scratch.
+local function clampUserDimension(value: number, minimum: number, maximum: number): number
+    local floor = math.min(minimum, maximum)
+    return math.clamp(if value == value then value else floor, floor, maximum)
+end
+
 function windowSizing.clampUserSize(viewport: Vector2?, size: Vector2, compactTouch: boolean?): Vector2
-    if not viewport or viewport.X < minPlausibleViewport or viewport.Y < minPlausibleViewport then
-        return Vector2.new(math.max(size.X, minSize.X), math.max(size.Y, minSize.Y))
+    local maxX, maxY = maxOffset, maxOffset
+    if viewport and inRange(viewport, minPlausibleViewport) then
+        if compactTouch then
+            maxX, maxY = touchBounds(viewport)
+        else
+            maxX, maxY = desktopBounds(viewport)
+        end
     end
 
-    local maxX, maxY
-    if compactTouch then
-        maxX, maxY = touchBounds(viewport)
-    else
-        maxX = math.min(viewport.X * maxOccupancyX, viewport.X - marginFloorX)
-        maxY = math.min(viewport.Y * maxOccupancyY, viewport.Y - marginFloorY)
-    end
-
-    return Vector2.new(
-        math.clamp(size.X, math.min(minSize.X, maxX), maxX),
-        math.clamp(size.Y, math.min(minSize.Y, maxY), maxY)
-    )
+    return Vector2.new(clampUserDimension(size.X, minSize.X, maxX), clampUserDimension(size.Y, minSize.Y, maxY))
 end
 
 return windowSizing
