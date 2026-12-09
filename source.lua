@@ -839,6 +839,7 @@ local image = require(utility.image)
 local odometer = require(utility.odometer)
 local moveable = require(utility.moveable)
 local lockable = require(utility.lockable)
+local numberFormat = require(utility.numberFormat)
 
 local sidePadding = 17
 local headerTop = 13
@@ -944,6 +945,14 @@ end
 
 function Chart.new(tab, properties)
     properties = if typeof(properties) == "table" then properties else {}
+
+    -- Independent overlaid series, optionally on a second (right) axis: a different drawing with
+    -- its own handle, see multichart.luau. Without `series` this is the single-series chart below,
+    -- unchanged.
+    local series = properties.series or properties.Series
+    if type(series) == "table" and #series > 0 then
+        return require(script.Parent.multichart).new(tab, properties)
+    end
 
     local mode = string.lower(tostring(properties.mode or properties.Mode or "line"))
     if mode ~= "bar" then
@@ -2045,6 +2054,10 @@ function Chart:_readable(value: number): string
         if ok then
             return tostring(text)
         end
+    end
+    -- format = "compact": 1250000 -> "1.25M" (header, scale and the reading under the pointer)
+    if self.format == "compact" then
+        return self.prefix .. numberFormat.compact(value) .. self.suffix
     end
     local text
     if self.decimals > 0 then
@@ -3682,8 +3695,10 @@ for _, name in
         "CreateLabel",
         "CreateParagraph",
         "CreateRichText",
+        "CreateInfoPanel",
         "CreateDivider",
         "CreateGroup",
+        "CreateColumns",
         "CreateProgressBar",
         "CreateScrollHint",
         "CreateSegmentedPicker",
@@ -15296,13 +15311,13 @@ function Group.new(tab, properties)
             -- FlexMode None: the row must leave this column alone at exactly this width, and
             -- whatever else is in the row absorbs the rest
             self.main.Size = UDim2.new(0, fixedWidth, 0, 0)
-            self.window:Create("UIFlexItem", {
+            self.flexItem = self.window:Create("UIFlexItem", {
                 FlexMode = Enum.UIFlexMode.None,
                 Parent = self.main,
             })
         else
             self.main.Size = UDim2.new(0, 0, 0, 0)
-            self.window:Create("UIFlexItem", {
+            self.flexItem = self.window:Create("UIFlexItem", {
                 FlexMode = if weight then Enum.UIFlexMode.Custom else Enum.UIFlexMode.Fill,
                 GrowRatio = weight or 0,
                 Parent = self.main,
@@ -15330,7 +15345,129 @@ function Group.new(tab, properties)
         Parent = self.main,
     })
 
+    if horizontal then
+        self:_initStacking(properties)
+    end
+
     return self
+end
+
+-- Stacking: a row of columns turns into one column on a narrow screen (a phone gave each of two
+-- columns ~250px and squeezed every control in them). Opt-in per row, or window-wide through
+-- CreateWindow({ columnStacking = {...} }); the row's own options win and stackBelow = false
+-- opts a row out of the window default.
+--   stackBelow = 760       stack while the viewport is narrower than 760px
+--   minColumnWidth = 260   stack while a column would get less than 260px
+--   stackOnCompact = true  stack while Window:GetLayoutMode() is "compact"
+-- A mode forced with Window:SetLayoutMode wins over all three, so the phone layout can be
+-- checked on a PC. Reflows live on rotation/resize; only rows that hold nothing but columns
+-- ever stack.
+function Group:_initStacking(properties)
+    if properties.stackBelow == false or properties.StackBelow == false then
+        return
+    end
+    local global = self.window._columnStacking
+    local function option(key)
+        local value = properties[key]
+        if value == nil then
+            value = properties[string.upper(string.sub(key, 1, 1)) .. string.sub(key, 2)]
+        end
+        if value == nil and global then
+            value = global[key]
+        end
+        return value
+    end
+    local stackBelow = tonumber(option("stackBelow"))
+    local minColumnWidth = tonumber(option("minColumnWidth"))
+    local stackOnCompact = option("stackOnCompact") == true
+    if not stackBelow and not minColumnWidth and not stackOnCompact then
+        return
+    end
+    self._stacking = {
+        stackBelow = stackBelow,
+        minColumnWidth = minColumnWidth,
+        stackOnCompact = stackOnCompact,
+    }
+    self.window:_onViewportChange(self, function()
+        self:_applyStacking()
+    end)
+    if minColumnWidth then
+        self.window:ConnectFor(self, self.main:GetPropertyChangedSignal("AbsoluteSize"), function()
+            self:_applyStacking()
+        end)
+    end
+end
+
+function Group:_shouldStack(): boolean
+    local rule = self._stacking
+    if not rule then
+        return false
+    end
+    local columns = 0
+    for _, element in self.elements do
+        if element.__type ~= "Group" then
+            return false
+        end
+        if not element._userHidden then
+            columns += 1
+        end
+    end
+    if columns < 2 then
+        return false
+    end
+    local forced = self.window._forcedLayoutMode
+    if forced then
+        return forced == "compact"
+    end
+    if rule.stackOnCompact and self.window:GetLayoutMode() == "compact" then
+        return true
+    end
+    if rule.stackBelow and self.window:_viewportWidth() < rule.stackBelow then
+        return true
+    end
+    if rule.minColumnWidth then
+        local width = self.main.AbsoluteSize.X
+        if width > 0 and width / columns < rule.minColumnWidth then
+            return true
+        end
+    end
+    return false
+end
+
+function Group:_applyStacking()
+    if self._removed or self.window.unloaded then
+        return
+    end
+    local stacked = self:_shouldStack()
+    if stacked == (self._stacked == true) then
+        return
+    end
+    self._stacked = stacked
+    self.layout.FillDirection = if stacked then Enum.FillDirection.Vertical else Enum.FillDirection.Horizontal
+    self.layout.HorizontalAlignment = if stacked then Enum.HorizontalAlignment.Center else Enum.HorizontalAlignment.Left
+    for _, column in self.elements do
+        column:_setStacked(stacked)
+    end
+    self:_applyRowPadding()
+end
+
+-- A column leaving (or rejoining) its row's flex: full width while stacked, its own flex share
+-- (or fixed width) again after.
+function Group:_setStacked(stacked)
+    if not self.flexItem then
+        return
+    end
+    if stacked then
+        self._rowSize = self._rowSize or self.main.Size
+        self.flexItem.Parent = nil
+        self.main.Size = UDim2.new(1, 0, 0, 0)
+    else
+        self.flexItem.Parent = self.main
+        if self._rowSize then
+            self.main.Size = self._rowSize
+            self._rowSize = nil
+        end
+    end
 end
 
 function Group:_add(componentName, properties)
@@ -15348,6 +15485,10 @@ function Group:_add(componentName, properties)
     table.insert(self.elements, element)
     assignOrder(element, #self.elements * 10)
     self.window:_restoreLate(element)
+    self.window:_bindVisibleWhen(element, properties)
+    if element.flag then
+        self.window:_refreshVisibleWhen(element.flag)
+    end
 
     if self.compact then
         self:_wrapChild(element)
@@ -15397,7 +15538,12 @@ function Group:_reflowRow()
     if self.direction ~= Enum.FillDirection.Horizontal then
         return
     end
+    -- a column added to (or a leaf landing in) a stacking row can change whether it stacks
+    self:_applyStacking()
+    self:_applyRowPadding()
+end
 
+function Group:_applyRowPadding()
     local onlyGroups = #self.elements > 0
     for _, element in self.elements do
         if element.__type ~= "Group" then
@@ -15406,7 +15552,8 @@ function Group:_reflowRow()
         end
     end
 
-    self.layout.Padding = if onlyGroups then UDim.new(0, -10) else UDim.new(0, elementPadding)
+    -- stacked columns sit one above the other, so the side-margin overlap does not apply
+    self.layout.Padding = if onlyGroups and not self._stacked then UDim.new(0, -10) else UDim.new(0, elementPadding)
 end
 
 -- A row wraps instead of shrinking forever. Each child is frozen to the width it actually
@@ -15484,6 +15631,13 @@ function Group:CreateRichText(properties)
         return self:CreateGroup({ direction = "column" }):CreateRichText(properties)
     end
     return self:_add("richtext", properties)
+end
+function Group:CreateInfoPanel(properties)
+    -- a full-width card, like RichText; a row hosts it through a column
+    if self.compact then
+        return self:CreateGroup({ direction = "column" }):CreateInfoPanel(properties)
+    end
+    return self:_add("infopanel", properties)
 end
 function Group:CreateParagraph(properties)
     return self:_add("paragraph", properties)
@@ -15607,12 +15761,44 @@ function Group:_addGroup(properties)
     local group = Group.new(self, properties)
     table.insert(self.elements, group)
     group.main.LayoutOrder = #self.elements * 10
+    if self._stacked then
+        group:_setStacked(true)
+    end
+    self.window:_bindVisibleWhen(group, properties)
     self:_reflowRow()
     return group
 end
 
 function Group:CreateGroup(properties)
     return self:_addGroup(properties)
+end
+
+-- A row of columns in one call: host:CreateColumns({ count = 2, stackBelow = 760 }) returns the
+-- row, with its columns in row.columns. columns = { { weight = 1 }, { width = 180 } } sizes
+-- them individually (count is then #columns). Any stacking option above applies to the row.
+function Group.createColumns(host, properties)
+    properties = if typeof(properties) == "table" then properties else {}
+    local specs = properties.columns or properties.Columns
+    specs = if type(specs) == "table" and #specs > 0 then specs else nil
+    local count = if specs
+        then #specs
+        else math.clamp(math.floor(tonumber(properties.count or properties.Count) or 2), 1, 6)
+
+    local rowProperties = table.clone(properties)
+    rowProperties.direction, rowProperties.Direction = "row", nil
+    rowProperties.columns, rowProperties.Columns, rowProperties.count, rowProperties.Count = nil, nil, nil, nil
+    local row = host:CreateGroup(rowProperties)
+    row.columns = {}
+    for index = 1, count do
+        local columnProperties = if specs and type(specs[index]) == "table" then table.clone(specs[index]) else {}
+        columnProperties.direction = "column"
+        table.insert(row.columns, row:CreateGroup(columnProperties))
+    end
+    return row
+end
+
+function Group:CreateColumns(properties)
+    return Group.createColumns(self, properties)
 end
 
 -- reorder a child within this group
@@ -16496,6 +16682,7 @@ function Inbox.clean(raw: any): any
         title = raw.title,
         content = if type(raw.content) == "string" then raw.content else "",
         icon = if type(raw.icon) == "string" then raw.icon else nil,
+        image = if type(raw.image) == "string" then raw.image else nil,
         kind = Inbox.kind(raw.kind),
         version = if type(raw.version) == "string" then raw.version else nil,
         time = if type(raw.time) == "number" then raw.time else os.time(),
@@ -16553,6 +16740,7 @@ function Inbox:_save()
             title = entry.title,
             content = entry.content,
             icon = entry.icon,
+            image = entry.image,
             kind = entry.kind,
             version = entry.version,
             time = entry.time,
@@ -16591,12 +16779,20 @@ function Inbox:Add(props)
     if type(icon) ~= "string" then
         icon = nil -- only a name or an asset string can be saved to disk
     end
+    -- a large picture for the entry (an item drop's art); a bare asset id is saved as its string
+    local picture = props.image or props.Image
+    if type(picture) == "number" then
+        picture = "rbxassetid://" .. tostring(picture)
+    elseif type(picture) ~= "string" or picture == "" then
+        picture = nil
+    end
 
     if key then
         for index, entry in self.entries do
             if entry.key == key then
                 local changed = entry.title ~= title or entry.content ~= content
                 entry.title, entry.content, entry.icon, entry.kind = title, content, icon, kind
+                entry.image = picture
                 if changed then
                     entry.read = false
                     entry.time = os.time()
@@ -16616,6 +16812,7 @@ function Inbox:Add(props)
         title = title,
         content = content,
         icon = icon,
+        image = picture,
         kind = kind,
         version = props.version,
         time = os.time(),
@@ -17127,8 +17324,10 @@ function Inbox:_row(entry, order: number)
         Parent = row,
     })
 
+    -- an entry with an image gets a 48px tile showing it, with the icon as a corner badge
+    local tileSize = if entry.image then 48 else 30
     local tile = window:Create("Frame", {
-        Size = UDim2.fromOffset(30, 30),
+        Size = UDim2.fromOffset(tileSize, tileSize),
         BackgroundTransparency = if entry.kind == "general" then 0.9 else 0.78,
         BorderSizePixel = 0,
         ZIndex = panelZ + 3,
@@ -17140,22 +17339,37 @@ function Inbox:_row(entry, order: number)
         tile.BackgroundColor3 = Color3.new(1, 1, 1)
     end
     window:Create("UICorner", { CornerRadius = UDim.new(0, 9), Parent = tile })
-    local glyph = window:Create("ImageLabel", {
-        Size = UDim2.fromOffset(16, 16),
-        Position = UDim2.fromScale(0.5, 0.5),
-        AnchorPoint = Vector2.new(0.5, 0.5),
-        BackgroundTransparency = 1,
-        ZIndex = panelZ + 4,
-        Parent = tile,
-    }, if entry.kind == "update" then { ImageColor3 = "AccentStroke" } else { ImageColor3 = "ContentColor" })
-    if entry.kind == "important" then
-        glyph.ImageColor3 = importantColor
+    if entry.image then
+        local picture = window:Create("ImageLabel", {
+            Name = "Image",
+            Size = UDim2.new(1, -6, 1, -6),
+            Position = UDim2.fromScale(0.5, 0.5),
+            AnchorPoint = Vector2.new(0.5, 0.5),
+            BackgroundTransparency = 1,
+            ScaleType = Enum.ScaleType.Fit,
+            ZIndex = panelZ + 4,
+            Parent = tile,
+        })
+        image.assign(picture, "Image", entry.image)
     end
-    image.assign(glyph, "Image", entry.icon or kind.icon)
+    if not entry.image or entry.icon then
+        local glyph = window:Create("ImageLabel", {
+            Size = if entry.image then UDim2.fromOffset(14, 14) else UDim2.fromOffset(16, 16),
+            Position = if entry.image then UDim2.new(1, 2, 1, 2) else UDim2.fromScale(0.5, 0.5),
+            AnchorPoint = if entry.image then Vector2.new(1, 1) else Vector2.new(0.5, 0.5),
+            BackgroundTransparency = 1,
+            ZIndex = panelZ + 5,
+            Parent = tile,
+        }, if entry.kind == "update" then { ImageColor3 = "AccentStroke" } else { ImageColor3 = "ContentColor" })
+        if entry.kind == "important" then
+            glyph.ImageColor3 = importantColor
+        end
+        image.assign(glyph, "Image", entry.icon or kind.icon)
+    end
 
     local body = window:Create("Frame", {
-        Size = UDim2.new(1, -40, 0, 0),
-        Position = UDim2.fromOffset(40, 0),
+        Size = UDim2.new(1, -(tileSize + 10), 0, 0),
+        Position = UDim2.fromOffset(tileSize + 10, 0),
         AutomaticSize = Enum.AutomaticSize.Y,
         BackgroundTransparency = 1,
         ZIndex = panelZ + 3,
@@ -17272,6 +17486,296 @@ function Inbox:Destroy()
 end
 
 return Inbox
+]=====]
+
+sources["components/infopanel"] = [=====[
+--!nonstrict
+
+-- Copyright (c) 2026 Corridon Capital
+-- This Source Code Form is subject to the terms of the Mozilla Public
+-- License, v. 2.0. If a copy of the MPL was not distributed with this
+-- file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+-- A status card of key -> value lines, each styled on its own: the "status at the top" block a
+-- hub keeps on every tab. Built on Paragraph's card (title, icon, reveal), with one frame per row
+-- so a value sits right-aligned against its key, and Update(rows) only touches the rows whose
+-- content actually changed (a 1s status loop calling Update with the same rows costs nothing).
+--
+--   local info = tab:CreateInfoPanel({ title = "Status", rows = {
+--       { text = "Farming", style = "title" },
+--       { key = "Power", value = 1250000, style = "highlight", compact = true },
+--       { key = "Watchdog", value = "OK", style = "success" },
+--       { "Kills/min", 42 },                       -- array shorthand: key, value, style
+--       "Next raid in 3 min",                      -- a bare string is a description line
+--   } })
+--   info:Update(newRows) -- returns true when anything was re-rendered
+
+local Paragraph = require(script.Parent.paragraph)
+local richtext = require(script.Parent.Parent.utility.richtext)
+local numberFormat = require(script.Parent.Parent.utility.numberFormat)
+local log = require(script.Parent.Parent.utility.log)
+local moveable = require(script.Parent.Parent.utility.moveable)
+
+local InfoPanel = setmetatable({}, { __index = Paragraph })
+InfoPanel.__index = InfoPanel
+InfoPanel.__type = "InfoPanel"
+
+-- style -> how its text reads. `color` names go through utility/richtext's palette, so each one
+-- has a dark-surface and a light-surface variant.
+local styles = {
+    normal = { color = "text" },
+    title = { color = "title", bold = true, size = 15 },
+    description = { color = "text", secondary = true },
+    highlight = { color = "accent", bold = true },
+    accent = { color = "accent" },
+    success = { color = "success" },
+    warning = { color = "warning" },
+    danger = { color = "error" },
+}
+styles.error = styles.danger -- RichText's own name for the same colour
+
+local warnedStyles = {}
+
+local function resolveStyle(name, fallback)
+    if name == nil then
+        return fallback
+    end
+    if styles[name] then
+        return name
+    end
+    if not warnedStyles[name] then
+        warnedStyles[name] = true
+        log.warn(
+            `Rayfield: InfoPanel style '{tostring(name)}' is unknown, using '{fallback}' `
+                .. "(title, description, normal, highlight, accent, success, warning, danger)"
+        )
+    end
+    return fallback
+end
+
+-- Any accepted row shape -> { kind = "pair"|"line", style, key, value, text }
+local function normalize(raw, compactNumbers)
+    if type(raw) == "string" then
+        return { kind = "line", style = "description", text = raw }
+    end
+    if type(raw) ~= "table" then
+        return nil
+    end
+    local key = raw.key or raw.Key or raw.label or raw.Label or raw[1]
+    local value = raw.value
+    if value == nil then
+        value = raw.Value
+    end
+    if value == nil then
+        value = raw[2]
+    end
+    local style = raw.style or raw.Style or raw[3]
+    local text = raw.text or raw.Text
+    if type(value) == "number" and (raw.compact == true or (raw.compact == nil and compactNumbers)) then
+        value = numberFormat.compact(value)
+    end
+    if key ~= nil and value ~= nil then
+        return { kind = "pair", style = resolveStyle(style, "normal"), key = tostring(key), value = tostring(value) }
+    end
+    text = text or key or value
+    if text == nil then
+        return nil
+    end
+    return { kind = "line", style = resolveStyle(style, "description"), text = tostring(text) }
+end
+
+local function signature(row): string
+    return table.concat({ row.kind, row.style, row.key or "", row.value or "", row.text or "" }, "\0")
+end
+
+function InfoPanel.new(tab, properties)
+    properties = if typeof(properties) == "table" then properties else {}
+    local self = setmetatable(
+        Paragraph.new(tab, { title = properties.title or properties.Title, icon = properties.icon or properties.Icon }),
+        InfoPanel
+    )
+    self.main.Name = "InfoPanel"
+    self.name = properties.name or properties.Name
+    self.body.Visible = false
+    self._compactNumbers = properties.compactNumbers == true or properties.CompactNumbers == true
+    self._rows = {} -- normalized rows, in order
+    self._rowFrames = {} -- index -> { frame, signature, labels }
+    self._labelTargets = setmetatable({}, { __mode = "k" }) -- label -> shown TextTransparency
+
+    self.rowsFrame = self.window:Create("Frame", {
+        Name = "Rows",
+        Size = UDim2.new(1, 0, 0, 0),
+        AutomaticSize = Enum.AutomaticSize.Y,
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        LayoutOrder = 2,
+        Parent = self.main,
+    })
+    self.window:Create("UIListLayout", {
+        SortOrder = Enum.SortOrder.LayoutOrder,
+        Padding = UDim.new(0, 4),
+        Parent = self.rowsFrame,
+    })
+
+    self:Update(properties.rows or properties.Rows or {})
+    return self
+end
+
+function InfoPanel:_context()
+    local theme = self.window.theme
+    return { theme = theme, light = richtext.isLight(theme.ElementColor or theme.StatBackground) }
+end
+
+function InfoPanel:_label(parent, text, style, props)
+    local definition = styles[style]
+    local context = self:_context()
+    local color = richtext.color(definition.color, context) or self.window.theme.ContentColor
+    local target = if definition.secondary then self.window.theme.SecondaryTextTransparency else 0
+    local label = self.window:Create("TextLabel", {
+        Text = text,
+        Size = props.Size,
+        Position = props.Position or UDim2.new(),
+        AutomaticSize = props.AutomaticSize or Enum.AutomaticSize.None,
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        TextSize = definition.size or props.TextSize or 14,
+        TextColor3 = color,
+        TextXAlignment = props.TextXAlignment or Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Top,
+        TextWrapped = props.TextWrapped ~= false,
+        TextTruncate = props.TextTruncate or Enum.TextTruncate.None,
+        TextTransparency = if self._shown then target else 1,
+        Parent = parent,
+    }, { FontFace = if definition.bold then "TitleFont" else "Font" })
+    self._labelTargets[label] = target
+    return label
+end
+
+function InfoPanel:_buildRow(row, index)
+    local frame = self.window:Create("Frame", {
+        Name = "Row",
+        Size = UDim2.new(1, 0, 0, 0),
+        AutomaticSize = Enum.AutomaticSize.Y,
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        LayoutOrder = index,
+        Parent = self.rowsFrame,
+    })
+    if row.kind == "pair" then
+        -- the key reads muted and never wraps; the value takes the rest, right-aligned
+        local keyStyle = if row.style == "title" then "title" else "description"
+        self:_label(frame, row.key, keyStyle, {
+            Size = UDim2.new(0.45, -4, 0, 18),
+            TextWrapped = false,
+            TextTruncate = Enum.TextTruncate.AtEnd,
+        })
+        self:_label(frame, row.value, row.style, {
+            Size = UDim2.new(0.55, -4, 0, 0),
+            Position = UDim2.new(0.45, 4, 0, 0),
+            AutomaticSize = Enum.AutomaticSize.Y,
+            TextXAlignment = Enum.TextXAlignment.Right,
+        })
+    else
+        self:_label(frame, row.text, row.style, {
+            Size = UDim2.new(1, 0, 0, 0),
+            AutomaticSize = Enum.AutomaticSize.Y,
+            TextSize = 13,
+        })
+    end
+    return frame
+end
+
+-- Replace the rows. Rows whose content is unchanged keep their instances; returns true when
+-- anything was re-rendered.
+function InfoPanel:Update(rows)
+    assert(type(rows) == "table", "InfoPanel:Update expects an array of rows")
+    local normalized = {}
+    for _, raw in ipairs(rows) do
+        local row = normalize(raw, self._compactNumbers)
+        if row then
+            table.insert(normalized, row)
+        end
+    end
+    self._rows = normalized
+
+    local changed = false
+    for index, row in normalized do
+        local sig = signature(row)
+        local existing = self._rowFrames[index]
+        if not existing or existing.signature ~= sig then
+            if existing then
+                self.window:DestroySubtree(existing.frame)
+            end
+            self._rowFrames[index] = { frame = self:_buildRow(row, index), signature = sig }
+            changed = true
+        end
+    end
+    for index = #self._rowFrames, #normalized + 1, -1 do
+        self.window:DestroySubtree(self._rowFrames[index].frame)
+        self._rowFrames[index] = nil
+        changed = true
+    end
+    self.rowsFrame.Visible = #normalized > 0
+    return changed
+end
+
+function InfoPanel:Set(rows)
+    return self:Update(rows)
+end
+
+-- A copy of the rows as they are shown (numbers already formatted).
+function InfoPanel:Get()
+    local out = {}
+    for _, row in self._rows do
+        table.insert(out, table.clone(row))
+    end
+    return out
+end
+
+function InfoPanel:_searchText()
+    local parts = { self.title.Text or "" }
+    for _, row in self._rows do
+        table.insert(parts, if row.kind == "pair" then row.key .. " " .. row.value else row.text)
+    end
+    return table.concat(parts, " ")
+end
+
+function InfoPanel:_setShown(shown, animate)
+    if shown and self._userHidden then
+        return
+    end
+    self._shown = shown
+    Paragraph._setShown(self, shown, animate)
+    self.body.Visible = false
+    for label, target in self._labelTargets do
+        if label.Parent then
+            self.window:_reveal(label, { TextTransparency = if shown then target else 1 }, animate)
+        end
+    end
+end
+
+function InfoPanel:_refreshTheme()
+    -- colours are resolved per label at build time, so a theme swap rebuilds every row
+    local rows = self._rows
+    for index = #self._rowFrames, 1, -1 do
+        self.window:DestroySubtree(self._rowFrames[index].frame)
+        self._rowFrames[index] = nil
+    end
+    local raw = {}
+    for _, row in rows do
+        table.insert(
+            raw,
+            if row.kind == "pair"
+                then { key = row.key, value = row.value, style = row.style }
+                else { text = row.text, style = row.style }
+        )
+    end
+    self:Update(raw)
+end
+
+moveable(InfoPanel)
+
+return InfoPanel
 ]=====]
 
 sources["components/input"] = [=====[
@@ -18557,6 +19061,7 @@ sources["components/itemgrid"] = [=====[
 local ItemGrid = {}
 ItemGrid.__index = ItemGrid
 ItemGrid.__type = "ItemGrid"
+require(script.Parent.itemgridPreview).install(ItemGrid)
 
 -- Utility
 local utility = script.Parent.Parent.utility
@@ -18644,13 +19149,15 @@ local cellPress = 0.8
 -- Accepts "Banana", or { id, name, icon, image, color, tag }. A bare string is its own id.
 local function normalise(entry)
     if type(entry) == "string" then
-        return { id = entry, name = entry }
+        return { id = entry, name = entry, raw = entry }
     elseif type(entry) == "table" then
         local id = entry.id or entry.Id or entry.name or entry.Name
         if id == nil then
             return nil
         end
         return {
+            -- the item exactly as the dev gave it, for callbacks that need its own fields (preview)
+            raw = entry,
             id = tostring(id),
             name = tostring(entry.name or entry.Name or id),
             icon = entry.icon or entry.Icon,
@@ -18804,9 +19311,13 @@ function ItemGrid.new(tab, properties)
     -- the author's column count is the ceiling; a narrow window only ever drops below it
     self.requestedColumns = self.columns
 
+    self:_initPreview(properties)
     local seen = {}
     for _, entry in (properties.items or properties.Items or {}) do
         local normalised = normalise(entry)
+        if normalised then
+            self:_preparePreviewEntry(normalised)
+        end
         if normalised and not seen[normalised.id] then
             seen[normalised.id] = true
             table.insert(self.entries, normalised)
@@ -19000,6 +19511,7 @@ function ItemGrid:_build()
         if self._virtual then
             self:_renderCells()
         end
+        self:_queuePreviewSync()
     end)
     self.window:ConnectFor(self, self.scroll:GetPropertyChangedSignal("AbsoluteWindowSize"), function()
         self:_applyColumns()
@@ -20052,6 +20564,43 @@ function ItemGrid:SetScope(predicate)
     self:_applyFilter()
 end
 
+-- Internal: listeners for every change of the selected ids, however it happened (a click, Set,
+-- a restore, a Refresh that dropped items). ReorderList:BindTo follows a grid through this.
+function ItemGrid:_onSelectionChanged(callback)
+    self._selectionListeners = self._selectionListeners or {}
+    table.insert(self._selectionListeners, callback)
+    return function()
+        local index = table.find(self._selectionListeners, callback)
+        if index then
+            table.remove(self._selectionListeners, index)
+        end
+    end
+end
+
+function ItemGrid:_notifySelection(ids)
+    local listeners = self._selectionListeners
+    if not listeners or #listeners == 0 then
+        return
+    end
+    local last = self._lastNotifiedSelection
+    if last and #last == #ids then
+        local same = true
+        for index, id in ids do
+            if last[index] ~= id then
+                same = false
+                break
+            end
+        end
+        if same then
+            return
+        end
+    end
+    self._lastNotifiedSelection = table.clone(ids)
+    for _, callback in table.clone(listeners) do
+        self.window:_runGuarded(self, callback, table.clone(ids))
+    end
+end
+
 function ItemGrid:_syncValue()
     -- ordered by the item list, not by click order: a persisted selection should round-trip to
     -- the same array regardless of which order the player happened to tick things in
@@ -20062,6 +20611,7 @@ function ItemGrid:_syncValue()
         end
     end
     self.value = ids
+    self:_notifySelection(ids)
 
     -- The counter describes what is ON SCREEN: ticked-and-visible / visible.
     --
@@ -20124,6 +20674,10 @@ end
 
 -- All filtering/selection use the full data; cells are only a view of that data.
 function ItemGrid:_applyFilter()
+    -- a filter reads the cards: build any put off while hidden first
+    if self.window:_runDeferred(self) then
+        return
+    end
     local filtered = {}
     for _, entry in self.entries do
         local visible = self:_matches(entry)
@@ -20142,6 +20696,7 @@ function ItemGrid:_applyFilter()
     self.empty.frame.Visible = #filtered == 0 and not placeholders
     self:_refreshEmptyState()
     self.scroll.Visible = #filtered > 0 or placeholders
+    self:_queuePreviewSync()
     self:_syncValue()
     if self.onFilterChanged then
         self.window:_runGuarded(self, self.onFilterChanged, self:GetFilter())
@@ -20208,6 +20763,7 @@ function ItemGrid:_refreshEmptyState()
 end
 
 function ItemGrid:_discardCell(cell)
+    self:_releasePreview(cell)
     for _, tween in cell._stateTweens or {} do
         tween:Cancel()
     end
@@ -20308,6 +20864,7 @@ function ItemGrid:_renderCells()
         end
     end
     self._rendering = false
+    self:_queuePreviewSync()
 end
 
 function ItemGrid:_rebuildCells()
@@ -20837,6 +21394,9 @@ function ItemGrid:Refresh(items, skipCallback)
     local rebuilt, seen = {}, {}
     for _, entry in (items or {}) do
         local normalised = normalise(entry)
+        if normalised then
+            self:_preparePreviewEntry(normalised)
+        end
         if normalised and not seen[normalised.id] then
             seen[normalised.id] = true
             table.insert(rebuilt, normalised)
@@ -20857,21 +21417,39 @@ function ItemGrid:Refresh(items, skipCallback)
     end
     self:_claimPending(seen)
     self._filtered = nil
-    self:_rebuildCells()
-    functions.restoreScrollAnchor(
-        anchor,
-        self._filtered or self.entries,
-        self.scroll,
-        self.cellHeight + cellGap,
-        self.columns
-    )
-    if self._virtual then
-        self:_renderCells()
+    -- quietHiddenTabs: in an inactive tab the cards are rebuilt when it is shown, not now; the
+    -- scroll anchor is the one taken against the cards still on screen (the first put-off Refresh)
+    self._refreshAnchor = self._refreshAnchor or anchor
+    if not self.window:_deferWhileHidden(self, self.main, function()
+        self:_applyRefreshLayout()
+    end) then
+        self:_applyRefreshLayout()
     end
 
     if not skipCallback then
         self.window:_runGuarded(self, self.callback, self:Get())
         self.window:_persist(self)
+    end
+end
+
+-- The card half of Refresh. No removed-check here: a Refresh on a removed grid always rebuilt
+-- (and synced its claimed ticks); only a put-off one is dropped, by Window:_flushShown.
+function ItemGrid:_applyRefreshLayout()
+    local anchor = self._refreshAnchor
+    self._refreshAnchor = nil
+    self._filtered = nil
+    self:_rebuildCells()
+    if anchor then
+        functions.restoreScrollAnchor(
+            anchor,
+            self._filtered or self.entries,
+            self.scroll,
+            self.cellHeight + cellGap,
+            self.columns
+        )
+    end
+    if self._virtual then
+        self:_renderCells()
     end
 end
 
@@ -20896,6 +21474,11 @@ end
 
 function ItemGrid:_setShown(shown, animate)
     local w = self.window
+    -- live 3D previews follow the card; the deferred sync releases them once hidden
+    for _, record in self._livePreviews or {} do
+        w:_reveal(record.viewport, { ImageTransparency = if shown then 0 else 1 }, animate)
+    end
+    self:_queuePreviewSync()
     if shown then
         w:_revealCommon(self, animate)
         w:_reveal(self.counter, { TextTransparency = 0.45 }, animate)
@@ -21033,6 +21616,236 @@ function ItemGrid:Remove()
 end
 
 return ItemGrid
+]=====]
+
+sources["components/itemgridPreview"] = [=====[
+--!nonstrict
+
+-- Copyright (c) 2026 Corridon Capital
+-- This Source Code Form is subject to the terms of the Mozilla Public
+-- License, v. 2.0. If a copy of the MPL was not distributed with this
+-- file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+-- ItemGrid's optional 3D previews: CreateItemGrid({ preview = function(item) return model end }).
+-- Pets and enemies often exist only as models, so a hub injected its own ViewportFrame into the
+-- card's image slot. This makes that official, and bounded:
+--
+--   * a model is built only for a card that is on screen, and released when it scrolls away,
+--     gets filtered out, or the grid hides;
+--   * at most previewLimit (default 12) are alive at once, top cards first;
+--   * Window:SetPreviewsEnabled(false) releases every one of them (weak phones) and shows the
+--     card's plain image/placeholder instead.
+--
+-- preview(item) receives the item table exactly as it was given to the grid (or the bare id
+-- string) and returns a Model, a BasePart, or nil for "no preview". By default the result is
+-- cloned (previewClone = true), so returning a live workspace model is safe; with
+-- previewClone = false the grid takes ownership and destroys the model when it releases it.
+-- previewFraming = function(model, camera, viewport) replaces the default framing.
+
+local utility = script.Parent.Parent.utility
+local log = require(utility.log)
+
+local preview = {}
+
+local defaultLimit = 12
+local cameraFov = 40
+
+local function frame(model, camera)
+    local cf, size
+    if model:IsA("Model") then
+        cf, size = model:GetBoundingBox()
+    else
+        cf, size = model.CFrame, model.Size
+    end
+    local radius = math.max(size.Magnitude / 2, 0.5)
+    local distance = radius / math.tan(math.rad(cameraFov / 2)) * 1.05
+    local center = cf.Position
+    -- in front of the model, a little above, looking at its centre
+    local eye = center + cf.LookVector * distance + Vector3.new(0, radius * 0.25, 0)
+    camera.FieldOfView = cameraFov
+    camera.CFrame = CFrame.lookAt(eye, center)
+end
+
+function preview.install(ItemGrid)
+    function ItemGrid:_initPreview(properties)
+        local callback = properties.preview or properties.Preview
+        if type(callback) ~= "function" then
+            return
+        end
+        self._preview = callback
+        self._previewLimit =
+            math.clamp(math.floor(tonumber(properties.previewLimit or properties.PreviewLimit) or defaultLimit), 0, 64)
+        self._previewClone = properties.previewClone ~= false and properties.PreviewClone ~= false
+        self._previewFraming = properties.previewFraming or properties.PreviewFraming
+        self._livePreviews = {} -- cell -> { viewport, model, entry }
+        local signal = self.window.PreviewsChanged
+        if signal then
+            local connection
+            connection = signal:Connect(function()
+                if self._removed then
+                    connection:Disconnect()
+                    return
+                end
+                self:_queuePreviewSync()
+            end)
+        end
+    end
+
+    -- A preview card reserves the image slot even when the item has no image of its own: the
+    -- model renders into that slot, and the card keeps the same shape with previews off.
+    function ItemGrid:_preparePreviewEntry(entry)
+        if self._preview and entry.image == nil then
+            entry.image = ""
+        end
+    end
+
+    -- Many triggers land in the same frame (a scroll, a filter, a reveal); sync once.
+    function ItemGrid:_queuePreviewSync()
+        if not self._preview or self._previewQueued then
+            return
+        end
+        self._previewQueued = true
+        task.defer(function()
+            self._previewQueued = false
+            if not self._removed and not self.window.unloaded then
+                self:_syncPreviews()
+            end
+        end)
+    end
+
+    function ItemGrid:_cellOnScreen(cell): boolean
+        if not cell.frame.Visible then
+            return false
+        end
+        local scroll = self.scroll
+        local height = scroll.AbsoluteWindowSize.Y
+        if height <= 0 then
+            return true -- not laid out yet: the limit still bounds what gets built
+        end
+        local top = scroll.AbsolutePosition.Y
+        local cellTop = cell.frame.AbsolutePosition.Y
+        return cellTop + cell.frame.AbsoluteSize.Y > top and cellTop < top + height
+    end
+
+    function ItemGrid:_syncPreviews()
+        local live = self._livePreviews
+        if not live then
+            return
+        end
+        local enabled = self.window:GetPreviewsEnabled() and self._shown ~= false and self.scroll.Visible
+        local wanted = {}
+        local order = {}
+        if enabled then
+            for _, cell in self._cellPool or self.cells do
+                if cell.entry and cell.image and self:_cellOnScreen(cell) then
+                    wanted[cell] = true
+                    table.insert(order, cell)
+                end
+            end
+        end
+        for cell, record in live do
+            if not wanted[cell] or record.entry ~= cell.entry then
+                self:_releasePreview(cell)
+            end
+        end
+        table.sort(order, function(a, b)
+            return a.frame.LayoutOrder < b.frame.LayoutOrder
+        end)
+        local count = 0
+        for _ in live do
+            count += 1
+        end
+        for _, cell in order do
+            if count >= self._previewLimit then
+                break
+            end
+            if not live[cell] and self:_mountPreview(cell) then
+                count += 1
+            end
+        end
+    end
+
+    function ItemGrid:_mountPreview(cell): boolean
+        local entry = cell.entry
+        local ok, result = pcall(self._preview, entry.raw)
+        if not ok then
+            log.warn(`Rayfield: ItemGrid preview for '{entry.id}' errored - {result}`)
+            return false
+        end
+        if result == nil then
+            return false
+        end
+        -- duck-typed rather than typeof: a wrapped instance (some executors) still answers IsA
+        local checked, isModel = pcall(function()
+            return result:IsA("Model") or result:IsA("BasePart")
+        end)
+        if not (checked and isModel == true) then
+            log.warn(`Rayfield: ItemGrid preview for '{entry.id}' must return a Model or BasePart`)
+            return false
+        end
+        local model = result
+        if self._previewClone then
+            local archivable = model.Archivable
+            model.Archivable = true
+            local copy = model:Clone()
+            model.Archivable = archivable
+            if not copy then
+                return false
+            end
+            model = copy
+        end
+
+        local window = self.window
+        local viewport = window:Create("ViewportFrame", {
+            Name = "Preview3D",
+            Size = UDim2.fromScale(1, 1),
+            BackgroundTransparency = 1,
+            BorderSizePixel = 0,
+            ImageTransparency = if self._revealed then 0 else 1,
+            Parent = cell.image,
+        })
+        local camera = window:Create("Camera", { Parent = viewport })
+        viewport.CurrentCamera = camera
+        model.Parent = viewport
+        local framed, err = pcall(self._previewFraming or frame, model, camera, viewport)
+        if not framed then
+            log.warn(`Rayfield: ItemGrid preview framing for '{entry.id}' errored - {err}`)
+        end
+        self._livePreviews[cell] = { viewport = viewport, model = model, entry = entry }
+        return true
+    end
+
+    function ItemGrid:_releasePreview(cell)
+        local live = self._livePreviews
+        local record = live and live[cell]
+        if not record then
+            return
+        end
+        live[cell] = nil
+        -- the model is a child of the viewport (ours, a clone or handed over), so it goes with it
+        self.window:DestroySubtree(record.viewport)
+    end
+
+    function ItemGrid:_releaseAllPreviews()
+        if not self._livePreviews then
+            return
+        end
+        for cell in table.clone(self._livePreviews) do
+            self:_releasePreview(cell)
+        end
+    end
+
+    -- How many models are alive right now (for a hub's own diagnostics, and the specs).
+    function ItemGrid:GetLivePreviewCount(): number
+        local count = 0
+        for _ in self._livePreviews or {} do
+            count += 1
+        end
+        return count
+    end
+end
+
+return preview
 ]=====]
 
 sources["components/itempicker"] = [=====[
@@ -24135,6 +24948,687 @@ end
 return ListPicker
 ]=====]
 
+sources["components/multichart"] = [=====[
+--!nonstrict
+
+-- Copyright (c) 2026 Corridon Capital
+-- This Source Code Form is subject to the terms of the Mozilla Public
+-- License, v. 2.0. If a copy of the MPL was not distributed with this
+-- file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+-- CreateChart with `series`: several independent lines drawn over each other (never stacked),
+-- each scaled against its own axis - "left" (default) or "right" - so Power in the millions and
+-- kills per minute in the tens can share one card and both still read. Axis labels use compact
+-- units (K/M/B/T/Qd/Qn/Sx) unless the axis has its own format function.
+--
+--   local chart = tab:CreateChart({
+--       name = "Farm",
+--       series = {
+--           { name = "Power", axis = "left" },
+--           { name = "Kills/min", axis = "right", color = Color3.fromRGB(240, 186, 70) },
+--       },
+--       maxPoints = 60,
+--   })
+--   chart:Push({ Power = 1.25e6, ["Kills/min"] = 42 })   -- or chart:Push(1.25e6, 42)
+--
+-- Lines are rotated frames, one per segment, pooled per series. The plot is a CanvasGroup:
+-- Roblox does not clip rotated frames at an ordinary frame's edge, and a CanvasGroup clips
+-- everything it draws, so no segment pokes out of the card or the page when it scrolls.
+
+local MultiChart = {}
+MultiChart.__index = MultiChart
+MultiChart.__type = "Chart"
+
+local utility = script.Parent.Parent.utility
+local locale = require(utility.locale)
+local image = require(utility.image)
+local constants = require(utility.constants)
+local moveable = require(utility.moveable)
+local richtext = require(utility.richtext)
+local numberFormat = require(utility.numberFormat)
+
+local sidePadding = 17
+local headerTop = 13
+local headerHeight = 18
+local legendHeight = 18
+local plotGap = 10
+local bottomPadding = 14
+local axisWidth = 40
+local axisGap = 8
+local defaultHeight = 120
+local defaultMaxPoints = 48
+local lineThickness = 2
+local gridTransparency = 0.93
+local baselineTransparency = 0.86
+local plotPad = 7 -- air above the highest point and below the lowest
+local edgePad = 6 -- room for the newest point's halo at the right edge
+local intervals = 3 -- grid bands: 4 labels per axis, top to bottom
+local fillStep = 5 -- px between the columns of the field under a line
+local fillTop = 0.74 -- the field's transparency at the plot's top; it fades out to the floor
+local dotSize = 7
+local haloSize = 15
+
+-- Tick steps a reader rounds in their head: 1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8 (x 10^n).
+local niceFractions = { 1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10 }
+local function niceStep(raw: number): number
+    if not (raw > 0) then
+        return 1
+    end
+    local base = 10 ^ math.floor(math.log10(raw))
+    local fraction = raw / base
+    for _, nice in niceFractions do
+        if fraction <= nice + 1e-9 then
+            return nice * base
+        end
+    end
+    return 10 * base
+end
+
+local function hexOf(color: Color3): string
+    return string.format(
+        "#%02X%02X%02X",
+        math.floor(color.R * 255 + 0.5),
+        math.floor(color.G * 255 + 0.5),
+        math.floor(color.B * 255 + 0.5)
+    )
+end
+
+-- series colours when none is given: accent first, then fixed palette names that have a dark
+-- and a light variant (see utility/richtext)
+local fallbackColors = { "accent", "warning", "info", "pink", "purple", "cyan" }
+
+local function finite(value)
+    return type(value) == "number" and value == value and value ~= math.huge and value ~= -math.huge
+end
+
+function MultiChart.new(tab, properties)
+    local window = tab.window
+    local self = setmetatable({
+        tab = tab,
+        window = window,
+        name = properties.name or properties.Name or "Chart",
+        icon = properties.icon or properties.Icon,
+        tooltip = properties.tooltip or properties.Tooltip,
+        forgetState = true,
+        height = math.max(tonumber(properties.height or properties.Height) or defaultHeight, 40),
+        maxPoints = math.clamp(
+            math.floor(tonumber(properties.maxPoints or properties.MaxPoints) or defaultMaxPoints),
+            2,
+            240
+        ),
+        axes = { left = {}, right = {} },
+        series = {},
+        _shown = false,
+    }, MultiChart)
+
+    -- per-axis pins and format: axes = { left = { min = 0, format = fn }, right = { ... } }
+    local axes = properties.axes or properties.Axes
+    if type(axes) == "table" then
+        for _, side in { "left", "right" } do
+            local axis = axes[side]
+            if type(axis) == "table" then
+                self.axes[side] = {
+                    min = tonumber(axis.min),
+                    max = tonumber(axis.max),
+                    format = axis.format,
+                }
+            end
+        end
+    end
+
+    for index, spec in properties.series or properties.Series do
+        spec = if type(spec) == "table" then spec else { name = tostring(spec) }
+        local axis = string.lower(tostring(spec.axis or spec.Axis or "left"))
+        if axis ~= "right" then
+            axis = "left"
+        end
+        local series = {
+            name = tostring(spec.name or spec.Name or ("Series " .. index)),
+            axis = axis,
+            color = spec.color or spec.Color,
+            points = {},
+            segments = {},
+        }
+        for _, value in spec.values or spec.Values or {} do
+            if finite(tonumber(value)) then
+                table.insert(series.points, tonumber(value))
+            end
+        end
+        while #series.points > self.maxPoints do
+            table.remove(series.points, 1)
+        end
+        table.insert(self.series, series)
+        self.axes[series.axis].used = true
+    end
+
+    self:_build()
+    self:_redraw()
+    window:ConnectFor(self, self.plot:GetPropertyChangedSignal("AbsoluteSize"), function()
+        self:_redraw()
+    end)
+    window:_wireTooltip(self)
+    return self
+end
+
+function MultiChart:_colorOf(series, index): Color3
+    if typeof(series.color) == "Color3" then
+        return series.color
+    end
+    local theme = self.window.theme
+    local context = { theme = theme, light = richtext.isLight(theme.ElementColor or theme.StatBackground) }
+    return richtext.color(series.color or fallbackColors[(index - 1) % #fallbackColors + 1], context)
+        or theme.AccentColor
+end
+
+function MultiChart:_cardHeight(): number
+    return headerTop + headerHeight + 4 + legendHeight + plotGap + self.height + bottomPadding
+end
+
+function MultiChart:_build()
+    local window = self.window
+    self.main = window:Create("Frame", {
+        Name = self.name,
+        Size = UDim2.new(1, -20, 0, self:_cardHeight()),
+        BorderSizePixel = 0,
+        BackgroundColor3 = Color3.fromRGB(255, 255, 255),
+        BackgroundTransparency = 1,
+        Parent = self.tab.tabPage,
+    }, { BackgroundTransparency = "ElementTransparency" })
+    self.stroke = window:StyleElementBody(self.main)
+
+    local titleLeft = sidePadding
+    if self.icon then
+        self.iconLabel = window:Create("ImageLabel", {
+            Size = UDim2.fromOffset(constants.elementIconSize, constants.elementIconSize),
+            Position = UDim2.new(0, sidePadding, 0, headerTop + 1),
+            BackgroundTransparency = 1,
+            BorderSizePixel = 0,
+            ImageTransparency = 1,
+            Parent = self.main,
+        }, { ImageColor3 = "ContentColor" })
+        image.assign(self.iconLabel, "Image", self.icon)
+        titleLeft += constants.elementIconSize + constants.elementIconGap
+    end
+    self.title = window:Create("TextLabel", {
+        Text = locale.t(self.name),
+        Size = UDim2.new(1, -(titleLeft + sidePadding), 0, headerHeight),
+        Position = UDim2.new(0, titleLeft, 0, headerTop),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        TextSize = 16,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+        TextTransparency = 1,
+        Parent = self.main,
+    }, { TextColor3 = "ContentColor", FontFace = "TitleFont" })
+
+    -- legend: one chip per series - colour dot, name, newest value
+    self.legend = window:Create("Frame", {
+        Name = "Legend",
+        Size = UDim2.new(1, -sidePadding * 2, 0, legendHeight),
+        Position = UDim2.new(0, sidePadding, 0, headerTop + headerHeight + 4),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        Parent = self.main,
+    })
+    window:Create("UIListLayout", {
+        FillDirection = Enum.FillDirection.Horizontal,
+        SortOrder = Enum.SortOrder.LayoutOrder,
+        VerticalAlignment = Enum.VerticalAlignment.Center,
+        Padding = UDim.new(0, 14),
+        Parent = self.legend,
+    })
+    for index, series in self.series do
+        local chip = window:Create("Frame", {
+            Size = UDim2.fromOffset(0, legendHeight),
+            AutomaticSize = Enum.AutomaticSize.X,
+            BackgroundTransparency = 1,
+            BorderSizePixel = 0,
+            LayoutOrder = index,
+            Parent = self.legend,
+        })
+        series.dot = window:Create("Frame", {
+            Size = UDim2.fromOffset(8, 8),
+            Position = UDim2.new(0, 0, 0.5, 0),
+            AnchorPoint = Vector2.new(0, 0.5),
+            BackgroundColor3 = self:_colorOf(series, index),
+            BackgroundTransparency = 1,
+            BorderSizePixel = 0,
+            Parent = chip,
+        })
+        window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = series.dot })
+        -- name in the text colour, newest value in the series' own colour and bold, so the
+        -- legend doubles as the readout and says which line is which at a glance
+        series.legendLabel = window:Create("TextLabel", {
+            Text = series.name,
+            Size = UDim2.fromOffset(0, legendHeight),
+            Position = UDim2.fromOffset(13, 0),
+            AutomaticSize = Enum.AutomaticSize.X,
+            BackgroundTransparency = 1,
+            BorderSizePixel = 0,
+            TextSize = 13,
+            RichText = true,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            TextTransparency = 1,
+            Parent = chip,
+        }, { TextColor3 = "ContentColor", FontFace = "Font" })
+    end
+
+    local plotTop = headerTop + headerHeight + 4 + legendHeight + plotGap
+    local leftRoom = if self.axes.left.used then axisWidth + axisGap else 0
+    local rightRoom = if self.axes.right.used then axisWidth + axisGap else 0
+
+    self.plot = window:Create("CanvasGroup", {
+        Name = "Plot",
+        Size = UDim2.new(1, -(sidePadding * 2 + leftRoom + rightRoom), 0, self.height),
+        Position = UDim2.new(0, sidePadding + leftRoom, 0, plotTop),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        GroupTransparency = 1,
+        Parent = self.main,
+    })
+
+    -- grid lines sit where the tick values do: plotPad in from the top and bottom, so the
+    -- highest and lowest labels line up with a line rather than with the plot's edge
+    self.gridLines = {}
+    for slot = 0, intervals do
+        local y = slot / intervals
+        table.insert(
+            self.gridLines,
+            window:Create("Frame", {
+                Name = "Grid",
+                Size = UDim2.new(1, 0, 0, 1),
+                Position = UDim2.new(0, 0, y, math.floor(plotPad - y * plotPad * 2)),
+                BorderSizePixel = 0,
+                BackgroundTransparency = if slot == intervals then baselineTransparency else gridTransparency,
+                ZIndex = 1,
+                Parent = self.plot,
+            }, { BackgroundColor3 = "ContentColor" })
+        )
+    end
+
+    -- axis labels: top, middle, bottom on each used side
+    self.axisLabels = {}
+    for _, side in { "left", "right" } do
+        if self.axes[side].used then
+            local labels = {}
+            for slot = 0, intervals do
+                local y = plotTop + plotPad + (slot / intervals) * (self.height - plotPad * 2)
+                labels[slot + 1] = window:Create("TextLabel", {
+                    Name = side .. "Axis",
+                    Text = "",
+                    Size = UDim2.fromOffset(axisWidth, 12),
+                    Position = if side == "left"
+                        then UDim2.new(0, sidePadding, 0, y)
+                        else UDim2.new(1, -sidePadding, 0, y),
+                    AnchorPoint = Vector2.new(if side == "left" then 0 else 1, 0.5),
+                    BackgroundTransparency = 1,
+                    BorderSizePixel = 0,
+                    TextSize = 11,
+                    TextXAlignment = if side == "left" then Enum.TextXAlignment.Right else Enum.TextXAlignment.Left,
+                    TextTransparency = 1,
+                    Parent = self.main,
+                }, { FontFace = "Font" }) -- colour set in _redraw: tinted by its series on a two-axis chart
+            end
+            self.axisLabels[side] = labels
+        end
+    end
+end
+
+-- The [low, high] an axis draws against: its series' data (never zero-height), either end pinned.
+function MultiChart:_range(side: string): (number, number)
+    local axis = self.axes[side]
+    local low, high = math.huge, -math.huge
+    for _, series in self.series do
+        if series.axis == side then
+            for _, value in series.points do
+                low = math.min(low, value)
+                high = math.max(high, value)
+            end
+        end
+    end
+    if low == math.huge then
+        low, high = 0, 1
+    end
+    low = axis.min or low
+    high = axis.max or high
+    if high <= low then
+        local pad = if low == 0 then 1 else math.abs(low) * 0.1
+        low, high = low - pad, high + pad
+    end
+    if axis.min and axis.max then
+        return low, high
+    end
+    -- round to ticks a reader can take in: `intervals` equal steps of a nice size that cover the
+    -- data, starting on a multiple of the step (1M 2M 3M 4M rather than 1M 2.05M 3.1M)
+    local step = niceStep((high - low) / intervals)
+    for _ = 1, 24 do
+        local lo = axis.min or math.floor(low / step + 1e-9) * step
+        local hi = axis.max or lo + intervals * step
+        if axis.max then
+            lo = axis.min or hi - intervals * step
+        end
+        if lo <= low + 1e-9 * math.abs(step) and hi >= high - 1e-9 * math.abs(step) and hi > lo then
+            return lo, hi
+        end
+        step = niceStep(step * 1.0001)
+    end
+    return low, high
+end
+
+function MultiChart:_axisText(side: string, value: number): string
+    local format = self.axes[side].format
+    if type(format) == "function" then
+        local ok, text = pcall(format, value)
+        if ok then
+            return tostring(text)
+        end
+    end
+    return numberFormat.compact(value)
+end
+
+function MultiChart:_segment(series, index: number)
+    local segment = series.segments[index]
+    if not segment then
+        segment = self.window:Create("Frame", {
+            Name = "Segment",
+            AnchorPoint = Vector2.new(0.5, 0.5),
+            BorderSizePixel = 0,
+            BackgroundColor3 = Color3.new(1, 1, 1),
+            ZIndex = 3,
+            Parent = self.plot,
+        })
+        self.window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = segment })
+        series.segments[index] = segment
+    end
+    return segment
+end
+
+-- A column of the field under a series' line, pooled. Each column carries its own gradient, but
+-- set from where its top sits in one plot-tall fade (see _redraw): a plain top-to-bottom
+-- gradient per column fades over that column's own height, so neighbours of different heights
+-- disagree at the same y and the field reads as stripes. (A gradient on a CanvasGroup holding
+-- the columns would be simpler, but it does not apply inside the plot's own CanvasGroup.)
+function MultiChart:_fillColumn(series, index: number)
+    local column = series.fills[index]
+    if not column then
+        column = self.window:Create("Frame", {
+            Name = "Fill",
+            BorderSizePixel = 0,
+            ZIndex = 2,
+            Parent = self.plot,
+        })
+        series.fillGradients = series.fillGradients or {}
+        series.fillGradients[index] = self.window:Create("UIGradient", {
+            Rotation = 90,
+            Transparency = NumberSequence.new(fillTop, 1),
+            Parent = column,
+        })
+        series.fills[index] = column
+    end
+    return column, series.fillGradients[index]
+end
+
+-- The newest point: a dot with a soft halo, so "where it is now" reads before the shape does.
+function MultiChart:_marker(series)
+    if not series.marker then
+        local halo = self.window:Create("Frame", {
+            Name = "Halo",
+            Size = UDim2.fromOffset(haloSize, haloSize),
+            AnchorPoint = Vector2.new(0.5, 0.5),
+            BackgroundTransparency = 0.8,
+            BorderSizePixel = 0,
+            ZIndex = 4,
+            Parent = self.plot,
+        })
+        self.window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = halo })
+        local dot = self.window:Create("Frame", {
+            Name = "Dot",
+            Size = UDim2.fromOffset(dotSize, dotSize),
+            Position = UDim2.fromScale(0.5, 0.5),
+            AnchorPoint = Vector2.new(0.5, 0.5),
+            BorderSizePixel = 0,
+            ZIndex = 5,
+            Parent = halo,
+        })
+        self.window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = dot })
+        series.marker, series.markerDot = halo, dot
+    end
+    return series.marker
+end
+
+function MultiChart:_redraw()
+    local size = self.plot.AbsoluteSize
+    local width, height = size.X, size.Y
+    local theme = self.window.theme
+    local twoAxes = self.axisLabels.left ~= nil and self.axisLabels.right ~= nil
+    for _, side in { "left", "right" } do
+        local labels = self.axisLabels[side]
+        if labels then
+            local low, high = self:_range(side)
+            -- on a two-axis chart each side takes the colour of its first series, so which line
+            -- reads against which scale needs no legend lookup
+            local tint = theme.ContentColor
+            if twoAxes then
+                for index, series in self.series do
+                    if series.axis == side then
+                        tint = self:_colorOf(series, index)
+                        break
+                    end
+                end
+            end
+            for slot, label in labels do
+                local fraction = (slot - 1) / intervals
+                label.Text = self:_axisText(side, high - (high - low) * fraction)
+                label.TextColor3 = tint
+            end
+        end
+    end
+
+    -- points are spread over the whole width until the chart is full, then slide; every series
+    -- shares the same slots, aligned on its newest point, so their ticks line up in time
+    local slots = 2
+    for _, series in self.series do
+        slots = math.max(slots, #series.points)
+    end
+    local plotWidth = math.max(width - edgePad, 0)
+    local step = plotWidth / (slots - 1)
+
+    for index, series in self.series do
+        local color = self:_colorOf(series, index)
+        series.dot.BackgroundColor3 = color
+        local newest = series.points[#series.points]
+        series.legendLabel.Text = if newest ~= nil
+            then string.format(
+                '%s  <font color="%s"><b>%s</b></font>',
+                richtext.escape(series.name),
+                hexOf(color),
+                richtext.escape(self:_axisText(series.axis, newest))
+            )
+            else richtext.escape(series.name)
+        series.fills = series.fills or {}
+        local usedSegments, usedFills = 0, 0
+        local count = #series.points
+        if width > 0 and height > 0 and count >= 1 then
+            local low, high = self:_range(series.axis)
+            local span = high - low
+            local offset = (slots - count) * step
+            local function at(i)
+                local y = (1 - (series.points[i] - low) / span) * (height - plotPad * 2) + plotPad
+                return offset + (i - 1) * step, y
+            end
+            for i = 1, count - 1 do
+                local x1, y1 = at(i)
+                local x2, y2 = at(i + 1)
+                local dx, dy = x2 - x1, y2 - y1
+                local segment = self:_segment(series, i)
+                segment.Visible = true
+                segment.BackgroundColor3 = color
+                segment.Size = UDim2.fromOffset(math.sqrt(dx * dx + dy * dy) + lineThickness, lineThickness)
+                segment.Position = UDim2.fromOffset((x1 + x2) / 2, (y1 + y2) / 2)
+                segment.Rotation = math.deg(math.atan2(dy, dx))
+                usedSegments = i
+            end
+
+            -- the field: thin columns sampled along the line, each fading from the line to the floor
+            if count >= 2 then
+                local startX = offset
+                local endX = offset + (count - 1) * step
+                local x = startX
+                while x < endX - 0.5 do
+                    local position = (x - offset) / step + 1
+                    local i = math.clamp(math.floor(position), 1, count - 1)
+                    local t = position - i
+                    local _, ya = at(i)
+                    local _, yb = at(i + 1)
+                    local y = ya + (yb - ya) * t
+                    usedFills += 1
+                    local column, gradient = self:_fillColumn(series, usedFills)
+                    column.Visible = true
+                    column.BackgroundColor3 = color
+                    -- this column's top on the plot-wide fade; linear in y, so its own gradient
+                    -- from there down to the floor matches the plot-wide one at every y
+                    local top = fillTop + (1 - fillTop) * math.clamp(math.floor(y) / height, 0, 1)
+                    gradient.Transparency = NumberSequence.new(top, 1)
+                    column.Position = UDim2.fromOffset(math.floor(x), math.floor(y))
+                    -- exactly abutting: an overlap doubles the alpha there and draws a seam
+                    local left = math.floor(x)
+                    local right = math.floor(math.min(x + fillStep, endX + 1))
+                    column.Size = UDim2.fromOffset(math.max(right - left, 1), height - math.floor(y))
+                    x += fillStep
+                end
+            end
+
+            local mx, my = at(count)
+            local marker = self:_marker(series)
+            marker.Visible = true
+            marker.BackgroundColor3 = color
+            series.markerDot.BackgroundColor3 = color
+            marker.Position = UDim2.fromOffset(mx, my)
+        elseif series.marker then
+            series.marker.Visible = false
+        end
+        for i = usedSegments + 1, #series.segments do
+            series.segments[i].Visible = false
+        end
+        for i = usedFills + 1, #series.fills do
+            series.fills[i].Visible = false
+        end
+    end
+end
+
+local function readPush(self, ...)
+    local first = ...
+    local values = {}
+    if type(first) == "table" then
+        for index, series in self.series do
+            values[index] = first[series.name] or first[index]
+        end
+    else
+        values = { ... }
+    end
+    return values
+end
+
+-- One new point per series: Push({ Power = 1, ["Kills/min"] = 2 }) or Push(1, 2). A series
+-- left out (or given a non-number) keeps its line and simply gets no point this tick.
+function MultiChart:Push(...)
+    for index, value in readPush(self, ...) do
+        local series = self.series[index]
+        value = tonumber(value)
+        if series and finite(value) then
+            table.insert(series.points, value)
+            while #series.points > self.maxPoints do
+                table.remove(series.points, 1)
+            end
+        end
+    end
+    self:_redraw()
+end
+
+-- Replace whole series: Set({ Power = { ... }, ["Kills/min"] = { ... } }) or by index.
+function MultiChart:Set(data)
+    if type(data) ~= "table" then
+        return
+    end
+    for index, series in self.series do
+        local values = data[series.name] or data[index]
+        if type(values) == "table" then
+            local points = {}
+            for _, value in values do
+                if finite(tonumber(value)) then
+                    table.insert(points, tonumber(value))
+                end
+            end
+            while #points > self.maxPoints do
+                table.remove(points, 1)
+            end
+            series.points = points
+        end
+    end
+    self:_redraw()
+end
+
+function MultiChart:Clear()
+    for _, series in self.series do
+        series.points = {}
+    end
+    self:_redraw()
+end
+
+-- { [seriesName] = { points... } }, copies.
+function MultiChart:Get()
+    local out = {}
+    for _, series in self.series do
+        out[series.name] = table.clone(series.points)
+    end
+    return out
+end
+
+function MultiChart:_searchText()
+    local names = { self.name }
+    for _, series in self.series do
+        table.insert(names, series.name)
+    end
+    return table.concat(names, " ")
+end
+
+function MultiChart:_setShown(shown, animate)
+    local w = self.window
+    if shown then
+        w:_revealCommon(self, animate)
+    else
+        w:_hideCommon(self, animate)
+    end
+    w:_reveal(self.plot, { GroupTransparency = if shown then 0 else 1 }, animate)
+    for _, series in self.series do
+        w:_reveal(series.dot, { BackgroundTransparency = if shown then 0 else 1 }, animate)
+        w:_reveal(series.legendLabel, { TextTransparency = if shown then 0.15 else 1 }, animate)
+    end
+    for _, labels in self.axisLabels do
+        for _, label in labels do
+            w:_reveal(label, { TextTransparency = if shown then 0.45 else 1 }, animate)
+        end
+    end
+end
+
+function MultiChart:_refreshTheme()
+    self:_redraw()
+end
+
+function MultiChart:_minWidth(): number
+    return 220
+end
+
+function MultiChart:Remove()
+    self.main:Destroy()
+end
+
+moveable(MultiChart)
+
+return MultiChart
+]=====]
+
 sources["components/notification"] = [=====[
 --!nonstrict
 
@@ -24156,6 +25650,7 @@ local functions = require(utility.functions)
 local constants = require(utility.constants)
 local hapticEngine = require(utility.HapticEngine)
 local soundEngine = require(utility.sound)
+local image = require(utility.image)
 
 -- Timings/easings copied from Rayfield Gen1 (all Exponential, Out).
 local growInfo = TweenInfo.new(0.6, Enum.EasingStyle.Exponential, Enum.EasingDirection.Out)
@@ -24210,6 +25705,7 @@ function Notification.new(window, properties)
                 and existing.title == title
                 and existing.content == content
                 and existing.icon == icon
+                and existing.image == (properties.image or properties.Image)
                 and existing.accentColor == (properties.accentColor or properties.AccentColor)
             if not existing._dismissed and existing.main.Parent and (keyed or repeated) then
                 local same = existing.title == title and existing.content == content
@@ -24241,6 +25737,10 @@ function Notification.new(window, properties)
         -- their preset accent through here; plain Window:Notify calls leave it nil and get the
         -- ordinary themed ContentColor, same as before this existed.
         accentColor = properties.accentColor or properties.AccentColor,
+        -- A large picture beside the text (a dropped item's art), opt-in. The 24px icon is a
+        -- glyph slot and an item thumbnail is unreadable at that size.
+        image = properties.image or properties.Image,
+        imageSize = math.clamp(tonumber(properties.imageSize or properties.ImageSize) or 56, 48, 64),
         _hovered = false,
         _dismissed = false,
         Destroyed = false, -- public mirror of _dismissed, for a caller polling a held reference
@@ -24259,6 +25759,10 @@ function Notification.new(window, properties)
         )
 
     local hasIcon = self.icon ~= nil and self.icon ~= 0 and self.icon ~= ""
+    local hasImage = self.image ~= nil and self.image ~= 0 and self.image ~= ""
+    if not hasImage then
+        self.image = nil
+    end
 
     -- Outer frame: the stack layout item. Invisible itself; only its height is
     -- animated (grow in / collapse the gap on exit).
@@ -24334,19 +25838,42 @@ function Notification.new(window, properties)
         Parent = self.body,
     })
 
-    if hasIcon then
-        self.iconLabel = self.window:Create("ImageLabel", {
-            Image = self.icon,
-            Size = UDim2.fromOffset(24, 24),
+    if hasImage then
+        self.imageLabel = self.window:Create("ImageLabel", {
+            Name = "Image",
+            Image = self.image,
+            Size = UDim2.fromOffset(self.imageSize, self.imageSize),
             BackgroundTransparency = 1,
             BorderSizePixel = 0,
-            LayoutOrder = 1,
+            ScaleType = Enum.ScaleType.Fit,
+            LayoutOrder = 0,
             ZIndex = constants.zIndex.notification,
 
             -- Animation
             ImageTransparency = 1, -- In = 0
 
             Parent = self.body,
+        })
+        self.window:Create("UICorner", { CornerRadius = UDim.new(0, 8), Parent = self.imageLabel })
+    end
+
+    if hasIcon then
+        self.iconLabel = self.window:Create("ImageLabel", {
+            Image = self.icon,
+            -- beside a large image the icon becomes a corner badge on it, so the text column
+            -- keeps its width; without one it is exactly the inline 24px glyph it always was
+            Size = if hasImage then UDim2.fromOffset(18, 18) else UDim2.fromOffset(24, 24),
+            Position = if hasImage then UDim2.new(1, 2, 1, 2) else UDim2.new(),
+            AnchorPoint = if hasImage then Vector2.new(1, 1) else Vector2.zero,
+            BackgroundTransparency = 1,
+            BorderSizePixel = 0,
+            LayoutOrder = 1,
+            ZIndex = constants.zIndex.notification + (if hasImage then 2 else 0),
+
+            -- Animation
+            ImageTransparency = 1, -- In = 0
+
+            Parent = if hasImage then self.imageLabel else self.body,
         }, { ImageColor3 = "ContentColor" })
 
         self.iconWell = self.window:Create("Frame", {
@@ -24371,7 +25898,7 @@ function Notification.new(window, properties)
 
     -- Text column fills the row minus icon + padding (container is 300 wide)
     self.container = self.window:Create("Frame", {
-        Size = UDim2.fromOffset(hasIcon and 222 or 260, 0),
+        Size = UDim2.fromOffset(self:_textColumnWidth(), 0),
         AutomaticSize = Enum.AutomaticSize.Y,
         BackgroundTransparency = 1,
         BorderSizePixel = 0,
@@ -24488,8 +26015,15 @@ end
 
 -- Height the card needs, measured without rendering (so nothing flickers into
 -- the stack before it's ready to animate).
+function Notification:_textColumnWidth()
+    if self.imageLabel then
+        return 260 - self.imageSize - 10
+    end
+    return if self.iconLabel then 222 else 260
+end
+
 function Notification:_measure()
-    local colWidth = self.iconLabel and 222 or 260
+    local colWidth = self:_textColumnWidth()
 
     local contentH = functions.textHeight(self.window.theme.TitleFont, 16, self.titleLabel.Text, colWidth)
     if self.descriptionLabel then
@@ -24499,7 +26033,8 @@ function Notification:_measure()
         contentH = contentH + 4 + progressHeight
     end
 
-    return math.max(contentH, self.iconLabel and 24 or 0) + 28
+    local glyph = if self.imageLabel then self.imageSize elseif self.iconLabel then 24 else 0
+    return math.max(contentH, glyph) + 28
 end
 
 -- Re-measures and tweens the outer slot to the new height - anything that changes the card's
@@ -24558,6 +26093,11 @@ function Notification:Update(properties)
     end
     if properties.progress ~= nil then
         self:SetProgress(properties.progress)
+    end
+    local newImage = properties.image or properties.Image
+    if newImage ~= nil and self.imageLabel then
+        self.image = newImage
+        image.assign(self.imageLabel, "Image", newImage)
     end
     self._elapsed = 0
     return true
@@ -24672,6 +26212,9 @@ function Notification:_show()
     if self.iconLabel then
         variables.tweenService:Create(self.iconLabel, fadeShort, { ImageTransparency = 0 }):Play()
     end
+    if self.imageLabel then
+        variables.tweenService:Create(self.imageLabel, fadeShort, { ImageTransparency = 0 }):Play()
+    end
 
     task.wait(0.05)
     if self._dismissed or not self.main.Parent then
@@ -24723,6 +26266,9 @@ function Notification:_dismiss()
     end
     if self.iconLabel then
         variables.tweenService:Create(self.iconLabel, fadeShort, { ImageTransparency = 1 }):Play()
+    end
+    if self.imageLabel then
+        variables.tweenService:Create(self.imageLabel, fadeShort, { ImageTransparency = 1 }):Play()
     end
     -- Live-caught: these two were never included here, so a progress card's bar just sat fully
     -- opaque while everything else around it faded in ~0.3-0.4s, only actually disappearing once
@@ -24834,6 +26380,13 @@ local switchInfo = TweenInfo.new(0.22, Enum.EasingStyle.Quint, Enum.EasingDirect
 
 local hoverInfo = TweenInfo.new(0.16, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
 
+-- the strip the pills live in reaches this far past them, so their 1px border stroke is not
+-- cut by its clip
+local stripPad = 2
+-- the title always keeps at least this much (or its own width, if shorter) beside the pills
+local minTitleRoom = 110
+local scrollInfo = TweenInfo.new(0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+
 local pillRestText = 0.35
 local pillHoverText = 0.05
 local pillRestIcon = 0.4
@@ -24858,10 +26411,22 @@ function Panel.new(host, properties)
         value = nil,
         onPageChanged = properties.onPageChanged or properties.OnPageChanged,
 
+        -- How the header's page pills behave when they do not fit beside the title (5 pages on a
+        -- half-width panel ran out of the card and over its neighbour):
+        --   "text"  (default) names stay, the strip clips and scrolls sideways, edges fade
+        --   "icons" icon-only pills (pages without an icon keep their name), name in a tooltip
+        --   "auto"  names while they fit, icons once they do not
+        -- When everything fits, all three look exactly like before.
+        pageTabs = string.lower(tostring(properties.pageTabs or properties.PageTabs or "text")),
+
         pages = {},
         selectedIndex = nil,
         _heightTweens = {},
+        connections = {},
     }, Panel)
+    if self.pageTabs ~= "icons" and self.pageTabs ~= "auto" then
+        self.pageTabs = "text"
+    end
 
     local window = self.window
     window:_registerControl(self)
@@ -24926,6 +26491,49 @@ function Panel.new(host, properties)
         Parent = self.main,
     }, { BackgroundColor3 = "ContentColor" })
 
+    -- The pills sit in a clipped, sideways-scrolling strip anchored to the header's right edge.
+    -- A CanvasGroup around it, because a UIGradient on it fades its CHILDREN too - that is what
+    -- draws the "there is more this way" fade on an edge that has hidden pills behind it.
+    self.pillClip = window:Create("CanvasGroup", {
+        Name = "PagePills",
+        AnchorPoint = Vector2.new(1, 0),
+        Position = UDim2.new(1, -controlRight + stripPad, 0, headerTop + (headerHeight - pillHeight) / 2 - stripPad),
+        Size = UDim2.fromOffset(0, pillHeight + stripPad * 2),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        Parent = self.main,
+    })
+    self.pillFade = window:Create("UIGradient", {
+        Transparency = NumberSequence.new(0),
+        Parent = self.pillClip,
+    })
+    self.pillStrip = window:Create("ScrollingFrame", {
+        Name = "Strip",
+        Size = UDim2.fromScale(1, 1),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        ScrollBarThickness = 0,
+        ScrollingDirection = Enum.ScrollingDirection.X,
+        CanvasSize = UDim2.new(),
+        Parent = self.pillClip,
+    })
+    window:ConnectFor(self, self.pillStrip:GetPropertyChangedSignal("CanvasPosition"), function()
+        self:_updatePillFade()
+    end)
+    -- a mouse wheel only scrolls vertically on its own; over the strip it scrolls the pills
+    window:ConnectFor(self, self.pillStrip.InputChanged, function(input)
+        if input.UserInputType == Enum.UserInputType.MouseWheel and self._pillOverflow then
+            self:_scrollPillsTo(self.pillStrip.CanvasPosition.X - input.Position.Z * 40, false)
+        end
+    end)
+    window:ConnectFor(self, self.main:GetPropertyChangedSignal("AbsoluteSize"), function()
+        local width = self.main.AbsoluteSize.X
+        if width ~= self._headerWidth then
+            self._headerWidth = width
+            self:_layoutHeader()
+        end
+    end)
+
     self.pageContainer = window:Create("Frame", {
         Name = "Pages",
         Size = UDim2.new(1, 0, 0, 0),
@@ -24941,7 +26549,10 @@ end
 
 -- The visible width of a pill, measured rather than left to AutomaticSize: the header lays the
 -- pills out from the right edge and the title needs to know how much room they leave it.
-function Panel:_pillWidth(page): number
+function Panel:_pillWidth(page, iconsOnly: boolean?): number
+    if iconsOnly and page.pageIcon then
+        return pillPadX * 2 + pillIconSize
+    end
     local textWidth = functions.textWidth(self.window.theme.Font, pillTextSize, locale.resolve(page.pageName))
     local iconWidth = if page.pageIcon then pillIconSize + pillIconGap else 0
     return math.ceil(pillPadX * 2 + iconWidth + textWidth)
@@ -24954,12 +26565,11 @@ function Panel:_buildPill(page)
     pill.frame = window:Create("Frame", {
         Name = "Pill",
         Size = UDim2.fromOffset(self:_pillWidth(page), pillHeight),
-        AnchorPoint = Vector2.new(1, 0),
         BorderSizePixel = 0,
 
         BackgroundTransparency = 1, -- In = FieldTransparency
 
-        Parent = self.main,
+        Parent = self.pillStrip,
     }, { BackgroundColor3 = "FieldBackground" })
     window:Create("UICorner", { CornerRadius = UDim.new(0, pillCorner), Parent = pill.frame })
     pill.stroke = window:Create("UIStroke", {
@@ -25009,6 +26619,13 @@ function Panel:_buildPill(page)
 
         Parent = pill.frame,
     })
+
+    -- the page's name on hover, only while the pill is icon-only (see _layoutHeader)
+    pill.main = pill.frame
+    pill.tooltipTarget = pill.interact
+    pill.tooltip = ""
+    pill.connections = self.connections
+    window:_wireTooltip(pill)
 
     window:ConnectFor(self, pill.interact.MouseEnter, function()
         if not window:_interactive() then
@@ -25140,6 +26757,7 @@ function Panel:SelectPage(target, skipCallback)
     end
     local changed = self.selectedIndex ~= index
     local hadPage = self.selectedIndex ~= nil
+    local previousPage = if self.selectedIndex then self.pages[self.selectedIndex] else nil
     -- only a switch the player can see animates: not the page a panel opens on, not one made while
     -- the window is hidden
     local animate = changed and self.selectedIndex ~= nil and self._shown == true and not self.window.hidden
@@ -25147,6 +26765,9 @@ function Panel:SelectPage(target, skipCallback)
 
     for i, page in self.pages do
         page.frame.Visible = i == index
+    end
+    if self.window._pendingWhenShown then
+        self.window:_flushShown()
     end
 
     local page = self.pages[index]
@@ -25171,6 +26792,10 @@ function Panel:SelectPage(target, skipCallback)
     end
 
     self:_layoutHeader()
+    -- the page just left comes back as a pill; keep it in view so going back is one click
+    if changed and previousPage then
+        self:_scrollPillIntoView(previousPage, animate)
+    end
     self:_syncHeight(animate)
 
     self.value = page.pageName
@@ -25208,24 +26833,119 @@ end
 -- Pills for every page but the current one, packed against the right edge in creation order; the
 -- title takes whatever width they leave.
 function Panel:_layoutHeader()
-    local right = controlRight
-    for i = #self.pages, 1, -1 do
-        local page = self.pages[i]
-        local pill = page.pill
-        local visible = self.showPagePills and i ~= self.selectedIndex
-        pill.frame.Visible = visible
-        if visible then
-            local width = self:_pillWidth(page)
-            pill.frame.Size = UDim2.fromOffset(width, pillHeight)
-            pill.frame.Position = UDim2.new(1, -right, 0, headerTop + (headerHeight - pillHeight) / 2)
-            right += width + pillGap
-        end
-    end
-
     local current = self.pages[self.selectedIndex]
     local iconOffset = if current and current.pageIcon then iconSize + iconGap else 0
+
+    local shownPages = {}
+    for i, page in self.pages do
+        local visible = self.showPagePills and i ~= self.selectedIndex
+        page.pill.frame.Visible = visible
+        if visible then
+            table.insert(shownPages, page)
+        end
+    end
+    local function total(iconsOnly)
+        local sum = 0
+        for index, page in shownPages do
+            sum += self:_pillWidth(page, iconsOnly) + (if index > 1 then pillGap else 0)
+        end
+        return sum
+    end
+
+    -- Room the pills may take: the card minus the title's share. Unknown before the card has a
+    -- width (built while hidden) - then nothing is clipped, and the AbsoluteSize hook lays the
+    -- header out again once it has one.
+    local panelWidth = self.main.AbsoluteSize.X
+    local titleText = if current then locale.resolve(current.pageName) else ""
+    local titleRoom = textLeft
+        + iconOffset
+        + math.min(functions.textWidth(self.window.theme.TitleFont, titleTextSize, titleText), minTitleRoom)
+        + 8
+    local available = if panelWidth > 0 then math.max(0, panelWidth - controlRight - titleRoom) else math.huge
+
+    local iconsOnly = self.pageTabs == "icons"
+    local content = total(iconsOnly)
+    if self.pageTabs == "auto" and content > available then
+        iconsOnly = true
+        content = total(true)
+    end
+    self._iconsOnly = iconsOnly
+
+    -- left to right inside the strip; the strip itself is anchored on the right, so pills that
+    -- fit land exactly where the old right-to-left layout put them
+    local x = stripPad
+    for _, page in shownPages do
+        local pill = page.pill
+        local compact = iconsOnly and page.pageIcon ~= nil
+        local width = self:_pillWidth(page, iconsOnly)
+        pill.frame.Size = UDim2.fromOffset(width, pillHeight)
+        pill.frame.Position = UDim2.fromOffset(x, stripPad)
+        pill.label.Visible = not compact
+        pill.tooltip = if compact then locale.resolve(page.pageName) else ""
+        pill._x, pill._width = x, width
+        x += width + pillGap
+    end
+
+    local shownWidth = math.min(content, available)
+    self._pillContent = content + stripPad * 2
+    self._pillViewport = shownWidth + stripPad * 2
+    self._pillOverflow = content > available + 0.5
+    self.pillStrip.CanvasSize = UDim2.fromOffset(self._pillContent, 0)
+    self.pillClip.Size = UDim2.fromOffset(if #shownPages > 0 then self._pillViewport else 0, pillHeight + stripPad * 2)
+    self:_scrollPillsTo(self.pillStrip.CanvasPosition.X, false)
+    self:_updatePillFade()
+
+    local right = controlRight + (if #shownPages > 0 then shownWidth + pillGap else 0)
     self.title.Position = UDim2.fromOffset(textLeft + iconOffset, headerTop)
     self.title.Size = UDim2.new(1, -(textLeft + iconOffset + right + 4), 0, headerHeight)
+end
+
+-- Clamp and apply a sideways scroll of the pill strip.
+function Panel:_scrollPillsTo(x: number, animate: boolean?)
+    local maxScroll = math.max(0, (self._pillContent or 0) - (self._pillViewport or 0))
+    local target = Vector2.new(math.clamp(math.floor(x + 0.5), 0, maxScroll), 0)
+    if self.pillStrip.CanvasPosition == target then
+        return
+    end
+    if animate and self._shown and not self.window.hidden then
+        variables.tweenService:Create(self.pillStrip, scrollInfo, { CanvasPosition = target }):Play()
+    else
+        self.pillStrip.CanvasPosition = target
+        self:_updatePillFade()
+    end
+end
+
+-- Bring one page's pill fully into view (no-op when nothing overflows).
+function Panel:_scrollPillIntoView(page, animate: boolean?)
+    local pill = page and page.pill
+    if not self._pillOverflow or not pill or not pill._x or not pill.frame.Visible then
+        return
+    end
+    local scroll = self.pillStrip.CanvasPosition.X
+    local viewport = self._pillViewport
+    if pill._x - stripPad < scroll then
+        self:_scrollPillsTo(pill._x - stripPad, animate)
+    elseif pill._x + pill._width + stripPad > scroll + viewport then
+        self:_scrollPillsTo(pill._x + pill._width + stripPad - viewport, animate)
+    end
+end
+
+-- Fade an edge out only while there are pills hidden past it.
+function Panel:_updatePillFade()
+    if not self._pillOverflow then
+        self.pillFade.Transparency = NumberSequence.new(0)
+        return
+    end
+    local scroll = self.pillStrip.CanvasPosition.X
+    local maxScroll = self._pillContent - self._pillViewport
+    local fadeLeft = if scroll > 1 then 1 else 0
+    local fadeRight = if scroll < maxScroll - 1 then 1 else 0
+    self.pillFade.Transparency = NumberSequence.new({
+        NumberSequenceKeypoint.new(0, fadeLeft),
+        NumberSequenceKeypoint.new(0.12, 0),
+        NumberSequenceKeypoint.new(0.88, 0),
+        NumberSequenceKeypoint.new(1, fadeRight),
+    })
 end
 
 -- The card is the header plus the current page. animate eases it there (a page switch); every other
@@ -27598,6 +29318,9 @@ function ReorderList:_autoScroll(pointerY, dt, scale)
         Vector2.new(0, math.clamp(target.CanvasPosition.Y + direction * 360 * math.min(dt, 0.1), 0, maxY))
 end
 function ReorderList:_disposeActions()
+    if self._unbindGrid then
+        self._unbindGrid()
+    end
     if self._dragIndex then
         self:_endDrag(true)
     end
@@ -28461,6 +30184,86 @@ function ReorderList:RemoveItem(id, skipCallback)
     return false
 end
 
+-- Follow an ItemGrid's selection: ticking an item appends it at the end, unticking removes it,
+-- and the order the player dragged is kept for everything else. The common "pick in a grid,
+-- prioritise in a list" pattern (raid queue, enemy priority, world order) in one call. A
+-- restored order still wins: items arriving after a config restore take their saved slot, the
+-- same as any late item (see _withWaiting). options.map = function(item) -> row turns a grid
+-- item (as given to the grid) into this list's own row table; by default the row copies the
+-- grid's id, name, icon, image and color. Returns a function that unbinds.
+function ReorderList:BindTo(grid, options)
+    assert(type(grid) == "table" and grid.__type == "ItemGrid", "ReorderList:BindTo expects an ItemGrid")
+    options = if type(options) == "table" then options else {}
+    if self._unbindGrid then
+        self._unbindGrid()
+    end
+    local map = options.map or options.Map
+
+    local function rowFor(entry)
+        if map then
+            local ok, row = pcall(map, entry.raw)
+            if ok and row ~= nil then
+                return row
+            end
+        end
+        return {
+            id = entry.id,
+            name = entry.name,
+            icon = entry.icon,
+            image = if entry.image ~= "" then entry.image else nil,
+            color = entry.color,
+        }
+    end
+
+    local function sync(selectedIds)
+        if self._removed or self.window.unloaded then
+            return
+        end
+        local selected = {}
+        for _, id in selectedIds do
+            selected[id] = true
+        end
+        -- unticked on purpose: forget its saved slot too, so ticking it again appends it
+        for _, id in self:Get() do
+            if not selected[id] and self.savedOrder then
+                local savedIndex = table.find(self.savedOrder, id)
+                if savedIndex then
+                    table.remove(self.savedOrder, savedIndex)
+                end
+            end
+        end
+        local byId = grid._entryById or {}
+        local items = {}
+        for _, id in selectedIds do
+            local entry = byId[id]
+            if entry then
+                table.insert(items, rowFor(entry))
+            end
+        end
+        -- Refresh keeps the surviving rows' order and appends new ones in the grid's order
+        self:Refresh(items)
+    end
+
+    -- an empty selection is a real, finished state here, not items still loading
+    self._autoLoading = false
+    self:SetLoading(false)
+    local disconnect = grid:_onSelectionChanged(sync)
+    self._boundGrid = grid
+    self._unbindGrid = function()
+        disconnect()
+        self._boundGrid = nil
+        self._unbindGrid = nil
+    end
+    sync(grid:Get())
+    return self._unbindGrid
+end
+
+function ReorderList:Unbind()
+    if self._unbindGrid then
+        self._unbindGrid()
+    end
+end
+
 -- Replace the whole item set, keeping the current relative order of anything that survives -
 -- the list rebuilding around a feature that registered late shouldn't reshuffle the player's
 -- own arrangement of the others.
@@ -29116,8 +30919,16 @@ local richtext = require(script.Parent.Parent.utility.richtext)
 local RichText = setmetatable({}, { __index = Paragraph })
 RichText.__index = RichText
 RichText.__type = "RichText"
-local semanticNames =
-    { title = true, description = true, highlight = true, success = true, warning = true, error = true }
+local semanticNames = {
+    title = true,
+    description = true,
+    highlight = true,
+    success = true,
+    warning = true,
+    error = true,
+    danger = true,
+    accent = true,
+}
 local function validateStyle(style)
     assert(
         type(style) == "table" or semanticNames[style] == true,
@@ -29179,6 +30990,9 @@ function RichText:_render()
         success = { color = "success" },
         warning = { color = "warning" },
         error = { color = "error" },
+        -- danger is InfoPanel's name for error; accent is the theme colour without the bold
+        danger = { color = "error" },
+        accent = { color = "accent" },
     }
     local function style(value)
         if type(value) == "table" then
@@ -35483,6 +37297,14 @@ function SubTabs.new(tab)
     })
     tab.tabPage.ScrollingEnabled = false
     tab.tabPage.CanvasPosition = Vector2.zero
+    -- The tab page must stay at the top: the player cannot scroll it back, so a stray write (a
+    -- restored canvas from page culling, a scroll-into-view walking ancestors) would strand the
+    -- pills half under the header. Put it back whenever anything moves it.
+    window:ConnectFor(self, tab.tabPage:GetPropertyChangedSignal("CanvasPosition"), function()
+        if tab.tabPage.CanvasPosition ~= Vector2.zero then
+            tab.tabPage.CanvasPosition = Vector2.zero
+        end
+    end)
 
     self.layout = window:Create("UIListLayout", {
         FillDirection = Enum.FillDirection.Vertical,
@@ -35789,6 +37611,9 @@ function SubTabs:Select(target, noAnimation)
         self:_paint(previous, "unselected", animate)
     end
     page.frame.Visible = true
+    if self.window._pendingWhenShown then
+        self.window:_flushShown()
+    end
     self:_paint(page, "selected", animate)
     self.pageArea.CanvasPosition = Vector2.zero
     self:_syncCanvas()
@@ -36291,10 +38116,15 @@ end
 
 -- shared tail for every CreateX: track it, order it, and reveal it if the window is
 -- already open. without this, elements added after Window:Show stay fully transparent.
-function Tab:_register(element)
+function Tab:_register(element, properties)
     table.insert(self.elements, element)
     assignOrder(element, #self.elements * 10)
     self.window:_restoreLate(element)
+    -- before the reveal below, so an element built hidden never flashes in
+    self.window:_bindVisibleWhen(element, properties)
+    if element.flag then
+        self.window:_refreshVisibleWhen(element.flag)
+    end
 
     if not self.window.hidden then
         element:_setShown(true, true)
@@ -36303,39 +38133,45 @@ function Tab:_register(element)
     return element
 end
 
+-- InfoPanel: key -> value status rows, each styled on its own (see infopanel.luau)
+function Tab:CreateInfoPanel(properties)
+    functions.validateProperties("InfoPanel", properties)
+    return self:_register(require(script.Parent.infopanel).new(self, properties), properties)
+end
+
 function Tab:CreateRichText(properties)
     functions.validateProperties("RichText", properties)
-    return self:_register(require(script.Parent.richtext).new(self, properties))
+    return self:_register(require(script.Parent.richtext).new(self, properties), properties)
 end
 
 -- Button
 function Tab:CreateButton(properties)
     functions.validateProperties("Button", properties)
-    return self:_register(require(script.Parent.button).new(self, properties))
+    return self:_register(require(script.Parent.button).new(self, properties), properties)
 end
 
 -- Flip button: a two-faced Button whose title flips on hover
 function Tab:CreateFlipButton(properties)
     functions.validateProperties("FlipButton", properties)
-    return self:_register(require(script.Parent.flipbutton).new(self, properties))
+    return self:_register(require(script.Parent.flipbutton).new(self, properties), properties)
 end
 
 -- Copy button: title left, a checkmark-swapping icon well right that copies to the clipboard
 function Tab:CreateCopyButton(properties)
     functions.validateProperties("CopyButton", properties)
-    return self:_register(require(script.Parent.copybutton).new(self, properties))
+    return self:_register(require(script.Parent.copybutton).new(self, properties), properties)
 end
 
 -- Ripple button: a Button whose press feedback is a ripple from the press point
 function Tab:CreateRippleButton(properties)
     functions.validateProperties("RippleButton", properties)
-    return self:_register(require(script.Parent.ripplebutton).new(self, properties))
+    return self:_register(require(script.Parent.ripplebutton).new(self, properties), properties)
 end
 
 -- Switch/Toggle
 function Tab:CreateToggle(properties)
     functions.validateProperties("Toggle", properties)
-    return self:_register(require(script.Parent.toggle).new(self, properties))
+    return self:_register(require(script.Parent.toggle).new(self, properties), properties)
 end
 
 function Tab:CreateSwitch(properties)
@@ -36346,217 +38182,223 @@ end
 -- Checkbox: a compact alternative to Toggle
 function Tab:CreateCheckbox(properties)
     functions.validateProperties("Checkbox", properties)
-    return self:_register(require(script.Parent.checkbox).new(self, properties))
+    return self:_register(require(script.Parent.checkbox).new(self, properties), properties)
 end
 
 -- Section
 function Tab:CreateSection(properties)
     functions.validateProperties("Section", properties)
-    return self:_register(require(script.Parent.section).new(self, properties))
+    return self:_register(require(script.Parent.section).new(self, properties), properties)
 end
 
 -- Label: a bare line of text, no card - for copy too slight for its own Paragraph
 function Tab:CreateLabel(properties)
     functions.validateProperties("Label", properties)
-    return self:_register(require(script.Parent.label).new(self, properties))
+    return self:_register(require(script.Parent.label).new(self, properties), properties)
 end
 
 -- Paragraph: a title + body card, for copy too long to hang off an element as a description
 function Tab:CreateParagraph(properties)
     functions.validateProperties("Paragraph", properties)
-    return self:_register(require(script.Parent.paragraph).new(self, properties))
+    return self:_register(require(script.Parent.paragraph).new(self, properties), properties)
 end
 
 -- Divider: a subtle rule (plain, captioned, or spacing-only) that splits a page into groups
 -- without a full Section header
 function Tab:CreateDivider(properties)
     functions.validateProperties("Divider", properties)
-    return self:_register(require(script.Parent.divider).new(self, properties))
+    return self:_register(require(script.Parent.divider).new(self, properties), properties)
 end
 
 -- Stat
 function Tab:CreateStat(properties)
     functions.validateProperties("Stat", properties)
-    return self:_register(require(script.Parent.stat).new(self, properties))
+    return self:_register(require(script.Parent.stat).new(self, properties), properties)
 end
 
 -- Compact, collapsible multi-row status widget - see statuscard.luau's own header comment.
 function Tab:CreateStatusCard(properties)
     functions.validateProperties("StatusCard", properties)
-    return self:_register(require(script.Parent.statuscard).new(self, properties))
+    return self:_register(require(script.Parent.statuscard).new(self, properties), properties)
 end
 
 -- Slider
 function Tab:CreateSlider(properties)
     functions.validateProperties("Slider", properties)
-    return self:_register(require(script.Parent.slider).new(self, properties))
+    return self:_register(require(script.Parent.slider).new(self, properties), properties)
 end
 
 -- Dropdown
 function Tab:CreateDropdown(properties)
     functions.validateProperties("Dropdown", properties)
-    return self:_register(require(script.Parent.dropdown).new(self, properties))
+    return self:_register(require(script.Parent.dropdown).new(self, properties), properties)
 end
 
 -- Dropdown pre-filled with the server's players, kept in step with joins and leaves
 function Tab:CreatePlayerDropdown(properties)
     functions.validateProperties("PlayerDropdown", properties)
-    return self:_register(require(script.Parent.playerdropdown).new(self, properties))
+    return self:_register(require(script.Parent.playerdropdown).new(self, properties), properties)
 end
 
 -- Drag-to-reorder list: the order is the value, and it persists
 function Tab:CreateReorderList(properties)
     functions.validateProperties("ReorderList", properties)
-    return self:_register(require(script.Parent.reorderlist).new(self, properties))
+    return self:_register(require(script.Parent.reorderlist).new(self, properties), properties)
 end
 
 -- Scrolling multi-select grid of cards, with search/tag filtering
 function Tab:CreateItemGrid(properties)
     functions.validateProperties("ItemGrid", properties)
-    return self:_register(require(script.Parent.itemgrid).new(self, properties))
+    return self:_register(require(script.Parent.itemgrid).new(self, properties), properties)
 end
 
 -- Vertical single-select category rail, for beside the panel it drives
 function Tab:CreateListPicker(properties)
     functions.validateProperties("ListPicker", properties)
-    return self:_register(require(script.Parent.listpicker).new(self, properties))
+    return self:_register(require(script.Parent.listpicker).new(self, properties), properties)
 end
 
 -- Progress bar: read-only gradient fill + readout, animates on Set
 function Tab:CreateProgressBar(properties)
     functions.validateProperties("ProgressBar", properties)
-    return self:_register(require(script.Parent.progressbar).new(self, properties))
+    return self:_register(require(script.Parent.progressbar).new(self, properties), properties)
 end
 
 -- A monospaced, self-scrolling block for code or log output. See console.luau's own header
 -- comment. Ported from upstream Rayfield Gen2 1.2.
 function Tab:CreateConsole(properties)
     functions.validateProperties("Console", properties)
-    return self:_register(require(script.Parent.console).new(self, properties))
+    return self:_register(require(script.Parent.console).new(self, properties), properties)
 end
 
 -- A number with a minus and a plus - see stepper.luau's own header.
 function Tab:CreateStepper(properties)
     functions.validateProperties("Stepper", properties)
-    return self:_register(require(script.Parent.stepper).new(self, properties))
+    return self:_register(require(script.Parent.stepper).new(self, properties), properties)
 end
 
 -- Rows under named, sortable columns - see datatable.luau's own header.
 function Tab:CreateTable(properties)
     functions.validateProperties("Table", properties)
-    return self:_register(require(script.Parent.datatable).new(self, properties))
+    return self:_register(require(script.Parent.datatable).new(self, properties), properties)
 end
 
 -- A countdown with a bar that empties - see countdown.luau's own header.
 function Tab:CreateCountdown(properties)
     functions.validateProperties("Countdown", properties)
-    return self:_register(require(script.Parent.countdown).new(self, properties))
+    return self:_register(require(script.Parent.countdown).new(self, properties), properties)
 end
 
 function Tab:CreateFAQ(properties)
     functions.validateProperties("FAQ", properties)
-    return self:_register(require(script.Parent.faq).new(self, properties))
+    return self:_register(require(script.Parent.faq).new(self, properties), properties)
 end
 
 -- A small line or bar chart of a number the hub already tracks - see chart.luau's own header.
 function Tab:CreateChart(properties)
     functions.validateProperties("Chart", properties)
-    return self:_register(require(script.Parent.chart).new(self, properties))
+    return self:_register(require(script.Parent.chart).new(self, properties), properties)
 end
 
 -- Rows of stacked bars under a legend - see stackedchart.luau's own header.
 function Tab:CreateStackedChart(properties)
     functions.validateProperties("StackedChart", properties)
-    return self:_register(require(script.Parent.stackedchart).new(self, properties))
+    return self:_register(require(script.Parent.stackedchart).new(self, properties), properties)
 end
 
 -- The mob, boss or player a feature is working on - see target.luau's own header.
 function Tab:CreateTarget(properties)
     functions.validateProperties("Target", properties)
-    return self:_register(require(script.Parent.target).new(self, properties))
+    return self:_register(require(script.Parent.target).new(self, properties), properties)
 end
 
 -- A name and a small colour chip that opens a picker - see colorswatch.luau's own header.
 function Tab:CreateColorSwatch(properties)
     functions.validateProperties("ColorSwatch", properties)
-    return self:_register(require(script.Parent.colorswatch).new(self, properties))
+    return self:_register(require(script.Parent.colorswatch).new(self, properties), properties)
 end
 
 -- What the hub's ESP settings draw, on the player's character - see esppreview.luau's own header.
 function Tab:CreateESPPreview(properties)
     functions.validateProperties("ESPPreview", properties)
-    return self:_register(require(script.Parent.esppreview).new(self, properties))
+    return self:_register(require(script.Parent.esppreview).new(self, properties), properties)
 end
 
 function Tab:CreateSkinPreview(properties)
     functions.validateProperties("SkinPreview", properties)
-    return self:_register(require(script.Parent.skinpreview).new(self, properties))
+    return self:_register(require(script.Parent.skinpreview).new(self, properties), properties)
 end
 
 -- A hub's home page in one call - see dashboard.luau's own header.
 function Tab:CreateDashboard(properties)
     functions.validateProperties("Dashboard", properties)
-    return self:_register(require(script.Parent.dashboard).new(self, properties))
+    return self:_register(require(script.Parent.dashboard).new(self, properties), properties)
 end
 
 -- A row that opens a whole page of cards to pick from - see itempicker.luau's own header.
 function Tab:CreateItemDetails(properties)
     functions.validateProperties("ItemDetails", properties)
-    return self:_register(require(script.Parent.itemdetails).new(self, properties))
+    return self:_register(require(script.Parent.itemdetails).new(self, properties), properties)
 end
 
 function Tab:CreateItemPicker(properties)
     functions.validateProperties("ItemPicker", properties)
-    return self:_register(require(script.Parent.itempicker).new(self, properties))
+    return self:_register(require(script.Parent.itempicker).new(self, properties), properties)
 end
 
 -- Scroll hint: centred text + bouncing arrow, points further down a page
 function Tab:CreateScrollHint(properties)
     functions.validateProperties("ScrollHint", properties)
-    return self:_register(require(script.Parent.scrollhint).new(self, properties))
+    return self:_register(require(script.Parent.scrollhint).new(self, properties), properties)
 end
 
 -- Segmented picker: pill bar with a sliding indicator, segments can nest a couple of sub-options
 function Tab:CreateSegmentedPicker(properties)
     functions.validateProperties("SegmentedPicker", properties)
-    return self:_register(require(script.Parent.segmentedpicker).new(self, properties))
+    return self:_register(require(script.Parent.segmentedpicker).new(self, properties), properties)
 end
 
 -- Shimmer label: a big heading with a light band sweeping across the text on a loop
 function Tab:CreateShimmerLabel(properties)
     functions.validateProperties("ShimmerLabel", properties)
-    return self:_register(require(script.Parent.shimmerlabel).new(self, properties))
+    return self:_register(require(script.Parent.shimmerlabel).new(self, properties), properties)
 end
 
 -- Input
 function Tab:CreateInput(properties)
     functions.validateProperties("Input", properties)
-    return self:_register(require(script.Parent.input).new(self, properties))
+    return self:_register(require(script.Parent.input).new(self, properties), properties)
 end
 
 -- Keybind
 function Tab:CreateKeybind(properties)
     functions.validateProperties("Keybind", properties)
-    return self:_register(require(script.Parent.keybind).new(self, properties))
+    return self:_register(require(script.Parent.keybind).new(self, properties), properties)
 end
 
 -- Color picker
 function Tab:CreateColorPicker(properties)
     functions.validateProperties("ColorPicker", properties)
-    return self:_register(require(script.Parent.colorpicker).new(self, properties))
+    return self:_register(require(script.Parent.colorpicker).new(self, properties), properties)
 end
 
 -- Gradient picker: a collapsible stops-rail editor producing a real ColorSequence
 function Tab:CreateGradientPicker(properties)
     functions.validateProperties("GradientPicker", properties)
-    return self:_register(require(script.Parent.gradientpicker).new(self, properties))
+    return self:_register(require(script.Parent.gradientpicker).new(self, properties), properties)
 end
 
 -- Group (layout container). A row that wraps by default; pass direction="column" for a
 -- column. Nest a row of columns for a grid. Add elements via group:CreateX.
 function Tab:CreateGroup(properties)
     functions.validateProperties("Group", properties)
-    return self:_register(require(script.Parent.group).new(self, properties))
+    return self:_register(require(script.Parent.group).new(self, properties), properties)
+end
+
+-- A row of columns in one call - see Group.createColumns.
+function Tab:CreateColumns(properties)
+    functions.validateProperties("Group", properties)
+    return require(script.Parent.group).createColumns(self, properties)
 end
 
 -- Nested tab switcher - see tabbox.luau's own header comment. Routed through _register like any
@@ -36565,33 +38407,33 @@ end
 -- own (each of its own pages' children register their own flags independently).
 function Tab:CreateTabbox(properties)
     functions.validateProperties("Tabbox", properties)
-    return self:_register(require(script.Parent.tabbox).new(self, properties))
+    return self:_register(require(script.Parent.tabbox).new(self, properties), properties)
 end
 
 -- A card with pages, the header naming the current one - see panel.luau's own header comment.
 function Tab:CreatePanel(properties)
     functions.validateProperties("Panel", properties)
-    return self:_register(require(script.Parent.panel).new(self, properties))
+    return self:_register(require(script.Parent.panel).new(self, properties), properties)
 end
 
 -- Hold button: press-and-hold confirm, fill bar completes the callback only at 100%
 function Tab:CreateHoldButton(properties)
     functions.validateProperties("HoldButton", properties)
-    return self:_register(require(script.Parent.holdbutton).new(self, properties))
+    return self:_register(require(script.Parent.holdbutton).new(self, properties), properties)
 end
 
 -- Collapsible section: a header that expands/collapses to reveal its own nested elements,
 -- built via the same CreateX surface as a Tab or Group (collapsible:CreateToggle, etc).
 function Tab:CreateCollapsible(properties)
     functions.validateProperties("Collapsible", properties)
-    return self:_register(require(script.Parent.collapsible).new(self, properties))
+    return self:_register(require(script.Parent.collapsible).new(self, properties), properties)
 end
 
 -- Changelog / update log: a title + version/date header over a list of ADDED/FIXED/CHANGED/
 -- REMOVED tagged entries. Static once built.
 function Tab:CreateChangelog(properties)
     functions.validateProperties("Changelog", properties)
-    return self:_register(require(script.Parent.changelog).new(self, properties))
+    return self:_register(require(script.Parent.changelog).new(self, properties), properties)
 end
 
 -- Spacer: an invisible gap with a configurable height, for custom breathing room between
@@ -36602,7 +38444,12 @@ function Tab:_layoutTouchPage()
     local compact = self.window._compactTouch
     local hasSubTabs = self._subTabs ~= nil
     self.tabPagePadding.PaddingTop = UDim.new(0, if compact then 8 else 22)
-    self.tabPagePadding.PaddingBottom = UDim.new(0, if compact then (if hasSubTabs then 0 else 12) else 33)
+    -- A tab with sub tabs does not scroll (its pages scroll inside SubTabs, which keeps its own
+    -- bottom room), so it gets no bottom padding on any device. With the old 33px on desktop the
+    -- canvas stood 33px taller than the page: any programmatic scroll (a restored canvas, a
+    -- scroll-into-view) pushed the pill row up under the header, and with scrolling disabled the
+    -- player had no way back - live-reported on several tabs at once.
+    self.tabPagePadding.PaddingBottom = UDim.new(0, if hasSubTabs then 0 elseif compact then 12 else 33)
     self.tabPage.ScrollBarThickness = if compact and not hasSubTabs then 3 else 0
     self.tabPage.ScrollBarImageTransparency = if compact then 0.45 else 0
     if self._subTabs then
@@ -36626,7 +38473,7 @@ end
 
 function Tab:CreateSpacer(properties)
     functions.validateProperties("Spacer", properties)
-    return self:_register(require(script.Parent.spacer).new(self, properties))
+    return self:_register(require(script.Parent.spacer).new(self, properties), properties)
 end
 
 function Tab:_moveElement(element, targetIndex)
@@ -42385,6 +44232,7 @@ function Window.new(properties)
                 migrations = cfg.migrations,
                 validate = cfg.validate,
                 scopeByPlace = readFirst(cfg.scopeByPlace, cfg.ScopeByPlace),
+                scopeByUser = readFirst(cfg.scopeByUser, cfg.ScopeByUser),
             }
         end)(),
     }, Window)
@@ -43635,11 +45483,13 @@ function Window.new(properties)
     self:_bindKeybind()
     self:_bindMouseOverride()
     self:_bindTopbarDrag()
+    self:_initLayout(properties)
     self:_applyWindowSize()
     self:Connect(self.contentScale:GetPropertyChangedSignal("Scale"), function()
         self:_layoutContentViewport()
     end)
     self:_watchViewport()
+    self:_watchRootGui()
     self:_buildSettingsUI()
 
     self:_syncLiveAnimation()
@@ -43685,6 +45535,7 @@ require(script.Parent.windowLifecycle)
 require(script.Parent.windowExperience)
 require(script.Parent.windowJourney)
 require(script.Parent.windowUsability)
+require(script.Parent.windowLayout)
 
 return Window
 ]=====]
@@ -45516,17 +47367,36 @@ function Window:DeleteConfig(name)
     return persistence.delete(self, name)
 end
 
+-- Carry saved configs over from another folder scope (see persistenceConfig.copyFrom). Typical
+-- use, once, right after turning scopeByUser on: Window:CopyConfigsFrom() copies the unscoped
+-- files into this account's folder. Returns the copied names; existing ones are kept unless
+-- options.overwrite.
+function Window:CopyConfigsFrom(source, options)
+    local copied = persistence.copyFrom(self, source, type(options) == "table" and options.overwrite == true)
+    return copied
+end
+
 -- Encode every control's current value to a JSON string and, best-effort, put it on the
 -- clipboard (silently a no-op copy if the executor has no setclipboard-shaped function - see
 -- clipboard.luau). Always returns the string too, so a dev can hand it to the player some other
 -- way (a text box to select-all-copy from) when the clipboard write itself didn't take.
-function Window:ExportConfig(): (boolean, string?)
+-- options.copy = false skips the clipboard: a script that only wants the string (writing a
+-- config seed to a file) must not overwrite whatever the player had copied.
+function Window:ExportConfig(options: { copy: boolean? }?): (boolean, string?)
     local ok, encoded = persistence.encode(self)
     if not ok or not encoded then
         return false, nil
     end
-    clipboard.copy(encoded)
+    if not (type(options) == "table" and options.copy == false) then
+        clipboard.copy(encoded)
+    end
     return true, encoded
+end
+
+-- The same string ExportConfig produces, with no side effect at all. ImportConfig reads it back.
+function Window:EncodeConfig(): string?
+    local ok, encoded = persistence.encode(self)
+    return if ok then encoded else nil
 end
 
 -- Parse a pasted config string (the exact shape ExportConfig produces) and apply it to every
@@ -45649,6 +47519,9 @@ function Window:_restorePageChildren(page)
         end
     end
     page.CanvasPosition = canvas
+    if self._pendingWhenShown then
+        self:_flushShown()
+    end
     if page.CanvasPosition ~= canvas then
         local current = page.CanvasPosition
         task.defer(function()
@@ -48581,6 +50454,390 @@ end
 return Window
 ]=====]
 
+sources["components/windowLayout"] = [=====[
+--!nonstrict
+
+-- Copyright (c) 2026 Corridon Capital
+-- This Source Code Form is subject to the terms of the Mozilla Public
+-- License, v. 2.0. If a copy of the MPL was not distributed with this
+-- file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+-- Layout mode (compact/wide), the viewport hook rows of columns stack on, conditional element
+-- visibility (visibleWhen), the global 3D preview switch and the quiet-hidden-tabs option.
+-- Everything here is opt-in: a window built without these options behaves as before.
+
+local core = require(script.Parent.windowCore)
+local Window = core.Window
+local log = core.log
+local variables = core.variables
+local quietTweens = require(script.Parent.Parent.utility.quietTweens)
+local contract = require(script.Parent.Parent.utility.controlContract)
+
+-- Defaults measured from the MoonHub port, which picked its one-column layout below a 900px
+-- viewport, or below 1100px on a touch device with no keyboard.
+local defaultCompactBelow = 900
+local defaultTouchCompactBelow = 1100
+
+-- A tiny signal for Lua listeners: Connect returns { Connected, Disconnect }. A throwing
+-- listener is logged and does not stop the others.
+local function newSignal(name: string)
+    local listeners = {}
+    local signal = {}
+    function signal:Connect(callback)
+        assert(type(callback) == "function", name .. ":Connect expects a function")
+        local connection = { Connected = true, _callback = callback }
+        function connection:Disconnect()
+            self.Connected = false
+            local index = table.find(listeners, self)
+            if index then
+                table.remove(listeners, index)
+            end
+        end
+        table.insert(listeners, connection)
+        return connection
+    end
+    function signal:_fire(...)
+        for _, connection in table.clone(listeners) do
+            if connection.Connected then
+                local ok, err = pcall(connection._callback, ...)
+                if not ok then
+                    log.warn(`Rayfield: a {name} listener errored - {err}`)
+                end
+            end
+        end
+    end
+    function signal:_clear()
+        for _, connection in listeners do
+            connection.Connected = false
+        end
+        table.clear(listeners)
+    end
+    return signal
+end
+
+function Window:_initLayout(properties)
+    local layout = properties.layout or properties.Layout
+    layout = if type(layout) == "table" then layout else {}
+    self._layoutOptions = {
+        compactBelow = tonumber(layout.compactBelow or layout.CompactBelow) or defaultCompactBelow,
+        touchCompactBelow = tonumber(layout.touchCompactBelow or layout.TouchCompactBelow) or defaultTouchCompactBelow,
+    }
+    -- window-wide defaults for every row of columns; a row's own options win, stackBelow = false
+    -- on a row opts it out
+    local stacking = properties.columnStacking or properties.ColumnStacking
+    self._columnStacking = if type(stacking) == "table" then stacking else nil
+    self._viewportListeners = {}
+    self.LayoutChanged = newSignal("LayoutChanged")
+    self._previewsEnabled = properties.previews ~= false and properties.Previews ~= false
+    self.PreviewsChanged = newSignal("PreviewsChanged")
+    self._layoutMode = self:_computeLayoutMode()
+    self._lastViewportWidth = self:_viewportWidth()
+
+    if properties.quietHiddenTabs == true or properties.QuietHiddenTabs == true then
+        quietTweens.install(variables)
+        quietTweens.enable(self.screenGui, self._culledChildren)
+        self._quietHiddenTabs = true
+        -- owner -> { instance, fn }: rebuilds put off while their content was out of sight
+        self._pendingWhenShown = setmetatable({}, { __mode = "k" })
+    end
+    self:OnUnload(function()
+        quietTweens.disable(self.screenGui)
+        self.LayoutChanged:_clear()
+        self.PreviewsChanged:_clear()
+        table.clear(self._viewportListeners)
+        if self._pendingWhenShown then
+            table.clear(self._pendingWhenShown)
+        end
+    end)
+end
+
+-- quietHiddenTabs, part two: layout work an element would do for content nobody can see (an
+-- ItemGrid rebuilding every card on Refresh in an inactive tab) is put off until that content is
+-- shown again. Only for content hidden inside a shown window - an inactive tab, sub tab or panel
+-- page - never while the whole window is hidden or minimised, so Show has nothing to replay.
+-- Returns true when `fn` was put off; the caller then skips the work itself. Values, callbacks
+-- and saving are the caller's and happen at once either way.
+function Window:_deferWhileHidden(owner, instance, fn): boolean
+    if not self._quietHiddenTabs or self.hidden or self.minimised or self.unloaded then
+        return false
+    end
+    if not quietTweens.isHidden(instance) then
+        return false
+    end
+    self._pendingWhenShown[owner] = { instance = instance, fn = fn }
+    return true
+end
+
+-- Run owner's put-off work now, wherever it is (a Filter on a hidden grid needs real cells).
+function Window:_runDeferred(owner): boolean
+    local pending = self._pendingWhenShown
+    local job = pending and pending[owner]
+    if not job then
+        return false
+    end
+    pending[owner] = nil
+    job.fn()
+    return true
+end
+
+-- Something was just shown (a tab page, sub tab or panel page): on the next frame, once every
+-- Visible flip of this switch has landed, run the put-off work of whatever is now in sight.
+function Window:_flushShown()
+    local pending = self._pendingWhenShown
+    if not pending or next(pending) == nil or self._flushQueued then
+        return
+    end
+    self._flushQueued = true
+    task.defer(function()
+        self._flushQueued = false
+        if self.unloaded then
+            return
+        end
+        local ready = {}
+        for owner, job in pending do
+            if owner._removed then
+                pending[owner] = nil
+            elseif not quietTweens.isHidden(job.instance) then
+                table.insert(ready, owner)
+            end
+        end
+        for _, owner in ready do
+            self:_runDeferred(owner)
+        end
+    end)
+end
+
+-- The width the layout rules compare against: the camera's viewport, or the ScreenGui's own
+-- size while the camera has not reported a believable one yet.
+function Window:_viewportWidth(): number
+    local camera = variables.workspace.CurrentCamera
+    local viewport = camera and camera.ViewportSize
+    if viewport and viewport.X >= 200 and viewport.Y >= 200 then
+        return viewport.X
+    end
+    local gui = self.screenGui
+    return if gui then gui.AbsoluteSize.X else 0
+end
+
+-- Touch with no keyboard: a phone or tablet, not a touch-screen laptop.
+function Window:_isTouchOnly(): boolean
+    local uis = variables.userInputService
+    return uis.TouchEnabled == true and uis.KeyboardEnabled ~= true
+end
+
+function Window:_computeLayoutMode(): string
+    if self._forcedLayoutMode then
+        return self._forcedLayoutMode
+    end
+    local options = self._layoutOptions
+    local width = self:_viewportWidth()
+    if width <= 0 then
+        return "wide"
+    end
+    if width < options.compactBelow then
+        return "compact"
+    end
+    if self:_isTouchOnly() and width < options.touchCompactBelow then
+        return "compact"
+    end
+    return "wide"
+end
+
+-- Called from _applyWindowSize, i.e. on every viewport change and on the slow reconcile.
+function Window:_updateLayout(force: boolean?)
+    if not self.LayoutChanged or self.unloaded then
+        return
+    end
+    local width = self:_viewportWidth()
+    local widthChanged = width ~= self._lastViewportWidth
+    self._lastViewportWidth = width
+
+    local previous = self._layoutMode
+    local mode = self:_computeLayoutMode()
+    self._layoutMode = mode
+
+    if widthChanged or force or mode ~= previous then
+        for _, entry in table.clone(self._viewportListeners) do
+            if entry.owner and entry.owner._removed then
+                local index = table.find(self._viewportListeners, entry)
+                if index then
+                    table.remove(self._viewportListeners, index)
+                end
+            else
+                local ok, err = pcall(entry.callback)
+                if not ok then
+                    log.warn("Rayfield: a layout listener errored - " .. tostring(err))
+                end
+            end
+        end
+    end
+    if mode ~= previous then
+        self.LayoutChanged:_fire(mode, previous)
+    end
+end
+
+-- Internal: run callback whenever the viewport width or the layout mode changes. Dropped on its
+-- own once owner._removed is set (a removed tab's rows).
+function Window:_onViewportChange(owner, callback)
+    if not self._viewportListeners then
+        return
+    end
+    table.insert(self._viewportListeners, { owner = owner, callback = callback })
+end
+
+-- "compact" or "wide". Compact below layout.compactBelow (default 900px), or below
+-- layout.touchCompactBelow (default 1100px) on a touch device without a keyboard, or whatever
+-- SetLayoutMode forced.
+function Window:GetLayoutMode(): string
+    return self._layoutMode or self:_computeLayoutMode()
+end
+
+-- Force "compact" or "wide" (testing the phone layout on a PC); nil or "auto" goes back to the
+-- viewport rule. Rows of columns with any stacking option follow a forced mode directly.
+function Window:SetLayoutMode(mode: string?): boolean
+    if mode == "auto" then
+        mode = nil
+    end
+    if mode ~= nil and mode ~= "compact" and mode ~= "wide" then
+        log.warn(`Rayfield: SetLayoutMode expects "compact", "wide" or "auto", got {tostring(mode)}`)
+        return false
+    end
+    self._forcedLayoutMode = mode
+    self:_updateLayout(true)
+    return true
+end
+
+-- Global switch for ItemGrid 3D previews (preview = function(item)); off frees every live
+-- model and shows the plain image/placeholder instead. For weak phones.
+function Window:SetPreviewsEnabled(enabled: boolean)
+    enabled = enabled ~= false
+    if self._previewsEnabled == enabled then
+        return
+    end
+    self._previewsEnabled = enabled
+    self.PreviewsChanged:_fire(enabled)
+end
+
+function Window:GetPreviewsEnabled(): boolean
+    return self._previewsEnabled ~= false
+end
+
+-- visibleWhen ---------------------------------------------------------------------------------
+
+-- Rule shapes:
+--   function(window, valueOf) -> boolean   valueOf(flag) reads a control the way the rules below do
+--   { flag = "X" }                    truthy
+--   { flag = "X", equals = v }
+--   { flag = "X", notEquals = v }
+--   { flag = "X", oneOf = { a, b } }  (a multi-select value matches if it holds any of them)
+--   { flag = "X", test = function(value) -> boolean }
+-- A flag's value as a rule compares it: a single-select dropdown stores { "Choice" } internally,
+-- and `equals = "Choice"` has to match that, so this reads through the control contract (the
+-- same scalar GetValue returns) instead of the raw .value.
+local function valueOf(window, flag)
+    local control = window.controls[flag]
+    if not control then
+        return nil
+    end
+    local ok, value = pcall(contract.value, control)
+    return if ok then value else control.value
+end
+
+local function evaluate(window, rule): boolean
+    if type(rule) == "function" then
+        local ok, result = pcall(rule, window, function(flag)
+            return valueOf(window, flag)
+        end)
+        if not ok then
+            log.warn("Rayfield: a visibleWhen function errored - " .. tostring(result))
+            return true
+        end
+        return result == true
+    end
+    local value = valueOf(window, rule.flag)
+    if rule.test then
+        local ok, result = pcall(rule.test, value)
+        return ok and result == true
+    end
+    if rule.equals ~= nil then
+        return value == rule.equals
+    end
+    if rule.notEquals ~= nil then
+        return value ~= rule.notEquals
+    end
+    if type(rule.oneOf) == "table" then
+        if type(value) == "table" then
+            for _, item in value do
+                if table.find(rule.oneOf, item) then
+                    return true
+                end
+            end
+            return false
+        end
+        return table.find(rule.oneOf, value) ~= nil
+    end
+    if type(value) == "table" then
+        return next(value) ~= nil
+    end
+    return value ~= nil and value ~= false and value ~= 0 and value ~= ""
+end
+
+local function apply(window, entry, initial: boolean?)
+    local element = entry.element
+    local shown = evaluate(window, entry.rule)
+    if entry.shown == shown then
+        return
+    end
+    entry.shown = shown
+    element:SetVisible(shown)
+    if initial and not shown and element.main then
+        -- built hidden: take it out of the layout now instead of after SetVisible's fade delay
+        window:_setPageChildVisible(element.main, false)
+    end
+end
+
+function Window:_bindVisibleWhen(element, properties)
+    if type(properties) ~= "table" or type(element) ~= "table" then
+        return
+    end
+    local rule = properties.visibleWhen or properties.VisibleWhen
+    if rule == nil then
+        return
+    end
+    if type(rule) ~= "function" and not (type(rule) == "table" and type(rule.flag) == "string") then
+        log.warn("Rayfield: visibleWhen expects a function or { flag = ..., equals = ... }; ignored")
+        return
+    end
+    if type(element.SetVisible) ~= "function" then
+        log.warn(`Rayfield: visibleWhen is not supported on {tostring(element.__type)}; ignored`)
+        return
+    end
+    self._visibleRules = self._visibleRules or {}
+    local entry = { element = element, rule = rule, shown = nil }
+    table.insert(self._visibleRules, entry)
+    apply(self, entry, true)
+end
+
+-- Re-evaluate after a control changed. A flag rule only re-runs for its own flag; function
+-- rules can read anything, so they re-run on every change.
+function Window:_refreshVisibleWhen(flag: string?)
+    local rules = self._visibleRules
+    if not rules or self.unloaded then
+        return
+    end
+    for index = #rules, 1, -1 do
+        local entry = rules[index]
+        if entry.element._removed then
+            table.remove(rules, index)
+        elseif type(entry.rule) == "function" or flag == nil or entry.rule.flag == flag then
+            apply(self, entry)
+        end
+    end
+end
+
+return Window
+]=====]
+
 sources["components/windowLifecycle"] = [=====[
 --!nonstrict
 
@@ -48616,9 +50873,20 @@ function Window:Unload()
     end
 
     self.unloaded = true
-    for _, tab in self.tabs do
-        elementLifecycle.teardown(self, tab.elements)
+    -- Every step below is guarded on its own: when the root ScreenGui was destroyed from outside
+    -- (see _watchRootGui) the instances these touch are already gone, and one step throwing on a
+    -- locked Parent must not strand the connection/instance cleanup that follows it.
+    local function step(label, fn)
+        local ok, err = pcall(fn)
+        if not ok then
+            log.warn(`Rayfield: unload step '{label}' errored - {err}`)
+        end
     end
+    step("elements", function()
+        for _, tab in self.tabs do
+            elementLifecycle.teardown(self, tab.elements)
+        end
+    end)
     -- drop our own slot in the singleton registry, but only if it's still us - a newer window
     -- with the same name may have already replaced us there (that's what called us in the first
     -- place), and we mustn't clobber its entry.
@@ -48633,23 +50901,35 @@ function Window:Unload()
     -- The acrylic's glass lives on the camera and its depth of field in Lighting, outside this
     -- window's own ScreenGui - left behind, they would frost that corner of the game for good.
     if self._acrylic then
-        self._acrylic:Destroy()
+        step("acrylic", function()
+            self._acrylic:Destroy()
+        end)
         self._acrylic = nil
     end
     -- drop our effects and release the gui they hung on, but leave the enabled flag alone -
     -- another window may still be open and haptics arent ours to switch off for it
-    hapticEngine.teardown()
-    hapticEngine.releaseContainer(self.screenGui)
-    soundEngine.releaseContainer(self.screenGui)
+    step("effects", function()
+        hapticEngine.teardown()
+        hapticEngine.releaseContainer(self.screenGui)
+        soundEngine.releaseContainer(self.screenGui)
+    end)
     if self._liveTween then
-        self._liveTween:Cancel() -- unparks the LiveAnimation loop before we destroy the gradient
+        step("liveTween", function()
+            self._liveTween:Cancel() -- unparks the LiveAnimation loop before we destroy the gradient
+        end)
         self._liveTween = nil
     end
     for i = #self.connections, 1, -1 do
-        self.connections[i]:Disconnect()
+        pcall(function()
+            self.connections[i]:Disconnect()
+        end)
     end
     for i = #self.instances, 1, -1 do
-        self.instances[i]:Destroy()
+        -- Destroy on an instance that is already destroyed is a no-op in Roblox, but a wrapped
+        -- or proxied instance (some executors hand those out for gethui children) can throw
+        pcall(function()
+            self.instances[i]:Destroy()
+        end)
     end
 
     -- destroying isnt forgetting: a hub that loads and unloads repeatedly would keep the whole
@@ -48676,6 +50956,40 @@ function Window:Unload()
             table.clear(self[key])
         end
     end
+end
+
+-- The root ScreenGui disappearing from under us (another script, a re-inject, a CoreGui sweep)
+-- used to leave the window "alive" with no UI: OnUnload never fired, so the consumer's loops
+-- kept running headless. Destroying covers :Destroy(); AncestryChanged covers a plain
+-- `Parent = nil`, re-checked on a defer so a script that reparents in two steps (nil, then a
+-- new container in the same frame) is not mistaken for a removal. Our own Unload destroys the
+-- gui too, which lands here with self._unloading already set and returns straight away.
+function Window:_watchRootGui()
+    local gui = self.screenGui
+    if not gui then
+        return
+    end
+    local function lost()
+        if self.unloaded or self._unloading then
+            return
+        end
+        self._unloadReason = "screenGuiRemoved"
+        local ok, err = pcall(self.Unload, self)
+        if not ok then
+            log.warn("Rayfield: unload after the ScreenGui was removed errored - " .. tostring(err))
+        end
+    end
+    self:Connect(gui.Destroying, lost)
+    self:Connect(gui.AncestryChanged, function()
+        if gui.Parent ~= nil then
+            return
+        end
+        task.defer(function()
+            if gui.Parent == nil then
+                lost()
+            end
+        end)
+    end)
 end
 
 -- Register cleanup for your own state that Window:Unload has no way to know about on its own -
@@ -49494,6 +51808,9 @@ end
 -- persistence stays uniform across elements.
 function Window:_persist(control)
     self:_notifyControlChanged(control)
+    if self._visibleRules then
+        self:_refreshVisibleWhen(control.flag)
+    end
     if self._batchState then
         if control.flag and not control.forgetState and not self._loading then
             self._batchState.persist = true
@@ -49686,6 +52003,7 @@ function Window:Notify(properties)
                 title = properties.title or properties.Title,
                 content = properties.content or properties.Content or properties.description or properties.Description,
                 icon = properties.icon or properties.Icon,
+                image = properties.image or properties.Image,
                 kind = if type(save) == "string" then save else properties.category or properties.Category,
                 key = properties.key or properties.Key,
             })
@@ -50657,6 +52975,7 @@ function Window:_applyWindowSize()
     if self.unloaded then
         return
     end
+    self:_updateLayout()
 
     local camera = variables.workspace.CurrentCamera
     local compact = core.windowSizing.isCompactTouch(
@@ -53256,6 +55575,9 @@ export type WindowConfiguration = {
     -- place's saved configs into another's. Opt-in: flipping this on for a window that already
     -- has saved configs at the old, unscoped path won't find them there anymore.
     scopeByPlace: boolean?,
+    -- one more folder per Roblox account (LocalPlayer.UserId), after the place folder when both
+    -- are on. Opt-in for the same reason; Window:CopyConfigsFrom() brings the old files over.
+    scopeByUser: boolean?,
 }
 
 -- Dev-configured splash (icon/title/optional cycling tip) played once, on the window's very
@@ -53281,7 +55603,19 @@ export type TourStep = {
     description: string?,
 }
 
+-- A plain Lua signal (Window.LayoutChanged, Window.PreviewsChanged)
+export type LuaSignal<T...> = {
+    Connect: (self: any, callback: (T...) -> ()) -> { Connected: boolean, Disconnect: (self: any) -> () },
+}
+
 export type WindowProps = {
+    -- compact/wide breakpoints for Window:GetLayoutMode (defaults 900 and 1100 px)
+    layout: { compactBelow: number?, touchCompactBelow: number? }?,
+    -- window-wide defaults for every row of columns (see GroupProps.stackBelow)
+    columnStacking: { stackBelow: number?, minColumnWidth: number?, stackOnCompact: boolean? }?,
+    -- tweens on content that is not visible (inactive tabs/sub tabs/pages) finish instantly
+    quietHiddenTabs: boolean?,
+    previews: boolean?, -- ItemGrid 3D previews on at start (default true)
     developerTools: boolean?,
     density: string?, -- compact, normal or touch; scoped to this window
     name: string?,
@@ -53407,19 +55741,61 @@ export type TagProps = {
 }
 
 export type SectionProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     name: string?,
     icon: (string | number)?,
 }
 
 export type LabelProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     text: string?,
     icon: (string | number)?,
 }
 
-export type RichTextStyle = "title" | "description" | "highlight" | "success" | "warning" | "error" | ConsoleStyle
+-- Any element can be shown only while a rule holds (see Window:_bindVisibleWhen): a function of
+-- the window, or a flag check. The flag must be a saved control's flag (Window:Get reads it).
+export type VisibleWhen = ((window: any, valueOf: (flag: string) -> any) -> boolean) | {
+    flag: string,
+    equals: any?,
+    notEquals: any?,
+    oneOf: { any }?, -- a multi-select value matches when it holds any of these
+    test: ((value: any) -> boolean)?,
+}
+
+export type InfoPanelStyle = RichTextSemantic | "normal"
+-- { key, value, style } (a right-aligned value), { text, style } (a full line), the array
+-- shorthand { key, value, style? }, or a bare string (a description line)
+export type InfoPanelRow = string | {
+    key: string?,
+    value: any?,
+    text: string?,
+    style: InfoPanelStyle?,
+    compact: boolean?, -- a number value in compact units (1.25M)
+    [number]: any,
+}
+export type InfoPanelProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
+    name: string?,
+    title: string?,
+    icon: (string | number)?,
+    rows: { InfoPanelRow }?,
+    compactNumbers: boolean?, -- every number value in compact units unless its row says otherwise
+}
+export type InfoPanel = Moveable & {
+    -- re-renders only the rows whose content changed; true when anything did
+    Update: (self: InfoPanel, rows: { InfoPanelRow }) -> boolean,
+    Set: (self: InfoPanel, rows: { InfoPanelRow }) -> boolean,
+    Get: (self: InfoPanel) -> { { kind: string, style: string, key: string?, value: string?, text: string? } },
+    SetTitle: (self: InfoPanel, title: string) -> (),
+}
+
+export type RichTextBaseStyle = "title" | "description" | "highlight" | "success" | "warning" | "error"
+export type RichTextSemantic = RichTextBaseStyle | "danger" | "accent"
+export type RichTextStyle = RichTextSemantic | ConsoleStyle
 export type RichTextSpan = { text: string, style: RichTextStyle?, raw: boolean? }
 export type RichTextContent = string | { RichTextSpan }
 export type RichTextProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     name: string?,
     title: string?,
     icon: (string | number)?,
@@ -53428,12 +55804,14 @@ export type RichTextProps = {
 }
 
 export type ParagraphProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     title: string?,
     content: string?,
     icon: (string | number)?,
 }
 
 export type DividerProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     text: string?,
     line: boolean?, -- default true; false = spacing-only, no visible rule
     spacing: string?, -- "tight" | "normal" (default) | "loose" - vertical padding around the line
@@ -53441,10 +55819,12 @@ export type DividerProps = {
 }
 
 export type TabboxProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     name: string?,
 }
 
 export type SubTabProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     name: string?,
     icon: (string | number)?,
 }
@@ -53461,7 +55841,12 @@ export type Tabbox = Moveable & {
 }
 
 export type PanelProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     showPagePills: boolean?, -- false when a separate selector owns page navigation
+    -- page pills that do not fit beside the title: "text" (default) clips and scrolls them with
+    -- faded edges, "icons" shows icon-only pills with the name as a tooltip, "auto" switches to
+    -- icons only while names do not fit. Identical to before whenever everything fits.
+    pageTabs: ("text" | "icons" | "auto")?,
     name: string?, -- the card's instance name; the header shows the CURRENT page, not this
     onPageChanged: ((page: string) -> ())?, -- a page change the player (or SelectPage) made
     flag: string?, -- config key for the open page; derived from the name when omitted
@@ -53494,11 +55879,21 @@ export type GroupProps = {
     -- end.
     dependsOn: any?,
     condition: ((value: any) -> boolean)?,
+    -- A row of columns stacks into one column on a narrow screen. Opt-in (or window-wide via
+    -- WindowProps.columnStacking); stackBelow = false opts a row out of the window default.
+    stackBelow: (number | boolean)?, -- stack while the viewport is narrower than this (px)
+    minColumnWidth: number?, -- stack while a column would get less than this (px)
+    stackOnCompact: boolean?, -- stack while Window:GetLayoutMode() is "compact"
+    -- CreateColumns only: how many columns (default 2, max 6), or one spec per column
+    count: number?,
+    columns: { { width: number?, weight: number?, visibleWhen: VisibleWhen? } }?,
+    visibleWhen: VisibleWhen?,
 }
 
 -- tooltip is shared by every card element (see Window:_wireTooltip): hold the mouse a moment
 -- and it fades in above the cursor, wrapping for longer text.
 export type ButtonProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     busyOnClick: boolean?,
     actionOptions: {
         busyText: string?,
@@ -53519,6 +55914,7 @@ export type ButtonProps = {
 }
 
 export type ToggleProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     name: string?,
     description: string?,
     icon: (string | number)?,
@@ -53538,6 +55934,7 @@ export type ToggleProps = {
 -- A compact alternative to Toggle: same flag/config/description contract, a check box instead
 -- of a pill switch.
 export type CheckboxProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     name: string?,
     description: string?,
     icon: (string | number)?,
@@ -53549,6 +55946,7 @@ export type CheckboxProps = {
 }
 
 export type CopyButtonProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     name: string?,
     description: string?,
     icon: (string | number)?, -- before the title, like any row; the key on the right holds the copy glyph
@@ -53558,6 +55956,7 @@ export type CopyButtonProps = {
 }
 
 export type FlipButtonProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     name: string?,
     description: string?,
     icon: (string | number)?,
@@ -53572,6 +55971,7 @@ export type FlipButtonProps = {
 -- A Button whose press feedback is a ripple from the exact point pressed (mouse or touch),
 -- clipped to the card's rounded corners, instead of Button's stroke-ghost + width-bounce.
 export type RippleButtonProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     name: string?,
     description: string?,
     icon: (string | number)?,
@@ -53580,6 +55980,7 @@ export type RippleButtonProps = {
 }
 
 export type ProgressBarProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     name: string?,
     description: string?,
     icon: (string | number)?,
@@ -53590,6 +55991,7 @@ export type ProgressBarProps = {
 }
 
 export type ScrollHintProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     text: string?,
 }
 
@@ -53624,6 +56026,7 @@ export type ConsoleSegment = string | number | {
 export type ConsoleContent = ConsoleSegment | { ConsoleSegment }
 
 export type ConsoleProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     name: string?,
     description: string?,
     text: string?,
@@ -53646,6 +56049,7 @@ export type SegmentedPickerOption = string | {
 }
 
 export type SegmentedPickerProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     options: { SegmentedPickerOption }?,
     value: string?, -- a leaf's text - a top-level option's own, or a nested child's
     description: string?,
@@ -53655,6 +56059,7 @@ export type SegmentedPickerProps = {
 }
 
 export type ShimmerLabelProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     text: string?,
     speed: number?, -- seconds per sweep (default 1.4)
     spread: number?, -- 0..1, width of the bright band (default 0.2)
@@ -53663,6 +56068,7 @@ export type ShimmerLabelProps = {
 }
 
 export type SliderProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     callbackPolicy: ("live" | "throttle" | "commit")?,
     callbackInterval: number?,
     name: string?,
@@ -53685,6 +56091,7 @@ export type DropdownSection = {
 }
 
 export type DropdownProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     name: string?,
     description: string?,
     icon: (string | number)?,
@@ -53705,6 +56112,7 @@ export type DropdownProps = {
 -- CreatePlayerDropdown takes everything a Dropdown does except `options`/`sections`, which it
 -- fills from the server itself.
 export type PlayerDropdownProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     name: string?,
     description: string?,
     icon: (string | number)?,
@@ -53748,6 +56156,7 @@ export type ListOption = string | {
 }
 
 export type ListPickerProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     name: string?, -- also the header label, rendered uppercase
     description: string?,
     icon: (string | number)?,
@@ -53765,6 +56174,13 @@ export type ListPickerProps = {
 }
 
 export type ItemGridProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
+    -- a 3D model for an item's card (the item as given to the grid); built only for cards on
+    -- screen, at most previewLimit (default 12) alive, off with Window:SetPreviewsEnabled(false)
+    preview: ((item: any) -> Instance?)?,
+    previewLimit: number?,
+    previewClone: boolean?, -- default true: the returned model is cloned, never moved
+    previewFraming: ((model: Instance, camera: Camera, viewport: ViewportFrame) -> ())?,
     name: string?,
     description: string?,
     icon: (string | number)?,
@@ -53846,6 +56262,7 @@ export type DetailItem = {
     disabledReason: string?,
 }
 export type ItemDetailsProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     name: string?,
     emptyText: string?,
     items: { DetailItem }?,
@@ -53881,6 +56298,7 @@ export type ReorderItem = {
 }
 
 export type ReorderListProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     rich: boolean?,
     showMoveButtons: boolean?,
     maxHeight: number?,
@@ -53900,6 +56318,7 @@ export type ReorderListProps = {
 }
 
 export type InputProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     required: boolean?,
     min: number?,
     max: number?,
@@ -53919,6 +56338,7 @@ export type InputProps = {
 }
 
 export type KeybindProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     name: string?,
     description: string?,
     icon: (string | number)?,
@@ -53934,6 +56354,7 @@ export type KeybindProps = {
 }
 
 export type ColorPickerProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     callbackPolicy: ("live" | "throttle" | "commit")?,
     callbackInterval: number?,
     name: string?,
@@ -53955,6 +56376,7 @@ export type GradientStop = {
 }
 
 export type GradientPickerProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     callbackPolicy: ("live" | "throttle" | "commit")?,
     callbackInterval: number?,
     name: string?,
@@ -53969,6 +56391,7 @@ export type GradientPickerProps = {
 }
 
 export type HoldButtonProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     name: string?,
     description: string?,
     icon: (string | number)?,
@@ -53986,6 +56409,7 @@ export type ChangelogEntry = {
 }
 
 export type ChangelogProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     name: string?, -- card title (default "Update Log")
     version: string?,
     date: string?,
@@ -53993,6 +56417,7 @@ export type ChangelogProps = {
 }
 
 export type CollapsibleProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     name: string?,
     icon: (string | number)?,
     expanded: boolean?, -- start open (default false)
@@ -54001,10 +56426,12 @@ export type CollapsibleProps = {
 }
 
 export type SpacerProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     height: number?, -- pixel gap (default 12)
 }
 
 export type StatProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     sparkline: boolean?, -- the trace of recent values behind the number (default true on a full card)
     sparklinePoints: number?, -- how many values that trace keeps (2-120, default 24)
     name: string?,
@@ -54032,6 +56459,7 @@ export type StatusCardRow = {
 }
 
 export type StatusCardProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     name: string?, -- header title, default "Status"
     icon: (string | number)?,
     width: number?, -- card width in pixels, default 260 - fixed-width by design, not full tab width
@@ -54094,6 +56522,10 @@ export type NotifyProps = {
     save: (boolean | string)?,
     category: string?,
     key: string?, -- an entry with the same key is replaced rather than kept twice
+    -- a large picture beside the text (an item drop's art); icon stays a 24px glyph, or becomes
+    -- a corner badge on the image when both are given
+    image: (string | number)?,
+    imageSize: number?, -- 48-64, default 56
 }
 
 export type InboxEntry = {
@@ -54102,6 +56534,7 @@ export type InboxEntry = {
     title: string,
     content: string,
     icon: string?,
+    image: string?, -- shown as a 48px tile, the icon as its badge
     kind: string, -- "update", "important" or "general"
     version: string?,
     time: number, -- os.time() when it came in
@@ -54270,6 +56703,7 @@ export type ProgressBar = Moveable & {
 -- on by default for a list built empty and timing out - and have :SetLoading(loading).)
 
 export type StepperProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     name: string?,
     icon: (string | number)?,
     description: string?,
@@ -54306,6 +56740,7 @@ export type TableColumn = {
 }
 
 export type TableProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     loading: boolean?,
     virtualize: boolean?, -- default true: pool visible rows for tables over 100 entries
     name: string?,
@@ -54347,6 +56782,7 @@ export type FAQItem = {
 }
 
 export type FAQProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     name: string?, -- what the search matches besides the questions themselves (default "FAQ")
     items: { FAQItem }?,
     exclusive: boolean?, -- opening one question closes the others (default true)
@@ -54364,6 +56800,7 @@ export type FAQ = Moveable & {
 }
 
 export type CountdownProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     name: string?,
     icon: (string | number)?,
     description: string?,
@@ -54394,6 +56831,7 @@ export type Countdown = Moveable & {
 export type ChartPoint = number | { value: number, label: string? }
 
 export type ChartProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     loading: boolean?,
     legend: string?,
     name: string?,
@@ -54407,7 +56845,8 @@ export type ChartProps = {
     height: number?, -- the plot height in px (default 94, floor 40)
     min: number?, -- pin the bottom of the scale; omit to follow the data (bars stand on zero)
     max: number?, -- pin the top of the scale; omit to follow the data
-    format: ((value: number) -> string)?, -- how the header current value reads
+    -- how the header current value reads: a function, or "compact" for 1.25M-style units
+    format: (((value: number) -> string) | "compact")?,
     prefix: string?, -- before the number, e.g. "$" (when there is no format)
     suffix: string?, -- after the number, e.g. " ccu"
     decimals: number?, -- digits after the point (default 0; thousands get separators)
@@ -54417,11 +56856,36 @@ export type ChartProps = {
     color: Color3?, -- the line/bar colour; defaults to the theme accent
     baseline: boolean?, -- the hairline under the plot (default true)
     showValue: boolean?, -- the newest value in the header (default true)
+    -- Independent series overlaid on one plot, each on the "left" (default) or "right" axis; the
+    -- factory then returns a MultiChart (cast it: `tab:CreateChart(props) :: MultiChart`).
+    series: { MultiChartSeries }?,
+    axes: {
+        left: { min: number?, max: number?, format: ((value: number) -> string)? }?,
+        right: { min: number?, max: number?, format: ((value: number) -> string)? }?,
+    }?,
+}
+
+export type MultiChartSeries = {
+    name: string,
+    axis: ("left" | "right")?,
+    color: (Color3 | string)?, -- a Color3 or a palette name ("warning", "info", ...)
+    values: { number }?,
+}
+
+-- CreateChart({ series = ... }): lines drawn over each other, never stacked
+export type MultiChart = Moveable & {
+    -- Push({ Power = 1, ["Kills/min"] = 2 }) or Push(1, 2), one point per series
+    Push: (self: MultiChart, ...any) -> (),
+    Set: (self: MultiChart, data: { [string | number]: { number } }) -> (),
+    Get: (self: MultiChart) -> { [string]: { number } },
+    Clear: (self: MultiChart) -> (),
+    Remove: (self: MultiChart) -> (),
 }
 
 export type StackedChartRow = { name: string, values: { number } }
 
 export type StackedChartProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     name: string?,
     icon: (string | number)?,
     description: string?,
@@ -54436,6 +56900,7 @@ export type StackedChartProps = {
 export type TargetStat = { string | number } | { label: string, value: (string | number)? }
 
 export type TargetProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     name: string?, -- who it is
     subtitle: string?,
     model: Instance?, -- cloned into the portrait, framed on its head and shoulders
@@ -54588,6 +57053,7 @@ export type ListPicker = Moveable & {
 
 export type ItemGrid = Moveable & {
     value: { string }, -- the selected ids, in item order
+    GetLivePreviewCount: (self: ItemGrid) -> number, -- 3D previews alive right now
     locked: boolean,
     Get: (self: ItemGrid) -> { string },
     Set: (self: ItemGrid, ids: string | { string }, skipCallback: boolean?) -> (),
@@ -54614,6 +57080,7 @@ export type ItemGrid = Moveable & {
 }
 
 export type ColorSwatchProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     callbackPolicy: ("live" | "throttle" | "commit")?,
     callbackInterval: number?,
     name: string?,
@@ -54648,6 +57115,7 @@ export type ESPPreviewBadge = {
 }
 
 export type ESPPreviewProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     title: string?,
     height: number?, -- the stage's height (default 170)
     character: Model?, -- the model to show; default the player's own, following a respawn
@@ -54721,6 +57189,7 @@ export type SkinPreviewItem = SkinPreviewStyle & {
 }
 
 export type SkinPreviewProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     name: string?,
     title: string?,
     height: number?,
@@ -54757,6 +57226,7 @@ export type DashboardLink = {
 }
 
 export type DashboardProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     -- the pill on the player's card: a word (the key's tier) and a line under it, which can be a
     -- function called every second (the key's time left)
     badge: (string | { text: string?, icon: (string | number)?, subtitle: (string | (() -> string))? })?,
@@ -54788,6 +57258,7 @@ export type PickerItem = string | {
 }
 
 export type ItemPickerProps = {
+    visibleWhen: VisibleWhen?, -- shown only while this holds
     name: string?, -- the row's label
     title: string?, -- the picker's heading; default "Select " .. name
     icon: (string | number)?,
@@ -54824,6 +57295,13 @@ export type ReorderList = Moveable & {
     GetSelectedItem: (self: ReorderList) -> string?,
     OnSelectionChanged: (self: ReorderList, callback: (string?) -> ()) -> () -> (),
     MoveItem: (self: ReorderList, id: string, position: number) -> boolean,
+    -- follow a grid's selection: ticked items append, unticked leave, manual order is kept
+    BindTo: (
+        self: ReorderList,
+        grid: ItemGrid,
+        options: { map: ((item: any) -> (string | ReorderItem)?)? }?
+    ) -> () -> (),
+    Unbind: (self: ReorderList) -> (),
     value: { string }, -- the current order, as ids
     locked: boolean,
     Get: (self: ReorderList) -> { string },
@@ -54979,6 +57457,7 @@ export type Collapsible = Moveable & {
     CreateLabel: (self: Collapsible, props: LabelProps?) -> Label,
     CreateParagraph: (self: Collapsible, props: ParagraphProps?) -> Paragraph,
     CreateRichText: (self: Collapsible, props: RichTextProps?) -> RichText,
+    CreateInfoPanel: (self: Collapsible, props: InfoPanelProps?) -> InfoPanel,
     CreateDivider: (self: Collapsible, props: DividerProps?) -> Divider,
     CreateProgressBar: (self: Collapsible, props: ProgressBarProps) -> ProgressBar,
     CreateConsole: (self: Collapsible, props: ConsoleProps) -> Console,
@@ -54999,6 +57478,8 @@ export type Collapsible = Moveable & {
     CreateSegmentedPicker: (self: Collapsible, props: SegmentedPickerProps?) -> SegmentedPicker,
     CreateShimmerLabel: (self: Collapsible, props: ShimmerLabelProps?) -> ShimmerLabel,
     CreateGroup: (self: Collapsible, props: GroupProps?) -> Group,
+    -- a row of columns in one call; the columns are in row.columns
+    CreateColumns: (self: Collapsible, props: GroupProps?) -> Group,
     CreateHoldButton: (self: Collapsible, props: HoldButtonProps?) -> HoldButton,
     CreateCollapsible: (self: Collapsible, props: CollapsibleProps?) -> Collapsible,
     CreateChangelog: (self: Collapsible, props: ChangelogProps?) -> Changelog,
@@ -55048,6 +57529,7 @@ export type Group = Moveable & {
     CreateLabel: (self: Group, props: LabelProps?) -> Label,
     CreateParagraph: (self: Group, props: ParagraphProps?) -> Paragraph,
     CreateRichText: (self: Group, props: RichTextProps?) -> RichText,
+    CreateInfoPanel: (self: Group, props: InfoPanelProps?) -> InfoPanel,
     CreateDivider: (self: Group, props: DividerProps?) -> Divider,
     CreateProgressBar: (self: Group, props: ProgressBarProps) -> ProgressBar,
     CreateConsole: (self: Group, props: ConsoleProps) -> Console,
@@ -55068,6 +57550,8 @@ export type Group = Moveable & {
     CreateSegmentedPicker: (self: Group, props: SegmentedPickerProps?) -> SegmentedPicker,
     CreateShimmerLabel: (self: Group, props: ShimmerLabelProps?) -> ShimmerLabel,
     CreateGroup: (self: Group, props: GroupProps?) -> Group,
+    -- a row of columns in one call; the columns are in row.columns
+    CreateColumns: (self: Group, props: GroupProps?) -> Group,
     CreateHoldButton: (self: Group, props: HoldButtonProps?) -> HoldButton,
     CreateCollapsible: (self: Group, props: CollapsibleProps?) -> Collapsible,
     CreateChangelog: (self: Group, props: ChangelogProps?) -> Changelog,
@@ -55106,6 +57590,7 @@ export type Tab = {
     CreateLabel: (self: Tab, props: LabelProps?) -> Label,
     CreateParagraph: (self: Tab, props: ParagraphProps?) -> Paragraph,
     CreateRichText: (self: Tab, props: RichTextProps?) -> RichText,
+    CreateInfoPanel: (self: Tab, props: InfoPanelProps?) -> InfoPanel,
     CreateDivider: (self: Tab, props: DividerProps?) -> Divider,
     CreateProgressBar: (self: Tab, props: ProgressBarProps) -> ProgressBar,
     CreateConsole: (self: Tab, props: ConsoleProps) -> Console,
@@ -55126,6 +57611,8 @@ export type Tab = {
     CreateSegmentedPicker: (self: Tab, props: SegmentedPickerProps?) -> SegmentedPicker,
     CreateShimmerLabel: (self: Tab, props: ShimmerLabelProps?) -> ShimmerLabel,
     CreateGroup: (self: Tab, props: GroupProps?) -> Group,
+    -- a row of columns in one call; the columns are in row.columns
+    CreateColumns: (self: Tab, props: GroupProps?) -> Group,
     CreateHoldButton: (self: Tab, props: HoldButtonProps?) -> HoldButton,
     CreateCollapsible: (self: Tab, props: CollapsibleProps?) -> Collapsible,
     CreateChangelog: (self: Tab, props: ChangelogProps?) -> Changelog,
@@ -55223,7 +57710,25 @@ export type Window = {
     NotifyError: (self: Window, props: NotifyProps) -> Notification?,
     NotifyOnce: (self: Window, key: string, props: NotifyProps, cooldownSeconds: number?) -> Notification?,
     DebugLog: (self: Window, tag: string, ...any) -> (),
-    ExportConfig: (self: Window) -> (boolean, string?),
+    -- options.copy = false returns the string without touching the clipboard
+    ExportConfig: (self: Window, options: { copy: boolean? }?) -> (boolean, string?),
+    -- the ExportConfig string with no side effect at all
+    EncodeConfig: (self: Window) -> string?,
+    -- copy saved configs from another scope ({} = the unscoped folder) into the current one;
+    -- returns the copied names, existing ones kept unless options.overwrite
+    CopyConfigsFrom: (
+        self: Window,
+        source: { customFolder: string?, scopeByPlace: boolean?, scopeByUser: boolean? }?,
+        options: { overwrite: boolean? }?
+    ) -> { string },
+    -- "compact" or "wide" (see WindowProps.layout); SetLayoutMode forces one, nil/"auto" clears
+    GetLayoutMode: (self: Window) -> string,
+    SetLayoutMode: (self: Window, mode: string?) -> boolean,
+    LayoutChanged: LuaSignal<(string, string)>, -- (mode, previous)
+    -- ItemGrid 3D previews, all of them at once (weak phones)
+    SetPreviewsEnabled: (self: Window, enabled: boolean) -> (),
+    GetPreviewsEnabled: (self: Window) -> boolean,
+    PreviewsChanged: LuaSignal<(boolean)>,
     ImportConfig: (self: Window, raw: string) -> (boolean, string?),
     SetAutoloadConfig: (self: Window, name: string) -> boolean,
     StartTour: (self: Window, steps: { TourStep }?) -> (),
@@ -57037,170 +59542,177 @@ sources["utility/componentReference"] = [=====[
 local reference = {}
 reference.entries = {
     {
+        name = "CreateInfoPanel",
+        code = 'local control = tab:CreateInfoPanel({name = "InfoPanel"})',
+        properties = "export type InfoPanelProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    name: string?,\n    title: string?,\n    icon: (string | number)?,\n    rows: { InfoPanelRow }?,\n    compactNumbers: boolean?, -- every number value in compact units unless its row says otherwise\n}",
+        methods = "export type InfoPanel = Moveable & {\n    -- re-renders only the rows whose content changed; true when anything did\n    Update: (self: InfoPanel, rows: { InfoPanelRow }) -> boolean,\n    Set: (self: InfoPanel, rows: { InfoPanelRow }) -> boolean,\n    Get: (self: InfoPanel) -> { { kind: string, style: string, key: string?, value: string?, text: string? } },\n    SetTitle: (self: InfoPanel, title: string) -> (),\n}",
+        props = { name = "InfoPanel" },
+    },
+    {
         name = "CreateRichText",
         code = 'local control = tab:CreateRichText({title = "Selection", content = "A < B & C"})',
-        properties = "export type RichTextProps = {\n    name: string?,\n    title: string?,\n    icon: (string | number)?,\n    content: RichTextContent?,\n    style: RichTextStyle?,\n}",
+        properties = "export type RichTextProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    name: string?,\n    title: string?,\n    icon: (string | number)?,\n    content: RichTextContent?,\n    style: RichTextStyle?,\n}",
         methods = "export type RichText = Moveable & {\n    Set: (self: RichText, content: RichTextContent) -> (),\n    SetContent: (self: RichText, content: RichTextContent) -> (),\n    Get: (self: RichText) -> string,\n    GetContent: (self: RichText) -> RichTextContent,\n    SetTitle: (self: RichText, title: string) -> (),\n    SetStyle: (self: RichText, style: RichTextStyle) -> (),\n}",
         props = { title = "Selection", content = "A < B & C" },
     },
     {
         name = "CreateButton",
         code = 'local control = tab:CreateButton({name = "Button"})',
-        properties = 'export type ButtonProps = {\n    busyOnClick: boolean?,\n    actionOptions: {\n        busyText: string?,\n        successText: string?,\n        errorText: string?,\n        onComplete: ((boolean, any) -> ())?,\n    }?,\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    locked: boolean?,\n    -- a cheap destructive-action confirm: the first click just arms the button (its title flips\n    -- to confirmText for a few seconds), the callback only fires on the confirming second click\n    doubleClick: boolean?,\n    confirmText: string?, -- default "Click again to confirm"\n    callback: (() -> ())?,\n}',
+        properties = 'export type ButtonProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    busyOnClick: boolean?,\n    actionOptions: {\n        busyText: string?,\n        successText: string?,\n        errorText: string?,\n        onComplete: ((boolean, any) -> ())?,\n    }?,\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    locked: boolean?,\n    -- a cheap destructive-action confirm: the first click just arms the button (its title flips\n    -- to confirmText for a few seconds), the callback only fires on the confirming second click\n    doubleClick: boolean?,\n    confirmText: string?, -- default "Click again to confirm"\n    callback: (() -> ())?,\n}',
         methods = "export type Button = Moveable & {\n    locked: boolean,\n    SetLocked: (self: Button, locked: boolean, reason: string?) -> (),\n    -- Shared Lock/Unlock/IsLocked naming, aliased into SetLocked - see lockable.luau.\n    Lock: (self: Button, reason: string?) -> (),\n    Unlock: (self: Button) -> (),\n    IsLocked: (self: Button) -> boolean,\n}",
         props = { name = "Button" },
     },
     {
         name = "CreateFlipButton",
         code = 'local control = tab:CreateFlipButton({name = "FlipButton"})',
-        properties = 'export type FlipButtonProps = {\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    secondaryName: string?, -- the back face; hovering flips the title to this and back\n    -- "slide" (default): the back face drops in over a card turned the text colour;\n    -- "squish" (also "v1"/"classic"): the title squishes shut and springs back with the other label\n    style: string?,\n    callback: (() -> ())?,\n}',
+        properties = 'export type FlipButtonProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    secondaryName: string?, -- the back face; hovering flips the title to this and back\n    -- "slide" (default): the back face drops in over a card turned the text colour;\n    -- "squish" (also "v1"/"classic"): the title squishes shut and springs back with the other label\n    style: string?,\n    callback: (() -> ())?,\n}',
         methods = "export type FlipButton = Moveable & {\n    Set: (self: FlipButton, front: string?, back: string?) -> (),\n}",
         props = { name = "FlipButton" },
     },
     {
         name = "CreateCopyButton",
         code = 'local control = tab:CreateCopyButton({name = "CopyButton"})',
-        properties = "export type CopyButtonProps = {\n    name: string?,\n    description: string?,\n    icon: (string | number)?, -- before the title, like any row; the key on the right holds the copy glyph\n    tooltip: string?,\n    text: string?, -- the string copied to the clipboard\n    callback: ((success: boolean) -> ())?, -- fires after every press with whether the copy landed\n}",
+        properties = "export type CopyButtonProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    name: string?,\n    description: string?,\n    icon: (string | number)?, -- before the title, like any row; the key on the right holds the copy glyph\n    tooltip: string?,\n    text: string?, -- the string copied to the clipboard\n    callback: ((success: boolean) -> ())?, -- fires after every press with whether the copy landed\n}",
         methods = "export type CopyButton = Moveable & {\n    text: string,\n    Set: (self: CopyButton, text: string) -> (),\n}",
         props = { name = "CopyButton" },
     },
     {
         name = "CreateRippleButton",
         code = 'local control = tab:CreateRippleButton({name = "RippleButton"})',
-        properties = "export type RippleButtonProps = {\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    callback: (() -> ())?,\n}",
+        properties = "export type RippleButtonProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    callback: (() -> ())?,\n}",
         methods = "export type RippleButton = Moveable & {}",
         props = { name = "RippleButton" },
     },
     {
         name = "CreateToggle",
         code = 'local control = tab:CreateToggle({name = "Toggle"})',
-        properties = 'export type ToggleProps = {\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    flag: string?,\n    value: boolean?,\n    locked: boolean?,\n    forgetState: boolean?,\n    callback: ((value: boolean) -> ())?,\n    -- a small colour chip beside the switch that opens a picker; saved under colorFlag (default\n    -- the toggle\'s flag and "Color")\n    color: (Color3 | string)?,\n    colorFlag: string?,\n    colorCallback: ((color: Color3) -> ())?,\n}',
+        properties = 'export type ToggleProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    flag: string?,\n    value: boolean?,\n    locked: boolean?,\n    forgetState: boolean?,\n    callback: ((value: boolean) -> ())?,\n    -- a small colour chip beside the switch that opens a picker; saved under colorFlag (default\n    -- the toggle\'s flag and "Color")\n    color: (Color3 | string)?,\n    colorFlag: string?,\n    colorCallback: ((color: Color3) -> ())?,\n}',
         methods = "export type Toggle = Moveable & {\n    value: boolean,\n    locked: boolean,\n    Set: (self: Toggle, value: boolean, skipCallback: boolean?) -> (),\n    SetLocked: (self: Toggle, locked: boolean, reason: string?) -> (),\n    -- Element Locking (ported from upstream Rayfield Gen2 1.2): shared Lock/Unlock/IsLocked\n    -- naming, aliased into this component's own SetLocked - see lockable.luau's own comment.\n    Lock: (self: Toggle, reason: string?) -> (),\n    Unlock: (self: Toggle) -> (),\n    IsLocked: (self: Toggle) -> boolean,\n\n    -- Runs fn(toggle) on a repeating timer for as long as this toggle is on; fn can return a\n    -- number to override the wait before the next call instead of `interval` (default 0.5s).\n    -- Managed and error-isolated per tick - see toggle.luau's own comment on why this beats a\n    -- hand-rolled while loop in the toggle's own callback.\n    Loop: (self: Toggle, fn: (toggle: any) -> number?, interval: number?) -> (),\n    color: Color3?, -- the chip's colour, when it has one\n    SetColor: (self: Toggle, color: Color3 | string, skipCallback: boolean?) -> (),\n}",
         props = { name = "Toggle" },
     },
     {
         name = "CreateSwitch",
         code = 'local control = tab:CreateSwitch({name = "Switch"})',
-        properties = 'export type ToggleProps = {\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    flag: string?,\n    value: boolean?,\n    locked: boolean?,\n    forgetState: boolean?,\n    callback: ((value: boolean) -> ())?,\n    -- a small colour chip beside the switch that opens a picker; saved under colorFlag (default\n    -- the toggle\'s flag and "Color")\n    color: (Color3 | string)?,\n    colorFlag: string?,\n    colorCallback: ((color: Color3) -> ())?,\n}',
+        properties = 'export type ToggleProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    flag: string?,\n    value: boolean?,\n    locked: boolean?,\n    forgetState: boolean?,\n    callback: ((value: boolean) -> ())?,\n    -- a small colour chip beside the switch that opens a picker; saved under colorFlag (default\n    -- the toggle\'s flag and "Color")\n    color: (Color3 | string)?,\n    colorFlag: string?,\n    colorCallback: ((color: Color3) -> ())?,\n}',
         methods = "export type Toggle = Moveable & {\n    value: boolean,\n    locked: boolean,\n    Set: (self: Toggle, value: boolean, skipCallback: boolean?) -> (),\n    SetLocked: (self: Toggle, locked: boolean, reason: string?) -> (),\n    -- Element Locking (ported from upstream Rayfield Gen2 1.2): shared Lock/Unlock/IsLocked\n    -- naming, aliased into this component's own SetLocked - see lockable.luau's own comment.\n    Lock: (self: Toggle, reason: string?) -> (),\n    Unlock: (self: Toggle) -> (),\n    IsLocked: (self: Toggle) -> boolean,\n\n    -- Runs fn(toggle) on a repeating timer for as long as this toggle is on; fn can return a\n    -- number to override the wait before the next call instead of `interval` (default 0.5s).\n    -- Managed and error-isolated per tick - see toggle.luau's own comment on why this beats a\n    -- hand-rolled while loop in the toggle's own callback.\n    Loop: (self: Toggle, fn: (toggle: any) -> number?, interval: number?) -> (),\n    color: Color3?, -- the chip's colour, when it has one\n    SetColor: (self: Toggle, color: Color3 | string, skipCallback: boolean?) -> (),\n}",
         props = { name = "Switch" },
     },
     {
         name = "CreateCheckbox",
         code = 'local control = tab:CreateCheckbox({name = "Checkbox"})',
-        properties = "export type CheckboxProps = {\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    flag: string?,\n    value: boolean?,\n    forgetState: boolean?,\n    callback: ((value: boolean) -> ())?,\n}",
+        properties = "export type CheckboxProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    flag: string?,\n    value: boolean?,\n    forgetState: boolean?,\n    callback: ((value: boolean) -> ())?,\n}",
         methods = "export type Checkbox = Moveable & {\n    value: boolean,\n    Set: (self: Checkbox, value: boolean, skipCallback: boolean?) -> (),\n}",
         props = { name = "Checkbox" },
     },
     {
         name = "CreateSection",
         code = 'local control = tab:CreateSection({name = "Section"})',
-        properties = "export type SectionProps = {\n    name: string?,\n    icon: (string | number)?,\n}",
+        properties = "export type SectionProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    name: string?,\n    icon: (string | number)?,\n}",
         methods = "export type Section = Moveable & {}",
         props = { name = "Section" },
     },
     {
         name = "CreateLabel",
         code = 'local control = tab:CreateLabel({text = "Ready"})',
-        properties = "export type LabelProps = {\n    text: string?,\n    icon: (string | number)?,\n}",
+        properties = "export type LabelProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    text: string?,\n    icon: (string | number)?,\n}",
         methods = "export type Label = Moveable & {\n    Set: (self: Label, text: string) -> (),\n}",
         props = { text = "Ready" },
     },
     {
         name = "CreateParagraph",
         code = 'local control = tab:CreateParagraph({title = "Details", content = "A clear explanation."})',
-        properties = "export type ParagraphProps = {\n    title: string?,\n    content: string?,\n    icon: (string | number)?,\n}",
+        properties = "export type ParagraphProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    title: string?,\n    content: string?,\n    icon: (string | number)?,\n}",
         methods = "export type Paragraph = Moveable & {\n    Set: (self: Paragraph, props: { title: string?, content: string? }) -> (),\n    SetTitle: (self: Paragraph, text: string) -> (),\n    SetContent: (self: Paragraph, text: string) -> (),\n}",
         props = { title = "Details", content = "A clear explanation." },
     },
     {
         name = "CreateDivider",
         code = 'local control = tab:CreateDivider({name = "Divider"})',
-        properties = 'export type DividerProps = {\n    text: string?,\n    line: boolean?, -- default true; false = spacing-only, no visible rule\n    spacing: string?, -- "tight" | "normal" (default) | "loose" - vertical padding around the line\n    height: number?, -- gap height in px when line = false (default 24)\n}',
+        properties = 'export type DividerProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    text: string?,\n    line: boolean?, -- default true; false = spacing-only, no visible rule\n    spacing: string?, -- "tight" | "normal" (default) | "loose" - vertical padding around the line\n    height: number?, -- gap height in px when line = false (default 24)\n}',
         methods = "export type Divider = Moveable & {\n    Set: (self: Divider, text: string) -> (),\n}",
         props = { name = "Divider" },
     },
     {
         name = "CreateStat",
         code = 'local control = tab:CreateStat({name = "Stat"})',
-        properties = 'export type StatProps = {\n    sparkline: boolean?, -- the trace of recent values behind the number (default true on a full card)\n    sparklinePoints: number?, -- how many values that trace keeps (2-120, default 24)\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    prefix: string?,\n    suffix: string?,\n    value: number?,\n    display: string?, -- "value" | "change"\n    compact: boolean?,\n    changeMode: string?, -- "percentage" | "absolute"\n    changeBaseline: string?, -- "previous" | "initial"\n    numberEasing: boolean?,\n}',
+        properties = 'export type StatProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    sparkline: boolean?, -- the trace of recent values behind the number (default true on a full card)\n    sparklinePoints: number?, -- how many values that trace keeps (2-120, default 24)\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    prefix: string?,\n    suffix: string?,\n    value: number?,\n    display: string?, -- "value" | "change"\n    compact: boolean?,\n    changeMode: string?, -- "percentage" | "absolute"\n    changeBaseline: string?, -- "previous" | "initial"\n    numberEasing: boolean?,\n}',
         methods = "export type Stat = Moveable & {\n    value: number,\n    Set: (self: Stat, value: number) -> (),\n    ResetBaseline: (self: Stat, value: number?) -> (),\n}",
         props = { name = "Stat" },
     },
     {
         name = "CreateStatusCard",
         code = 'local control = tab:CreateStatusCard({name = "StatusCard"})',
-        properties = 'export type StatusCardProps = {\n    name: string?, -- header title, default "Status"\n    icon: (string | number)?,\n    width: number?, -- card width in pixels, default 260 - fixed-width by design, not full tab width\n    collapsible: boolean?, -- shows the header chevron, default true\n    expanded: boolean?, -- default true\n    glow: boolean?, -- ambient glow behind the card, default true\n    rows: { StatusCardRow }?,\n}',
+        properties = 'export type StatusCardProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    name: string?, -- header title, default "Status"\n    icon: (string | number)?,\n    width: number?, -- card width in pixels, default 260 - fixed-width by design, not full tab width\n    collapsible: boolean?, -- shows the header chevron, default true\n    expanded: boolean?, -- default true\n    glow: boolean?, -- ambient glow behind the card, default true\n    rows: { StatusCardRow }?,\n}',
         methods = "export type StatusCard = Moveable & {\n    expanded: boolean,\n    SetRow: (self: StatusCard, key: string, value: string, muted: boolean?) -> (),\n    AddRow: (self: StatusCard, row: StatusCardRow, index: number?) -> (),\n    RemoveRow: (self: StatusCard, key: string) -> (),\n    Set: (self: StatusCard, rows: { StatusCardRow }) -> (),\n    SetExpanded: (self: StatusCard, expanded: boolean) -> (),\n    Toggle: (self: StatusCard) -> (),\n}",
         props = { name = "StatusCard" },
     },
     {
         name = "CreateSlider",
         code = 'local control = tab:CreateSlider({name = "Volume", range = {0, 100}, value = 50})',
-        properties = 'export type SliderProps = {\n    callbackPolicy: ("live" | "throttle" | "commit")?,\n    callbackInterval: number?,\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    flag: string?,\n    range: { number }?, -- { min, max }\n    increment: number?,\n    value: number?,\n    suffix: string?,\n    minimal: boolean?, -- track only, no name/value (for dense rows)\n    forgetState: boolean?,\n    callback: ((value: number) -> ())?,\n}',
+        properties = 'export type SliderProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    callbackPolicy: ("live" | "throttle" | "commit")?,\n    callbackInterval: number?,\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    flag: string?,\n    range: { number }?, -- { min, max }\n    increment: number?,\n    value: number?,\n    suffix: string?,\n    minimal: boolean?, -- track only, no name/value (for dense rows)\n    forgetState: boolean?,\n    callback: ((value: number) -> ())?,\n}',
         methods = "export type Slider = Moveable & {\n    value: number,\n    locked: boolean,\n    Set: (self: Slider, value: number, skipCallback: boolean?) -> (),\n    -- Element Locking (ported from upstream Rayfield Gen2 1.2): dims the element and covers it\n    -- with an input-blocking scrim. `reason` replaces its description while locked.\n    Lock: (self: Slider, reason: string?) -> (),\n    Unlock: (self: Slider) -> (),\n    IsLocked: (self: Slider) -> boolean,\n}",
         props = { name = "Volume", range = { 0, 100 }, value = 50 },
     },
     {
         name = "CreateDropdown",
         code = 'local control = tab:CreateDropdown({name = "Quality", options = {"Low", "High"}, value = "High"})',
-        properties = 'export type DropdownProps = {\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    flag: string?,\n    options: { string }?,\n    -- section headers (e.g. "MELEE"/"RANGED") - when given, takes over from `options` above,\n    -- which is instead derived by flattening every section\'s own option list in order\n    sections: { DropdownSection }?,\n    value: (string | { string })?,\n    multiSelect: boolean?,\n    placeholder: string?,\n    locked: boolean?,\n    forgetState: boolean?,\n    callback: ((value: any) -> ())?,\n}',
+        properties = 'export type DropdownProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    flag: string?,\n    options: { string }?,\n    -- section headers (e.g. "MELEE"/"RANGED") - when given, takes over from `options` above,\n    -- which is instead derived by flattening every section\'s own option list in order\n    sections: { DropdownSection }?,\n    value: (string | { string })?,\n    multiSelect: boolean?,\n    placeholder: string?,\n    locked: boolean?,\n    forgetState: boolean?,\n    callback: ((value: any) -> ())?,\n}',
         methods = "export type Dropdown = Moveable & {\n    value: { string }, -- always stored pruned to the current options, even single-select\n    locked: boolean,\n    Set: (self: Dropdown, value: string | { string }, skipCallback: boolean?) -> (),\n    Reset: (self: Dropdown, skipCallback: boolean?) -> (), -- clears back to the placeholder\n    SetLocked: (self: Dropdown, locked: boolean, reason: string?) -> (),\n    Refresh: (self: Dropdown, options: { string }?) -> (), -- swap the option list, keeping the pick\n    -- Shared Lock/Unlock/IsLocked naming, aliased into SetLocked - see lockable.luau.\n    Lock: (self: Dropdown, reason: string?) -> (),\n    Unlock: (self: Dropdown) -> (),\n    IsLocked: (self: Dropdown) -> boolean,\n}",
         props = { name = "Quality", options = { "Low", "High" }, value = "High" },
     },
     {
         name = "CreatePlayerDropdown",
         code = 'local control = tab:CreatePlayerDropdown({name = "PlayerDropdown"})',
-        properties = 'export type PlayerDropdownProps = {\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    flag: string?,\n    value: (string | { string })?,\n    multiSelect: boolean?,\n    placeholder: string?,\n    locked: boolean?,\n    forgetState: boolean?,\n    -- how each player is labelled: "name" (default, and what code should key on), "display",\n    -- or "both" ("DisplayName (@Name)")\n    format: ("name" | "display" | "both")?,\n    includeSelf: boolean?, -- default true\n    callback: ((value: any) -> ())?,\n}',
+        properties = 'export type PlayerDropdownProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    flag: string?,\n    value: (string | { string })?,\n    multiSelect: boolean?,\n    placeholder: string?,\n    locked: boolean?,\n    forgetState: boolean?,\n    -- how each player is labelled: "name" (default, and what code should key on), "display",\n    -- or "both" ("DisplayName (@Name)")\n    format: ("name" | "display" | "both")?,\n    includeSelf: boolean?, -- default true\n    callback: ((value: any) -> ())?,\n}',
         methods = "export type PlayerDropdown = Dropdown & {\n    RefreshPlayers: (self: PlayerDropdown) -> { string },\n    GetSelectedPlayers: (self: PlayerDropdown) -> { Player },\n}",
         props = { name = "PlayerDropdown" },
     },
     {
         name = "CreateReorderList",
         code = 'local control = tab:CreateReorderList({name = "ReorderList"})',
-        properties = "export type ReorderListProps = {\n    rich: boolean?,\n    showMoveButtons: boolean?,\n    maxHeight: number?,\n    onSelect: ((string?) -> ())?,\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    flag: string?, -- persists the ORDER (an array of ids)\n    items: { string | ReorderItem }?,\n    rowHeight: number?, -- default 38, floor 26\n    showIndex: boolean?, -- the 1/2/3 badge, default true\n    removable: boolean?, -- per-row remove button, default false\n    emptyText: string?,\n    onRemove: ((id: string) -> ())?,\n    callback: ((order: { string }) -> ())?,\n}",
-        methods = "export type ReorderList = Moveable & {\n    SelectItem: (self: ReorderList, id: string?, silent: boolean?) -> boolean,\n    GetSelectedItem: (self: ReorderList) -> string?,\n    OnSelectionChanged: (self: ReorderList, callback: (string?) -> ()) -> () -> (),\n    MoveItem: (self: ReorderList, id: string, position: number) -> boolean,\n    value: { string }, -- the current order, as ids\n    locked: boolean,\n    Get: (self: ReorderList) -> { string },\n    Set: (self: ReorderList, order: { string }, skipCallback: boolean?) -> (),\n    Add: (self: ReorderList, item: string | ReorderItem, skipCallback: boolean?) -> boolean,\n    -- RemoveItem, not Remove: Remove() destroys the element, as on every other component\n    RemoveItem: (self: ReorderList, id: string, skipCallback: boolean?) -> boolean,\n    Refresh: (self: ReorderList, items: { string | ReorderItem }, skipCallback: boolean?) -> (),\n    Lock: (self: ReorderList, reason: string?) -> (),\n    Unlock: (self: ReorderList) -> (),\n    IsLocked: (self: ReorderList) -> boolean,\n}",
+        properties = "export type ReorderListProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    rich: boolean?,\n    showMoveButtons: boolean?,\n    maxHeight: number?,\n    onSelect: ((string?) -> ())?,\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    flag: string?, -- persists the ORDER (an array of ids)\n    items: { string | ReorderItem }?,\n    rowHeight: number?, -- default 38, floor 26\n    showIndex: boolean?, -- the 1/2/3 badge, default true\n    removable: boolean?, -- per-row remove button, default false\n    emptyText: string?,\n    onRemove: ((id: string) -> ())?,\n    callback: ((order: { string }) -> ())?,\n}",
+        methods = "export type ReorderList = Moveable & {\n    SelectItem: (self: ReorderList, id: string?, silent: boolean?) -> boolean,\n    GetSelectedItem: (self: ReorderList) -> string?,\n    OnSelectionChanged: (self: ReorderList, callback: (string?) -> ()) -> () -> (),\n    MoveItem: (self: ReorderList, id: string, position: number) -> boolean,\n    -- follow a grid's selection: ticked items append, unticked leave, manual order is kept\n    BindTo: (\n        self: ReorderList,\n        grid: ItemGrid,\n        options: { map: ((item: any) -> (string | ReorderItem)?)? }?\n    ) -> () -> (),\n    Unbind: (self: ReorderList) -> (),\n    value: { string }, -- the current order, as ids\n    locked: boolean,\n    Get: (self: ReorderList) -> { string },\n    Set: (self: ReorderList, order: { string }, skipCallback: boolean?) -> (),\n    Add: (self: ReorderList, item: string | ReorderItem, skipCallback: boolean?) -> boolean,\n    -- RemoveItem, not Remove: Remove() destroys the element, as on every other component\n    RemoveItem: (self: ReorderList, id: string, skipCallback: boolean?) -> boolean,\n    Refresh: (self: ReorderList, items: { string | ReorderItem }, skipCallback: boolean?) -> (),\n    Lock: (self: ReorderList, reason: string?) -> (),\n    Unlock: (self: ReorderList) -> (),\n    IsLocked: (self: ReorderList) -> boolean,\n}",
         props = { name = "ReorderList" },
     },
     {
         name = "CreateItemGrid",
         code = 'local control = tab:CreateItemGrid({name = "ItemGrid"})',
-        properties = 'export type ItemGridProps = {\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    flag: string?, -- persists the selected ids\n    items: { string | GridItem }?,\n    value: (string | { string })?,\n    columns: number?, -- ceiling, default 4; a narrow window drops below it on its own\n    maxHeight: number?, -- the CEILING on the card area: fewer cards take only their rows, more scroll; default 210\n    fixedColumns: boolean?, -- default false: columns is a ceiling a narrow window drops below; true holds it exactly\n    loading: boolean?, -- placeholder cards until items arrive; defaults on for a grid built empty, and times out\n    emptyIcon: (string | number)?, -- the glyph over the empty text; default "lucide:search-x"\n    height: number?, -- original spelling of maxHeight, still accepted\n    cellHeight: number?, -- default 46\n    multiSelect: boolean?, -- default true\n    emptyText: string?,\n    -- built into the element: `true` for the default placeholder, or pass the placeholder itself\n    search: (boolean | string)?,\n    filters: { GridFilterChip }?, -- the chip row; the dev owns the tag set\n    imageLayout: ("left" | "top")?, -- thumbnail beside the name, or above it. Default "left"\n    -- "list": one row per item - picture, the name in its `color`, the subtitle under it, the value\n    -- on the right. Default "grid"\n    layout: ("grid" | "list")?,\n    selectable: boolean?, -- default true; false for a list only to read (clicks do nothing)\n    onFilterChanged: ((filter: { text: string, tags: { string } }) -> ())?,\n    callback: ((selected: { string }) -> ())?,\n}',
-        methods = "export type ItemGrid = Moveable & {\n    value: { string }, -- the selected ids, in item order\n    locked: boolean,\n    Get: (self: ItemGrid) -> { string },\n    Set: (self: ItemGrid, ids: string | { string }, skipCallback: boolean?) -> (),\n    Toggle: (self: ItemGrid, id: string, skipCallback: boolean?) -> boolean,\n    Select: (self: ItemGrid, id: string, skipCallback: boolean?) -> (),\n    Deselect: (self: ItemGrid, id: string, skipCallback: boolean?) -> (),\n    SelectAll: (self: ItemGrid, skipCallback: boolean?) -> (), -- only what the filter shows\n    Clear: (self: ItemGrid, skipCallback: boolean?) -> (),\n    ClearFilters: (self: ItemGrid) -> (),\n    Filter: (self: ItemGrid, query: GridFilter?) -> (), -- nil clears it, chips included\n    ToggleTag: (self: ItemGrid, tag: string) -> (), -- the programmatic half of clicking a chip\n    GetFilter: (self: ItemGrid) -> { text: string, tags: { string } },\n    Refresh: (self: ItemGrid, items: { string | GridItem }, skipCallback: boolean?) -> (),\n    -- list layout: one row's value on the right, without rebuilding the list; nil removes it\n    SetValue: (self: ItemGrid, id: string, value: (string | number)?) -> boolean,\n    SetHeight: (self: ItemGrid, height: number?) -> (),\n    SetMaxHeight: (self: ItemGrid, height: number?) -> (),\n    SetColumns: (self: ItemGrid, columns: number, fixed: boolean?) -> (),\n    ScrollChips: (self: ItemGrid, delta: number) -> number,\n    SetLoading: (self: ItemGrid, loading: boolean) -> (),\n    Lock: (self: ItemGrid, reason: string?) -> (),\n    Unlock: (self: ItemGrid) -> (),\n    IsLocked: (self: ItemGrid) -> boolean,\n}",
+        properties = 'export type ItemGridProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    -- a 3D model for an item\'s card (the item as given to the grid); built only for cards on\n    -- screen, at most previewLimit (default 12) alive, off with Window:SetPreviewsEnabled(false)\n    preview: ((item: any) -> Instance?)?,\n    previewLimit: number?,\n    previewClone: boolean?, -- default true: the returned model is cloned, never moved\n    previewFraming: ((model: Instance, camera: Camera, viewport: ViewportFrame) -> ())?,\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    flag: string?, -- persists the selected ids\n    items: { string | GridItem }?,\n    value: (string | { string })?,\n    columns: number?, -- ceiling, default 4; a narrow window drops below it on its own\n    maxHeight: number?, -- the CEILING on the card area: fewer cards take only their rows, more scroll; default 210\n    fixedColumns: boolean?, -- default false: columns is a ceiling a narrow window drops below; true holds it exactly\n    loading: boolean?, -- placeholder cards until items arrive; defaults on for a grid built empty, and times out\n    emptyIcon: (string | number)?, -- the glyph over the empty text; default "lucide:search-x"\n    height: number?, -- original spelling of maxHeight, still accepted\n    cellHeight: number?, -- default 46\n    multiSelect: boolean?, -- default true\n    emptyText: string?,\n    -- built into the element: `true` for the default placeholder, or pass the placeholder itself\n    search: (boolean | string)?,\n    filters: { GridFilterChip }?, -- the chip row; the dev owns the tag set\n    imageLayout: ("left" | "top")?, -- thumbnail beside the name, or above it. Default "left"\n    -- "list": one row per item - picture, the name in its `color`, the subtitle under it, the value\n    -- on the right. Default "grid"\n    layout: ("grid" | "list")?,\n    selectable: boolean?, -- default true; false for a list only to read (clicks do nothing)\n    onFilterChanged: ((filter: { text: string, tags: { string } }) -> ())?,\n    callback: ((selected: { string }) -> ())?,\n}',
+        methods = "export type ItemGrid = Moveable & {\n    value: { string }, -- the selected ids, in item order\n    GetLivePreviewCount: (self: ItemGrid) -> number, -- 3D previews alive right now\n    locked: boolean,\n    Get: (self: ItemGrid) -> { string },\n    Set: (self: ItemGrid, ids: string | { string }, skipCallback: boolean?) -> (),\n    Toggle: (self: ItemGrid, id: string, skipCallback: boolean?) -> boolean,\n    Select: (self: ItemGrid, id: string, skipCallback: boolean?) -> (),\n    Deselect: (self: ItemGrid, id: string, skipCallback: boolean?) -> (),\n    SelectAll: (self: ItemGrid, skipCallback: boolean?) -> (), -- only what the filter shows\n    Clear: (self: ItemGrid, skipCallback: boolean?) -> (),\n    ClearFilters: (self: ItemGrid) -> (),\n    Filter: (self: ItemGrid, query: GridFilter?) -> (), -- nil clears it, chips included\n    ToggleTag: (self: ItemGrid, tag: string) -> (), -- the programmatic half of clicking a chip\n    GetFilter: (self: ItemGrid) -> { text: string, tags: { string } },\n    Refresh: (self: ItemGrid, items: { string | GridItem }, skipCallback: boolean?) -> (),\n    -- list layout: one row's value on the right, without rebuilding the list; nil removes it\n    SetValue: (self: ItemGrid, id: string, value: (string | number)?) -> boolean,\n    SetHeight: (self: ItemGrid, height: number?) -> (),\n    SetMaxHeight: (self: ItemGrid, height: number?) -> (),\n    SetColumns: (self: ItemGrid, columns: number, fixed: boolean?) -> (),\n    ScrollChips: (self: ItemGrid, delta: number) -> number,\n    SetLoading: (self: ItemGrid, loading: boolean) -> (),\n    Lock: (self: ItemGrid, reason: string?) -> (),\n    Unlock: (self: ItemGrid) -> (),\n    IsLocked: (self: ItemGrid) -> boolean,\n}",
         props = { name = "ItemGrid" },
     },
     {
         name = "CreateListPicker",
         code = 'local control = tab:CreateListPicker({name = "Region", options = {"America", "Europe"}, value = "America"})',
-        properties = "export type ListPickerProps = {\n    name: string?, -- also the header label, rendered uppercase\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    flag: string?, -- persists the selected id, or the array of ticked ids when multiSelect\n    options: { ListOption }?,\n    multiSelect: boolean?, -- default false; true ticks any number of rows\n    value: (string | { string })?, -- single-select defaults to the first option, multi to none\n    rowHeight: number?, -- default 34, floor 24\n    maxHeight: number?, -- the CEILING: shorter lists take only their rows, longer ones scroll; default 210, same as ItemGrid\n    height: number?, -- original spelling of maxHeight, still accepted\n    showHeader: boolean?, -- default true\n    emptyText: string?,\n    callback: ((value: any) -> ())?, -- the id, or the array of ticked ids when multiSelect\n}",
+        properties = "export type ListPickerProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    name: string?, -- also the header label, rendered uppercase\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    flag: string?, -- persists the selected id, or the array of ticked ids when multiSelect\n    options: { ListOption }?,\n    multiSelect: boolean?, -- default false; true ticks any number of rows\n    value: (string | { string })?, -- single-select defaults to the first option, multi to none\n    rowHeight: number?, -- default 34, floor 24\n    maxHeight: number?, -- the CEILING: shorter lists take only their rows, longer ones scroll; default 210, same as ItemGrid\n    height: number?, -- original spelling of maxHeight, still accepted\n    showHeader: boolean?, -- default true\n    emptyText: string?,\n    callback: ((value: any) -> ())?, -- the id, or the array of ticked ids when multiSelect\n}",
         methods = "export type ListPicker = Moveable & {\n    value: any, -- the selected id, or the ticked ids in option order when multiSelect\n    multiSelect: boolean,\n    locked: boolean,\n    Get: (self: ListPicker) -> any,\n    Set: (self: ListPicker, value: (string | { string })?, skipCallback: boolean?) -> boolean,\n    Toggle: (self: ListPicker, id: string, skipCallback: boolean?) -> boolean,\n    SelectAll: (self: ListPicker, skipCallback: boolean?) -> (), -- multi-select only\n    Clear: (self: ListPicker, skipCallback: boolean?) -> (),\n    Refresh: (self: ListPicker, options: { ListOption }, skipCallback: boolean?) -> (),\n    SetHeight: (self: ListPicker, height: number?) -> (),\n    SetMaxHeight: (self: ListPicker, height: number?) -> (),\n    Lock: (self: ListPicker, reason: string?) -> (),\n    Unlock: (self: ListPicker) -> (),\n    IsLocked: (self: ListPicker) -> boolean,\n}",
         props = { name = "Region", options = { "America", "Europe" }, value = "America" },
     },
     {
         name = "CreateProgressBar",
         code = 'local control = tab:CreateProgressBar({name = "ProgressBar"})',
-        properties = 'export type ProgressBarProps = {\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    value: number?,\n    max: number?, -- default 100\n    suffix: string?, -- set this to switch the readout to "{value} {suffix} out of {max}"\n}',
+        properties = 'export type ProgressBarProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    value: number?,\n    max: number?, -- default 100\n    suffix: string?, -- set this to switch the readout to "{value} {suffix} out of {max}"\n}',
         methods = "export type ProgressBar = Moveable & {\n    value: number,\n    Set: (self: ProgressBar, value: number, skipAnimation: boolean?) -> (),\n}",
         props = { name = "ProgressBar" },
     },
     {
         name = "CreateConsole",
         code = 'local control = tab:CreateConsole({name = "Log", text = "Ready."})',
-        properties = 'export type ConsoleProps = {\n    name: string?,\n    description: string?,\n    text: string?,\n    height: number?, -- default 120\n    follow: boolean?, -- pin to the newest line as output arrives, like a real log\n    maxLines: number?, -- default 200; oldest lines roll off past this\n    -- true for HH:MM:SS, or an os.date format string, in front of every line\n    timestamps: (boolean | string)?,\n    -- pass a plain string append straight through as Roblox RichText instead of escaping it.\n    -- Off by default: output with a "<" in it must not be able to turn into a tag.\n    richText: boolean?,\n}',
+        properties = 'export type ConsoleProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    name: string?,\n    description: string?,\n    text: string?,\n    height: number?, -- default 120\n    follow: boolean?, -- pin to the newest line as output arrives, like a real log\n    maxLines: number?, -- default 200; oldest lines roll off past this\n    -- true for HH:MM:SS, or an os.date format string, in front of every line\n    timestamps: (boolean | string)?,\n    -- pass a plain string append straight through as Roblox RichText instead of escaping it.\n    -- Off by default: output with a "<" in it must not be able to turn into a tag.\n    richText: boolean?,\n}',
         methods = "export type Console = Moveable & {\n    Get: (self: Console) -> string, -- the plain text, never the markup behind it\n    Set: (self: Console, content: ConsoleContent, style: ConsoleStyle?) -> (),\n    Append: (self: Console, content: ConsoleContent, style: ConsoleStyle?) -> (),\n    -- one line with a coloured INFO/OK/WARN/ERROR tag in front\n    Log: (self: Console, level: string, content: ConsoleContent, style: ConsoleStyle?) -> (),\n    Info: (self: Console, content: ConsoleContent, style: ConsoleStyle?) -> (),\n    Success: (self: Console, content: ConsoleContent, style: ConsoleStyle?) -> (),\n    Warn: (self: Console, content: ConsoleContent, style: ConsoleStyle?) -> (),\n    Error: (self: Console, content: ConsoleContent, style: ConsoleStyle?) -> (),\n    -- rewrite the newest line in place, for a counter rather than a transcript\n    UpdateLast: (self: Console, content: ConsoleContent, style: ConsoleStyle?) -> (),\n    Clear: (self: Console) -> (),\n    Copy: (self: Console) -> boolean,\n    SetHeight: (self: Console, height: number) -> (),\n}",
         props = { name = "Log", text = "Ready." },
     },
     {
         name = "CreateStepper",
         code = 'local control = tab:CreateStepper({name = "Stepper"})',
-        properties = "export type StepperProps = {\n    name: string?,\n    icon: (string | number)?,\n    description: string?,\n    tooltip: string?,\n    flag: string?,\n    forgetState: boolean?,\n    value: number?, -- default: min, or 0\n    min: number?,\n    max: number?,\n    step: number?, -- default 1; every value is snapped to it, counted from min\n    decimals: number?, -- default: however many the step has\n    prefix: string?,\n    suffix: string?,\n    typing: boolean?, -- click the number to type one (default true)\n    callback: ((value: number) -> ())?,\n}",
+        properties = "export type StepperProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    name: string?,\n    icon: (string | number)?,\n    description: string?,\n    tooltip: string?,\n    flag: string?,\n    forgetState: boolean?,\n    value: number?, -- default: min, or 0\n    min: number?,\n    max: number?,\n    step: number?, -- default 1; every value is snapped to it, counted from min\n    decimals: number?, -- default: however many the step has\n    prefix: string?,\n    suffix: string?,\n    typing: boolean?, -- click the number to type one (default true)\n    callback: ((value: number) -> ())?,\n}",
         methods = "export type Stepper = Moveable & {\n    Get: (self: Stepper) -> number,\n    Set: (self: Stepper, value: number, skipCallback: boolean?) -> boolean,\n    Nudge: (self: Stepper, direction: number) -> boolean,\n    SetRange: (self: Stepper, min: number?, max: number?) -> (),\n    Remove: (self: Stepper) -> (),\n}",
         props = { name = "Stepper" },
     },
     {
         name = "CreateTable",
         code = 'local control = tab:CreateTable({name = "Inventory", columns = {{key = "item", title = "Item"}, {key = "qty", title = "Quantity"}}, rows = {{item = "Crystal", qty = 24}}})',
-        properties = "export type TableProps = {\n    loading: boolean?,\n    virtualize: boolean?, -- default true: pool visible rows for tables over 100 entries\n    name: string?,\n    icon: (string | number)?,\n    description: string?,\n    tooltip: string?,\n    columns: { TableColumn | string },\n    rows: { { [string]: any } }?,\n    rowKey: string?, -- field with a unique nonempty string ID in each row\n    sortable: boolean?, -- click a heading to sort by it (default true)\n    sortBy: string?, -- sort by this column from the start\n    descending: boolean?, -- with sortBy\n    maxHeight: number?, -- the ceiling; more rows scroll inside it (default 210)\n    emptyText: string?,\n    emptyIcon: (string | number)?,\n    onRowClick: ((row: { [string]: any }, index: number) -> ())?,\n}",
+        properties = "export type TableProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    loading: boolean?,\n    virtualize: boolean?, -- default true: pool visible rows for tables over 100 entries\n    name: string?,\n    icon: (string | number)?,\n    description: string?,\n    tooltip: string?,\n    columns: { TableColumn | string },\n    rows: { { [string]: any } }?,\n    rowKey: string?, -- field with a unique nonempty string ID in each row\n    sortable: boolean?, -- click a heading to sort by it (default true)\n    sortBy: string?, -- sort by this column from the start\n    descending: boolean?, -- with sortBy\n    maxHeight: number?, -- the ceiling; more rows scroll inside it (default 210)\n    emptyText: string?,\n    emptyIcon: (string | number)?,\n    onRowClick: ((row: { [string]: any }, index: number) -> ())?,\n}",
         methods = "export type Table = Moveable & {\n    SetLoading: (self: Table, loading: boolean) -> (),\n    Get: (self: Table) -> { { [string]: any } },\n    SetRows: (self: Table, rows: { { [string]: any } }) -> (),\n    UpsertRows: (self: Table, rows: { { [string]: any } }) -> (),\n    SelectRow: (self: Table, id: string?) -> boolean,\n    GetSelectedItem: (self: Table) -> string?,\n    GetSelectedRow: (self: Table) -> { [string]: any }?,\n    OnSelectionChanged: (self: Table, callback: (id: string?) -> ()) -> () -> (),\n    AddRow: (self: Table, row: { [string]: any }) -> boolean,\n    RemoveRow: (self: Table, which: number | ((row: { [string]: any }) -> boolean)) -> number,\n    Clear: (self: Table) -> (),\n    SortBy: (self: Table, key: string, descending: boolean?) -> boolean,\n    SetMaxHeight: (self: Table, height: number) -> (),\n    Remove: (self: Table) -> (),\n}",
         props = {
             name = "Inventory",
@@ -57211,14 +59723,14 @@ reference.entries = {
     {
         name = "CreateCountdown",
         code = 'local control = tab:CreateCountdown({name = "Cooldown", duration = 30, autoStart = false})',
-        properties = 'export type CountdownProps = {\n    name: string?,\n    icon: (string | number)?,\n    description: string?,\n    tooltip: string?,\n    duration: number?, -- the full length in seconds, which the bar measures against (default 60)\n    seconds: number?, -- seconds left to start from (default: the full duration)\n    autoStart: boolean?, -- start counting straight away (default true)\n    loop: boolean?, -- start again from the top on reaching zero (default false)\n    finishedText: string?, -- what a finished countdown says (default "Ready")\n    warnAt: number?, -- seconds left at which it turns warm (default 10; 0 never)\n    format: ((secondsLeft: number) -> string)?, -- how the time reads, instead of mm:ss / h:mm:ss\n    onFinished: (() -> ())?, -- runs every time it reaches zero\n}',
+        properties = 'export type CountdownProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    name: string?,\n    icon: (string | number)?,\n    description: string?,\n    tooltip: string?,\n    duration: number?, -- the full length in seconds, which the bar measures against (default 60)\n    seconds: number?, -- seconds left to start from (default: the full duration)\n    autoStart: boolean?, -- start counting straight away (default true)\n    loop: boolean?, -- start again from the top on reaching zero (default false)\n    finishedText: string?, -- what a finished countdown says (default "Ready")\n    warnAt: number?, -- seconds left at which it turns warm (default 10; 0 never)\n    format: ((secondsLeft: number) -> string)?, -- how the time reads, instead of mm:ss / h:mm:ss\n    onFinished: (() -> ())?, -- runs every time it reaches zero\n}',
         methods = "export type Countdown = Moveable & {\n    Get: (self: Countdown) -> number,\n    Set: (self: Countdown, secondsLeft: number) -> (),\n    Add: (self: Countdown, seconds: number) -> (),\n    Start: (self: Countdown, seconds: number?) -> (),\n    Pause: (self: Countdown) -> (),\n    Resume: (self: Countdown) -> (),\n    Reset: (self: Countdown) -> (),\n    SetDuration: (self: Countdown, seconds: number) -> (),\n    IsRunning: (self: Countdown) -> boolean,\n    Remove: (self: Countdown) -> (),\n}",
         props = { name = "Cooldown", duration = 30, autoStart = false },
     },
     {
         name = "CreateFAQ",
         code = 'local control = tab:CreateFAQ({name = "Help", items = {{question = "How does this work?", answer = "Choose a value to get started."}}})',
-        properties = 'export type FAQProps = {\n    name: string?, -- what the search matches besides the questions themselves (default "FAQ")\n    items: { FAQItem }?,\n    exclusive: boolean?, -- opening one question closes the others (default true)\n}',
+        properties = 'export type FAQProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    name: string?, -- what the search matches besides the questions themselves (default "FAQ")\n    items: { FAQItem }?,\n    exclusive: boolean?, -- opening one question closes the others (default true)\n}',
         methods = "export type FAQ = Moveable & {\n    Open: (self: FAQ, index: number) -> (),\n    Close: (self: FAQ, index: number) -> (),\n    Toggle: (self: FAQ, index: number) -> (),\n    CloseAll: (self: FAQ) -> (),\n    IsOpen: (self: FAQ, index: number) -> boolean,\n    SetItems: (self: FAQ, items: { FAQItem }) -> (),\n    Get: (self: FAQ) -> { FAQItem },\n    Remove: (self: FAQ) -> (),\n}",
         props = {
             name = "Help",
@@ -57228,56 +59740,56 @@ reference.entries = {
     {
         name = "CreateChart",
         code = 'local control = tab:CreateChart({name = "Trend", values = {10, 20, 15}})',
-        properties = 'export type ChartProps = {\n    loading: boolean?,\n    legend: string?,\n    name: string?,\n    icon: (string | number)?,\n    description: string?,\n    tooltip: string?,\n    mode: string?, -- "line" (default) or "bar"\n    values: { ChartPoint }?, -- the series to start with, oldest first; a bar can carry a label\n    labels: { string }?, -- names under the bars, by index\n    maxPoints: number?, -- how many points are kept; the oldest falls off the left (2-240, default 48)\n    height: number?, -- the plot height in px (default 94, floor 40)\n    min: number?, -- pin the bottom of the scale; omit to follow the data (bars stand on zero)\n    max: number?, -- pin the top of the scale; omit to follow the data\n    format: ((value: number) -> string)?, -- how the header current value reads\n    prefix: string?, -- before the number, e.g. "$" (when there is no format)\n    suffix: string?, -- after the number, e.g. " ccu"\n    decimals: number?, -- digits after the point (default 0; thousands get separators)\n    smooth: boolean?, -- a curve through the points instead of straight lines (default false)\n    dots: boolean?, -- a white dot on every point (default true, false when smooth)\n    scale: boolean?, -- the top and bottom of the scale written on the plot (default false)\n    color: Color3?, -- the line/bar colour; defaults to the theme accent\n    baseline: boolean?, -- the hairline under the plot (default true)\n    showValue: boolean?, -- the newest value in the header (default true)\n}',
+        properties = 'export type ChartProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    loading: boolean?,\n    legend: string?,\n    name: string?,\n    icon: (string | number)?,\n    description: string?,\n    tooltip: string?,\n    mode: string?, -- "line" (default) or "bar"\n    values: { ChartPoint }?, -- the series to start with, oldest first; a bar can carry a label\n    labels: { string }?, -- names under the bars, by index\n    maxPoints: number?, -- how many points are kept; the oldest falls off the left (2-240, default 48)\n    height: number?, -- the plot height in px (default 94, floor 40)\n    min: number?, -- pin the bottom of the scale; omit to follow the data (bars stand on zero)\n    max: number?, -- pin the top of the scale; omit to follow the data\n    -- how the header current value reads: a function, or "compact" for 1.25M-style units\n    format: (((value: number) -> string) | "compact")?,\n    prefix: string?, -- before the number, e.g. "$" (when there is no format)\n    suffix: string?, -- after the number, e.g. " ccu"\n    decimals: number?, -- digits after the point (default 0; thousands get separators)\n    smooth: boolean?, -- a curve through the points instead of straight lines (default false)\n    dots: boolean?, -- a white dot on every point (default true, false when smooth)\n    scale: boolean?, -- the top and bottom of the scale written on the plot (default false)\n    color: Color3?, -- the line/bar colour; defaults to the theme accent\n    baseline: boolean?, -- the hairline under the plot (default true)\n    showValue: boolean?, -- the newest value in the header (default true)\n    -- Independent series overlaid on one plot, each on the "left" (default) or "right" axis; the\n    -- factory then returns a MultiChart (cast it: `tab:CreateChart(props) :: MultiChart`).\n    series: { MultiChartSeries }?,\n    axes: {\n        left: { min: number?, max: number?, format: ((value: number) -> string)? }?,\n        right: { min: number?, max: number?, format: ((value: number) -> string)? }?,\n    }?,\n}',
         methods = "export type Chart = Moveable & {\n    SetLoading: (self: Chart, loading: boolean) -> (),\n    Get: (self: Chart) -> { number },\n    Push: (self: Chart, value: number, label: string?) -> boolean,\n    Set: (self: Chart, values: { ChartPoint }) -> (),\n    Clear: (self: Chart) -> (),\n    SetRange: (self: Chart, min: number?, max: number?) -> (),\n    SetHeight: (self: Chart, height: number) -> (),\n    SetMode: (self: Chart, mode: string) -> boolean,\n    Remove: (self: Chart) -> (),\n}",
         props = { name = "Trend", values = { 10, 20, 15 } },
     },
     {
         name = "CreateStackedChart",
         code = 'local control = tab:CreateStackedChart({name = "StackedChart"})',
-        properties = "export type StackedChartProps = {\n    name: string?,\n    icon: (string | number)?,\n    description: string?,\n    tooltip: string?,\n    series: { string }?, -- the parts every row is split into, in order\n    rows: { StackedChartRow }?,\n    colors: { Color3 }?, -- one per series; defaults to shades of the theme accent\n    prefix: string?,\n    suffix: string?,\n}",
+        properties = "export type StackedChartProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    name: string?,\n    icon: (string | number)?,\n    description: string?,\n    tooltip: string?,\n    series: { string }?, -- the parts every row is split into, in order\n    rows: { StackedChartRow }?,\n    colors: { Color3 }?, -- one per series; defaults to shades of the theme accent\n    prefix: string?,\n    suffix: string?,\n}",
         methods = "export type StackedChart = Moveable & {\n    Set: (self: StackedChart, rows: { StackedChartRow }) -> (),\n    Get: (self: StackedChart) -> { StackedChartRow },\n    Replay: (self: StackedChart) -> (), -- grow the bars in again\n    Remove: (self: StackedChart) -> (),\n}",
         props = { name = "StackedChart" },
     },
     {
         name = "CreateTarget",
         code = 'local control = tab:CreateTarget({name = "Target"})',
-        properties = "export type TargetProps = {\n    name: string?, -- who it is\n    subtitle: string?,\n    model: Instance?, -- cloned into the portrait, framed on its head and shoulders\n    image: (string | number)?, -- a picture instead of a model\n    userId: number?, -- a player's headshot\n    health: number?,\n    maxHealth: number?,\n    stats: { TargetStat }?, -- label and value, two to a row\n    footer: string?, -- the small print at the bottom (drops, notes)\n    tooltip: string?,\n}",
+        properties = "export type TargetProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    name: string?, -- who it is\n    subtitle: string?,\n    model: Instance?, -- cloned into the portrait, framed on its head and shoulders\n    image: (string | number)?, -- a picture instead of a model\n    userId: number?, -- a player's headshot\n    health: number?,\n    maxHealth: number?,\n    stats: { TargetStat }?, -- label and value, two to a row\n    footer: string?, -- the small print at the bottom (drops, notes)\n    tooltip: string?,\n}",
         methods = "export type Target = Moveable & {\n    Set: (self: Target, props: TargetProps) -> (),\n    SetHealth: (self: Target, health: number, maxHealth: number?) -> (),\n    SetStat: (self: Target, label: string, value: any) -> (),\n    SetModel: (self: Target, model: Instance?) -> (),\n    Get: (self: Target) -> TargetProps,\n    Remove: (self: Target) -> (),\n}",
         props = { name = "Target" },
     },
     {
         name = "CreateColorSwatch",
         code = 'local control = tab:CreateColorSwatch({name = "ColorSwatch"})',
-        properties = 'export type ColorSwatchProps = {\n    callbackPolicy: ("live" | "throttle" | "commit")?,\n    callbackInterval: number?,\n    name: string?,\n    icon: (string | number)?,\n    description: string?,\n    tooltip: string?,\n    color: (Color3 | string)?, -- a Color3 or a hex string\n    flag: string?,\n    forgetState: boolean?,\n    callback: ((color: Color3) -> ())?,\n}',
+        properties = 'export type ColorSwatchProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    callbackPolicy: ("live" | "throttle" | "commit")?,\n    callbackInterval: number?,\n    name: string?,\n    icon: (string | number)?,\n    description: string?,\n    tooltip: string?,\n    color: (Color3 | string)?, -- a Color3 or a hex string\n    flag: string?,\n    forgetState: boolean?,\n    callback: ((color: Color3) -> ())?,\n}',
         methods = "export type ColorSwatch = Moveable & {\n    value: Color3,\n    Get: (self: ColorSwatch) -> Color3,\n    Set: (self: ColorSwatch, color: Color3 | string, skipCallback: boolean?) -> (),\n    Open: (self: ColorSwatch) -> (),\n    Remove: (self: ColorSwatch) -> (),\n}",
         props = { name = "ColorSwatch" },
     },
     {
         name = "CreateESPPreview",
         code = 'local control = tab:CreateESPPreview({name = "ESPPreview"})',
-        properties = 'export type ESPPreviewProps = {\n    title: string?,\n    height: number?, -- the stage\'s height (default 170)\n    character: Model?, -- the model to show; default the player\'s own, following a respawn\n    pose: ("Natural" | "Neutral")?, -- default "Natural"\n    autoRotate: boolean?, -- default true\n    animateHealth: boolean?, -- the health rising and falling by itself (default true)\n    studio: boolean?,\n    partSelection: boolean?,\n    onPartSelect: ((name: string?) -> ())?,\n    skins: { ESPPreviewSkin }?,\n    selectedSkin: string?,\n    onSkinChange: ((id: string?) -> ())?,\n    box: (string | boolean)?, -- "Full", "Corner" or false\n    boxThickness: number?, -- 1-8 UI pixels\n    boxFill: boolean?,\n    boxFillTransparency: number?,\n    name: boolean?,\n    distance: boolean?,\n    weapon: boolean?,\n    healthBar: boolean?,\n    healthText: boolean?,\n    healthGradient: boolean?,\n    tracer: boolean?,\n    skeleton: boolean?,\n    headDot: boolean?,\n    badges: { ESPPreviewBadge }?,\n    resetAngleOnDoubleClick: boolean?,\n    chams: boolean?,\n    chamsTransparency: number?, -- legacy fill transparency, 0-1\n    chamsFillColor: Color3?,\n    chamsFillTransparency: number?,\n    chamsOutlineColor: Color3?,\n    chamsOutlineTransparency: number?,\n    -- box, boxFill, name, distance, weapon, health, healthText, tracer, skeleton,\n    -- headDot, badge, chams, chamsOutline, selection, hover\n    colors: { [string]: Color3 }?,\n}',
+        properties = 'export type ESPPreviewProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    title: string?,\n    height: number?, -- the stage\'s height (default 170)\n    character: Model?, -- the model to show; default the player\'s own, following a respawn\n    pose: ("Natural" | "Neutral")?, -- default "Natural"\n    autoRotate: boolean?, -- default true\n    animateHealth: boolean?, -- the health rising and falling by itself (default true)\n    studio: boolean?,\n    partSelection: boolean?,\n    onPartSelect: ((name: string?) -> ())?,\n    skins: { ESPPreviewSkin }?,\n    selectedSkin: string?,\n    onSkinChange: ((id: string?) -> ())?,\n    box: (string | boolean)?, -- "Full", "Corner" or false\n    boxThickness: number?, -- 1-8 UI pixels\n    boxFill: boolean?,\n    boxFillTransparency: number?,\n    name: boolean?,\n    distance: boolean?,\n    weapon: boolean?,\n    healthBar: boolean?,\n    healthText: boolean?,\n    healthGradient: boolean?,\n    tracer: boolean?,\n    skeleton: boolean?,\n    headDot: boolean?,\n    badges: { ESPPreviewBadge }?,\n    resetAngleOnDoubleClick: boolean?,\n    chams: boolean?,\n    chamsTransparency: number?, -- legacy fill transparency, 0-1\n    chamsFillColor: Color3?,\n    chamsFillTransparency: number?,\n    chamsOutlineColor: Color3?,\n    chamsOutlineTransparency: number?,\n    -- box, boxFill, name, distance, weapon, health, healthText, tracer, skeleton,\n    -- headDot, badge, chams, chamsOutline, selection, hover\n    colors: { [string]: Color3 }?,\n}',
         methods = "export type ESPPreview = Moveable & {\n    Set: (self: ESPPreview, props: ESPPreviewProps) -> (),\n    Get: (self: ESPPreview) -> { [string]: any },\n    SetCharacter: (self: ESPPreview, model: Model?) -> boolean,\n    GetSelectedPart: (self: ESPPreview) -> string?,\n    SelectPart: (self: ESPPreview, name: string?, silent: boolean?) -> boolean,\n    GetSkin: (self: ESPPreview) -> string?,\n    SetSkin: (self: ESPPreview, id: string, silent: boolean?) -> boolean,\n    SetSkins: (self: ESPPreview, skins: { ESPPreviewSkin }, selected: string?, silent: boolean?) -> boolean,\n    SetAutoRotate: (self: ESPPreview, on: boolean) -> (),\n    SetAnimateHealth: (self: ESPPreview, on: boolean) -> (),\n    Remove: (self: ESPPreview) -> (),\n}",
         props = { name = "ESPPreview" },
     },
     {
         name = "CreateSkinPreview",
         code = 'local control = tab:CreateSkinPreview({name = "SkinPreview"})',
-        properties = "export type SkinPreviewProps = {\n    name: string?,\n    title: string?,\n    height: number?,\n    model: SkinPreviewModel?,\n    image: (string | number)?,\n    mode: SkinPreviewMode?,\n    showModeSwitch: boolean?,\n    autoRotate: boolean?,\n    items: { SkinPreviewItem }?,\n    selected: (number | string)?,\n    callback: ((item: SkinPreviewItem, index: number) -> ())?,\n}",
+        properties = "export type SkinPreviewProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    name: string?,\n    title: string?,\n    height: number?,\n    model: SkinPreviewModel?,\n    image: (string | number)?,\n    mode: SkinPreviewMode?,\n    showModeSwitch: boolean?,\n    autoRotate: boolean?,\n    items: { SkinPreviewItem }?,\n    selected: (number | string)?,\n    callback: ((item: SkinPreviewItem, index: number) -> ())?,\n}",
         methods = "export type SkinPreview = Moveable & {\n    mode: SkinPreviewMode,\n    SetModel: (self: SkinPreview, model: SkinPreviewModel?) -> boolean,\n    SetImage: (self: SkinPreview, image: (number | string)?) -> boolean,\n    SetMode: (self: SkinPreview, mode: SkinPreviewMode) -> boolean,\n    ApplySkin: (self: SkinPreview, skin: SkinPreviewStyle) -> boolean,\n    ResetSkin: (self: SkinPreview) -> boolean,\n    SetItems: (self: SkinPreview, items: { SkinPreviewItem }, selected: (number | string)?) -> boolean,\n    Select: (self: SkinPreview, indexOrName: number | string, silent: boolean?) -> boolean,\n    SetAutoRotate: (self: SkinPreview, enabled: boolean) -> (),\n    Remove: (self: SkinPreview) -> (),\n}",
         props = { name = "SkinPreview" },
     },
     {
         name = "CreateDashboard",
         code = 'local control = tab:CreateDashboard({name = "Dashboard"})',
-        properties = "export type DashboardProps = {\n    -- the pill on the player's card: a word (the key's tier) and a line under it, which can be a\n    -- function called every second (the key's time left)\n    badge: (string | { text: string?, icon: (string | number)?, subtitle: (string | (() -> string))? })?,\n    hubName: string?, -- shown for the player's name while it is hidden; default the window's name\n    hubIcon: (string | number)?, -- shown for their picture while it is hidden; default the window's icon\n    links: { DashboardLink }?,\n    executor: boolean?, -- the executor card; default true\n    executorText: string?,\n    loader: string?, -- run again after Rejoin or a server hop (queue_on_teleport)\n}",
+        properties = "export type DashboardProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    -- the pill on the player's card: a word (the key's tier) and a line under it, which can be a\n    -- function called every second (the key's time left)\n    badge: (string | { text: string?, icon: (string | number)?, subtitle: (string | (() -> string))? })?,\n    hubName: string?, -- shown for the player's name while it is hidden; default the window's name\n    hubIcon: (string | number)?, -- shown for their picture while it is hidden; default the window's icon\n    links: { DashboardLink }?,\n    executor: boolean?, -- the executor card; default true\n    executorText: string?,\n    loader: string?, -- run again after Rejoin or a server hop (queue_on_teleport)\n}",
         methods = "export type Dashboard = Moveable & {\n    SetHideName: (self: Dashboard, hidden: boolean) -> (),\n    SetHideAvatar: (self: Dashboard, hidden: boolean) -> (),\n    Rejoin: (self: Dashboard) -> boolean,\n    ServerHop: (self: Dashboard, lowest: boolean?) -> boolean,\n    Remove: (self: Dashboard) -> (),\n}",
         props = { name = "Dashboard" },
     },
     {
         name = "CreateItemDetails",
         code = 'local control = tab:CreateItemDetails({name = "Selection details", items = {{id = "example", name = "Example item", description = "Select an item to inspect it."}}, selected = "example"})',
-        properties = "export type ItemDetailsProps = {\n    name: string?,\n    emptyText: string?,\n    items: { DetailItem }?,\n    selected: (string | { string })?,\n    source: any?,\n    editor: DetailEditorProps?,\n    binding: { getSelection: ((any, any) -> any)? }?,\n}",
+        properties = "export type ItemDetailsProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    name: string?,\n    emptyText: string?,\n    items: { DetailItem }?,\n    selected: (string | { string })?,\n    source: any?,\n    editor: DetailEditorProps?,\n    binding: { getSelection: ((any, any) -> any)? }?,\n}",
         methods = "export type ItemDetails = Moveable & {\n    Select: (self: ItemDetails, ids: (string | { string })?) -> (),\n    GetSelection: (self: ItemDetails) -> { string },\n    Get: (self: ItemDetails) -> DetailItem?,\n    GetState: (self: ItemDetails) -> string,\n    ApplyEdits: (self: ItemDetails) -> (boolean, string?),\n    DiscardEdits: (self: ItemDetails) -> boolean,\n    Refresh: (self: ItemDetails, items: { DetailItem }) -> (),\n    Upsert: (self: ItemDetails, item: DetailItem) -> (),\n    SetLoading: (self: ItemDetails, loading: boolean) -> (),\n    Bind: (self: ItemDetails, source: any, options: { getSelection: ((any, any) -> any)? }?) -> ItemDetails,\n    Unbind: (self: ItemDetails) -> (),\n}",
         props = {
             name = "Selection details",
@@ -57288,112 +59800,119 @@ reference.entries = {
     {
         name = "CreateItemPicker",
         code = 'local control = tab:CreateItemPicker({name = "ItemPicker"})',
-        properties = 'export type ItemPickerProps = {\n    name: string?, -- the row\'s label\n    title: string?, -- the picker\'s heading; default "Select " .. name\n    icon: (string | number)?,\n    description: string?,\n    tooltip: string?,\n    flag: string?,\n    forgetState: boolean?,\n    items: { PickerItem }?,\n    filters: { GridFilterChip }?, -- a chip each, after "All"\n    search: (boolean | string)?, -- the placeholder\n    multiSelect: boolean?, -- default true\n    value: (string | { string })?,\n    emptyText: string?,\n    callback: ((selected: { string }) -> ())?,\n}',
+        properties = 'export type ItemPickerProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    name: string?, -- the row\'s label\n    title: string?, -- the picker\'s heading; default "Select " .. name\n    icon: (string | number)?,\n    description: string?,\n    tooltip: string?,\n    flag: string?,\n    forgetState: boolean?,\n    items: { PickerItem }?,\n    filters: { GridFilterChip }?, -- a chip each, after "All"\n    search: (boolean | string)?, -- the placeholder\n    multiSelect: boolean?, -- default true\n    value: (string | { string })?,\n    emptyText: string?,\n    callback: ((selected: { string }) -> ())?,\n}',
         methods = "export type ItemPicker = Moveable & {\n    value: { string },\n    Get: (self: ItemPicker) -> { string },\n    Set: (self: ItemPicker, ids: string | { string }, skipCallback: boolean?) -> (),\n    Toggle: (self: ItemPicker, id: string, skipCallback: boolean?) -> boolean,\n    SelectAll: (self: ItemPicker, skipCallback: boolean?) -> (),\n    Clear: (self: ItemPicker, skipCallback: boolean?) -> (),\n    SetFilter: (self: ItemPicker, tag: string?) -> (),\n    Refresh: (self: ItemPicker, items: { PickerItem }, skipCallback: boolean?) -> (),\n    Open: (self: ItemPicker) -> (),\n    Close: (self: ItemPicker) -> (),\n    IsOpen: (self: ItemPicker) -> boolean,\n    Remove: (self: ItemPicker) -> (),\n}",
         props = { name = "ItemPicker" },
     },
     {
         name = "CreateScrollHint",
         code = 'local control = tab:CreateScrollHint({name = "ScrollHint"})',
-        properties = "export type ScrollHintProps = {\n    text: string?,\n}",
+        properties = "export type ScrollHintProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    text: string?,\n}",
         methods = "export type ScrollHint = Moveable & {\n    Set: (self: ScrollHint, text: string) -> (),\n}",
         props = { name = "ScrollHint" },
     },
     {
         name = "CreateSegmentedPicker",
         code = 'local control = tab:CreateSegmentedPicker({name = "Mode", options = {"Low", "High"}, value = "High"})',
-        properties = "export type SegmentedPickerProps = {\n    options: { SegmentedPickerOption }?,\n    value: string?, -- a leaf's text - a top-level option's own, or a nested child's\n    description: string?,\n    flag: string?,\n    forgetState: boolean?,\n    callback: ((value: string) -> ())?,\n}",
+        properties = "export type SegmentedPickerProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    options: { SegmentedPickerOption }?,\n    value: string?, -- a leaf's text - a top-level option's own, or a nested child's\n    description: string?,\n    flag: string?,\n    forgetState: boolean?,\n    callback: ((value: string) -> ())?,\n}",
         methods = "export type SegmentedPicker = Moveable & {\n    value: string,\n    Set: (self: SegmentedPicker, value: string, skipCallback: boolean?) -> (),\n}",
         props = { name = "Mode", options = { "Low", "High" }, value = "High" },
     },
     {
         name = "CreateShimmerLabel",
         code = 'local control = tab:CreateShimmerLabel({name = "ShimmerLabel"})',
-        properties = "export type ShimmerLabelProps = {\n    text: string?,\n    speed: number?, -- seconds per sweep (default 1.4)\n    spread: number?, -- 0..1, width of the bright band (default 0.2)\n    angle: number?, -- gradient rotation in degrees (default 20)\n    textSize: number?,\n}",
+        properties = "export type ShimmerLabelProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    text: string?,\n    speed: number?, -- seconds per sweep (default 1.4)\n    spread: number?, -- 0..1, width of the bright band (default 0.2)\n    angle: number?, -- gradient rotation in degrees (default 20)\n    textSize: number?,\n}",
         methods = "export type ShimmerLabel = Moveable & {\n    text: string,\n    Set: (self: ShimmerLabel, text: string) -> (),\n    SetSpeed: (self: ShimmerLabel, seconds: number) -> (),\n    SetSpread: (self: ShimmerLabel, fraction: number) -> (),\n    SetAngle: (self: ShimmerLabel, degrees: number) -> (),\n    SetTextSize: (self: ShimmerLabel, size: number) -> (),\n}",
         props = { name = "ShimmerLabel" },
     },
     {
         name = "CreateInput",
         code = 'local control = tab:CreateInput({name = "Profile name", value = "Main"})',
-        properties = "export type InputProps = {\n    required: boolean?,\n    min: number?,\n    max: number?,\n    maxLength: number?,\n    validate: ((value: string) -> (boolean, string?))?,\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    flag: string?,\n    value: string?,\n    placeholder: string?,\n    numeric: boolean?,\n    clearOnFocus: boolean?,\n    forgetState: boolean?,\n    callback: ((value: string) -> ())?,\n}",
+        properties = "export type InputProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    required: boolean?,\n    min: number?,\n    max: number?,\n    maxLength: number?,\n    validate: ((value: string) -> (boolean, string?))?,\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    flag: string?,\n    value: string?,\n    placeholder: string?,\n    numeric: boolean?,\n    clearOnFocus: boolean?,\n    forgetState: boolean?,\n    callback: ((value: string) -> ())?,\n}",
         methods = "export type Input = Moveable & {\n    GetDraft: (self: Input) -> string,\n    RevertDraft: (self: Input) -> (),\n    Validate: (self: Input, value: string?) -> (boolean, string?),\n    GetValidation: (self: Input) -> { valid: boolean, message: string? },\n    value: string,\n    locked: boolean,\n    Set: (self: Input, value: string, skipCallback: boolean?) -> (),\n    -- Element Locking (ported from upstream Rayfield Gen2 1.2): dims the element and covers it\n    -- with an input-blocking scrim. `reason` replaces its description while locked.\n    Lock: (self: Input, reason: string?) -> (),\n    Unlock: (self: Input) -> (),\n    IsLocked: (self: Input) -> boolean,\n}",
         props = { name = "Profile name", value = "Main" },
     },
     {
         name = "CreateKeybind",
         code = 'local control = tab:CreateKeybind({name = "Unbound keybind", value = Enum.KeyCode.Unknown})',
-        properties = "export type KeybindProps = {\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    flag: string?,\n    value: (EnumItem | string)?, -- an Enum.KeyCode / mouse button, or a KeyCode name\n    forgetState: boolean?,\n    isMenuToggle: boolean?, -- internal: the settings menu-toggle keybind, clash check runs in reverse\n    hold: boolean?, -- fire callback(true) once held, callback(false) on release\n    holdThreshold: number?, -- seconds to hold before it counts (default 0.2)\n    callback: ((value: EnumItem | boolean) -> ())?, -- bound key on press, or true/false in hold mode\n    onChanged: ((key: EnumItem) -> ())?, -- fires when the binding is changed\n}",
+        properties = "export type KeybindProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    flag: string?,\n    value: (EnumItem | string)?, -- an Enum.KeyCode / mouse button, or a KeyCode name\n    forgetState: boolean?,\n    isMenuToggle: boolean?, -- internal: the settings menu-toggle keybind, clash check runs in reverse\n    hold: boolean?, -- fire callback(true) once held, callback(false) on release\n    holdThreshold: number?, -- seconds to hold before it counts (default 0.2)\n    callback: ((value: EnumItem | boolean) -> ())?, -- bound key on press, or true/false in hold mode\n    onChanged: ((key: EnumItem) -> ())?, -- fires when the binding is changed\n}",
         methods = "export type Keybind = Moveable & {\n    value: EnumItem,\n    locked: boolean,\n    Set: (self: Keybind, value: EnumItem | string, skipChanged: boolean?) -> (),\n    -- Element Locking (ported from upstream Rayfield Gen2 1.2): dims the element and covers it\n    -- with an input-blocking scrim. `reason` replaces its description while locked.\n    Lock: (self: Keybind, reason: string?) -> (),\n    Unlock: (self: Keybind) -> (),\n    IsLocked: (self: Keybind) -> boolean,\n}",
         props = { name = "Unbound keybind", value = Enum.KeyCode.Unknown },
     },
     {
         name = "CreateColorPicker",
         code = 'local control = tab:CreateColorPicker({name = "ColorPicker"})',
-        properties = 'export type ColorPickerProps = {\n    callbackPolicy: ("live" | "throttle" | "commit")?,\n    callbackInterval: number?,\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    flag: string?,\n    color: Color3?, -- initial colour (accepts a hex string too)\n    alpha: number?, -- initial alpha 0..1 (default 1, no dedicated control in this layout - set via code)\n    presets: { Color3 }?, -- quick-pick swatches under the RGB row\n    glow: boolean?, -- ambient glow behind the card (default true)\n    forgetState: boolean?,\n    callback: ((value: Color3, alpha: number) -> ())?,\n}',
+        properties = 'export type ColorPickerProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    callbackPolicy: ("live" | "throttle" | "commit")?,\n    callbackInterval: number?,\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    flag: string?,\n    color: Color3?, -- initial colour (accepts a hex string too)\n    alpha: number?, -- initial alpha 0..1 (default 1, no dedicated control in this layout - set via code)\n    presets: { Color3 }?, -- quick-pick swatches under the RGB row\n    glow: boolean?, -- ambient glow behind the card (default true)\n    forgetState: boolean?,\n    callback: ((value: Color3, alpha: number) -> ())?,\n}',
         methods = "export type ColorPicker = Moveable & {\n    value: Color3,\n    alpha: number,\n    locked: boolean,\n    Set: (self: ColorPicker, value: Color3 | string, skipCallback: boolean?) -> (),\n    SetAlpha: (self: ColorPicker, alpha: number, skipCallback: boolean?) -> (),\n    SetGlow: (self: ColorPicker, shown: boolean) -> (),\n    -- Element Locking (ported from upstream Rayfield Gen2 1.2): dims the element and covers it\n    -- with an input-blocking scrim. `reason` replaces its description while locked.\n    Lock: (self: ColorPicker, reason: string?) -> (),\n    Unlock: (self: ColorPicker) -> (),\n    IsLocked: (self: ColorPicker) -> boolean,\n}",
         props = { name = "ColorPicker" },
     },
     {
         name = "CreateGradientPicker",
         code = 'local control = tab:CreateGradientPicker({name = "GradientPicker"})',
-        properties = 'export type GradientPickerProps = {\n    callbackPolicy: ("live" | "throttle" | "commit")?,\n    callbackInterval: number?,\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    flag: string?,\n    gradient: (ColorSequence | { Color3 } | { GradientStop })?, -- initial value\n    glow: boolean?, -- ambient glow behind the card (default true)\n    forgetState: boolean?,\n    callback: ((value: ColorSequence) -> ())?,\n}',
+        properties = 'export type GradientPickerProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    callbackPolicy: ("live" | "throttle" | "commit")?,\n    callbackInterval: number?,\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    flag: string?,\n    gradient: (ColorSequence | { Color3 } | { GradientStop })?, -- initial value\n    glow: boolean?, -- ambient glow behind the card (default true)\n    forgetState: boolean?,\n    callback: ((value: ColorSequence) -> ())?,\n}',
         methods = "export type GradientPicker = Moveable & {\n    value: ColorSequence,\n    Set: (self: GradientPicker, value: ColorSequence | { Color3 } | { GradientStop }, skipCallback: boolean?) -> (),\n    SetGlow: (self: GradientPicker, shown: boolean) -> (),\n}",
         props = { name = "GradientPicker" },
     },
     {
         name = "CreateGroup",
         code = 'local control = tab:CreateGroup({name = "Group"})',
-        properties = 'export type GroupProps = {\n    direction: string?, -- "row" | "column" (default row); "horizontal"/"vertical" also work\n    -- Only meaningful for a column nested in a row, where the default is an equal split:\n    -- `width` pins this column and lets the rest of the row absorb what is left, `weight`\n    -- splits proportionally instead.\n    width: number?,\n    weight: number?,\n    -- Dependency group: hides/shows every child together based on another control\'s value -\n    -- Fluent\'s own DependencyGroupbox. dependsOn is whatever CreateToggle/CreateDropdown/etc\n    -- itself returned; condition defaults to a plain truthy check (built for a toggle) - pass\n    -- one explicitly for a dropdown/slider-driven group, e.g. function(v) return v == "Advanced"\n    -- end.\n    dependsOn: any?,\n    condition: ((value: any) -> boolean)?,\n}',
-        methods = "export type Group = Moveable & {\n    CreateButton: (self: Group, props: ButtonProps) -> Button,\n    CreateFlipButton: (self: Group, props: FlipButtonProps) -> FlipButton,\n    CreateCopyButton: (self: Group, props: CopyButtonProps) -> CopyButton,\n    CreateRippleButton: (self: Group, props: RippleButtonProps) -> RippleButton,\n    CreateToggle: (self: Group, props: ToggleProps) -> Toggle,\n    CreateSwitch: (self: Group, props: ToggleProps) -> Toggle,\n    CreateCheckbox: (self: Group, props: CheckboxProps) -> Checkbox,\n    CreateSlider: (self: Group, props: SliderProps) -> Slider,\n    CreateDropdown: (self: Group, props: DropdownProps) -> Dropdown,\n    CreatePlayerDropdown: (self: Group, props: PlayerDropdownProps) -> PlayerDropdown,\n    CreateReorderList: (self: Group, props: ReorderListProps) -> ReorderList,\n    CreateItemGrid: (self: Group, props: ItemGridProps) -> ItemGrid,\n    CreateListPicker: (self: Group, props: ListPickerProps) -> ListPicker,\n    CreateTabbox: (self: Group, props: TabboxProps) -> Tabbox,\n    CreatePanel: (self: Group, props: PanelProps) -> Panel,\n    CreateInput: (self: Group, props: InputProps) -> Input,\n    CreateKeybind: (self: Group, props: KeybindProps) -> Keybind,\n    CreateColorPicker: (self: Group, props: ColorPickerProps) -> ColorPicker,\n    CreateGradientPicker: (self: Group, props: GradientPickerProps?) -> GradientPicker,\n    CreateStat: (self: Group, props: StatProps) -> Stat,\n    CreateStatusCard: (self: Group, props: StatusCardProps) -> StatusCard,\n    CreateSection: (self: Group, props: SectionProps) -> Section,\n    CreateLabel: (self: Group, props: LabelProps?) -> Label,\n    CreateParagraph: (self: Group, props: ParagraphProps?) -> Paragraph,\n    CreateRichText: (self: Group, props: RichTextProps?) -> RichText,\n    CreateDivider: (self: Group, props: DividerProps?) -> Divider,\n    CreateProgressBar: (self: Group, props: ProgressBarProps) -> ProgressBar,\n    CreateConsole: (self: Group, props: ConsoleProps) -> Console,\n    CreateChart: (self: Group, props: ChartProps) -> Chart,\n    CreateStackedChart: (self: Group, props: StackedChartProps) -> StackedChart,\n    CreateTarget: (self: Group, props: TargetProps) -> Target,\n    CreateItemPicker: (self: Group, props: ItemPickerProps) -> ItemPicker,\n    CreateItemDetails: (self: Group, props: ItemDetailsProps?) -> ItemDetails,\n    CreateDashboard: (self: Group, props: DashboardProps?) -> Dashboard,\n    CreateESPPreview: (self: Group, props: ESPPreviewProps?) -> ESPPreview,\n    CreateSkinPreview: (self: Group, props: SkinPreviewProps?) -> SkinPreview,\n    CreateColorSwatch: (self: Group, props: ColorSwatchProps) -> ColorSwatch,\n    CreateCountdown: (self: Group, props: CountdownProps) -> Countdown,\n    CreateFAQ: (self: Group, props: FAQProps) -> FAQ,\n    CreateTable: (self: Group, props: TableProps) -> Table,\n    CreateStepper: (self: Group, props: StepperProps) -> Stepper,\n    CreateScrollHint: (self: Group, props: ScrollHintProps?) -> ScrollHint,\n    CreateSegmentedPicker: (self: Group, props: SegmentedPickerProps?) -> SegmentedPicker,\n    CreateShimmerLabel: (self: Group, props: ShimmerLabelProps?) -> ShimmerLabel,\n    CreateGroup: (self: Group, props: GroupProps?) -> Group,\n    CreateHoldButton: (self: Group, props: HoldButtonProps?) -> HoldButton,\n    CreateCollapsible: (self: Group, props: CollapsibleProps?) -> Collapsible,\n    CreateChangelog: (self: Group, props: ChangelogProps?) -> Changelog,\n    CreateSpacer: (self: Group, props: SpacerProps?) -> Spacer,\n}",
+        properties = 'export type GroupProps = {\n    direction: string?, -- "row" | "column" (default row); "horizontal"/"vertical" also work\n    -- Only meaningful for a column nested in a row, where the default is an equal split:\n    -- `width` pins this column and lets the rest of the row absorb what is left, `weight`\n    -- splits proportionally instead.\n    width: number?,\n    weight: number?,\n    -- Dependency group: hides/shows every child together based on another control\'s value -\n    -- Fluent\'s own DependencyGroupbox. dependsOn is whatever CreateToggle/CreateDropdown/etc\n    -- itself returned; condition defaults to a plain truthy check (built for a toggle) - pass\n    -- one explicitly for a dropdown/slider-driven group, e.g. function(v) return v == "Advanced"\n    -- end.\n    dependsOn: any?,\n    condition: ((value: any) -> boolean)?,\n    -- A row of columns stacks into one column on a narrow screen. Opt-in (or window-wide via\n    -- WindowProps.columnStacking); stackBelow = false opts a row out of the window default.\n    stackBelow: (number | boolean)?, -- stack while the viewport is narrower than this (px)\n    minColumnWidth: number?, -- stack while a column would get less than this (px)\n    stackOnCompact: boolean?, -- stack while Window:GetLayoutMode() is "compact"\n    -- CreateColumns only: how many columns (default 2, max 6), or one spec per column\n    count: number?,\n    columns: { { width: number?, weight: number?, visibleWhen: VisibleWhen? } }?,\n    visibleWhen: VisibleWhen?,\n}',
+        methods = "export type Group = Moveable & {\n    CreateButton: (self: Group, props: ButtonProps) -> Button,\n    CreateFlipButton: (self: Group, props: FlipButtonProps) -> FlipButton,\n    CreateCopyButton: (self: Group, props: CopyButtonProps) -> CopyButton,\n    CreateRippleButton: (self: Group, props: RippleButtonProps) -> RippleButton,\n    CreateToggle: (self: Group, props: ToggleProps) -> Toggle,\n    CreateSwitch: (self: Group, props: ToggleProps) -> Toggle,\n    CreateCheckbox: (self: Group, props: CheckboxProps) -> Checkbox,\n    CreateSlider: (self: Group, props: SliderProps) -> Slider,\n    CreateDropdown: (self: Group, props: DropdownProps) -> Dropdown,\n    CreatePlayerDropdown: (self: Group, props: PlayerDropdownProps) -> PlayerDropdown,\n    CreateReorderList: (self: Group, props: ReorderListProps) -> ReorderList,\n    CreateItemGrid: (self: Group, props: ItemGridProps) -> ItemGrid,\n    CreateListPicker: (self: Group, props: ListPickerProps) -> ListPicker,\n    CreateTabbox: (self: Group, props: TabboxProps) -> Tabbox,\n    CreatePanel: (self: Group, props: PanelProps) -> Panel,\n    CreateInput: (self: Group, props: InputProps) -> Input,\n    CreateKeybind: (self: Group, props: KeybindProps) -> Keybind,\n    CreateColorPicker: (self: Group, props: ColorPickerProps) -> ColorPicker,\n    CreateGradientPicker: (self: Group, props: GradientPickerProps?) -> GradientPicker,\n    CreateStat: (self: Group, props: StatProps) -> Stat,\n    CreateStatusCard: (self: Group, props: StatusCardProps) -> StatusCard,\n    CreateSection: (self: Group, props: SectionProps) -> Section,\n    CreateLabel: (self: Group, props: LabelProps?) -> Label,\n    CreateParagraph: (self: Group, props: ParagraphProps?) -> Paragraph,\n    CreateRichText: (self: Group, props: RichTextProps?) -> RichText,\n    CreateInfoPanel: (self: Group, props: InfoPanelProps?) -> InfoPanel,\n    CreateDivider: (self: Group, props: DividerProps?) -> Divider,\n    CreateProgressBar: (self: Group, props: ProgressBarProps) -> ProgressBar,\n    CreateConsole: (self: Group, props: ConsoleProps) -> Console,\n    CreateChart: (self: Group, props: ChartProps) -> Chart,\n    CreateStackedChart: (self: Group, props: StackedChartProps) -> StackedChart,\n    CreateTarget: (self: Group, props: TargetProps) -> Target,\n    CreateItemPicker: (self: Group, props: ItemPickerProps) -> ItemPicker,\n    CreateItemDetails: (self: Group, props: ItemDetailsProps?) -> ItemDetails,\n    CreateDashboard: (self: Group, props: DashboardProps?) -> Dashboard,\n    CreateESPPreview: (self: Group, props: ESPPreviewProps?) -> ESPPreview,\n    CreateSkinPreview: (self: Group, props: SkinPreviewProps?) -> SkinPreview,\n    CreateColorSwatch: (self: Group, props: ColorSwatchProps) -> ColorSwatch,\n    CreateCountdown: (self: Group, props: CountdownProps) -> Countdown,\n    CreateFAQ: (self: Group, props: FAQProps) -> FAQ,\n    CreateTable: (self: Group, props: TableProps) -> Table,\n    CreateStepper: (self: Group, props: StepperProps) -> Stepper,\n    CreateScrollHint: (self: Group, props: ScrollHintProps?) -> ScrollHint,\n    CreateSegmentedPicker: (self: Group, props: SegmentedPickerProps?) -> SegmentedPicker,\n    CreateShimmerLabel: (self: Group, props: ShimmerLabelProps?) -> ShimmerLabel,\n    CreateGroup: (self: Group, props: GroupProps?) -> Group,\n    -- a row of columns in one call; the columns are in row.columns\n    CreateColumns: (self: Group, props: GroupProps?) -> Group,\n    CreateHoldButton: (self: Group, props: HoldButtonProps?) -> HoldButton,\n    CreateCollapsible: (self: Group, props: CollapsibleProps?) -> Collapsible,\n    CreateChangelog: (self: Group, props: ChangelogProps?) -> Changelog,\n    CreateSpacer: (self: Group, props: SpacerProps?) -> Spacer,\n}",
         props = { name = "Group" },
+    },
+    {
+        name = "CreateColumns",
+        code = 'local control = tab:CreateColumns({name = "Columns"})',
+        properties = 'export type GroupProps = {\n    direction: string?, -- "row" | "column" (default row); "horizontal"/"vertical" also work\n    -- Only meaningful for a column nested in a row, where the default is an equal split:\n    -- `width` pins this column and lets the rest of the row absorb what is left, `weight`\n    -- splits proportionally instead.\n    width: number?,\n    weight: number?,\n    -- Dependency group: hides/shows every child together based on another control\'s value -\n    -- Fluent\'s own DependencyGroupbox. dependsOn is whatever CreateToggle/CreateDropdown/etc\n    -- itself returned; condition defaults to a plain truthy check (built for a toggle) - pass\n    -- one explicitly for a dropdown/slider-driven group, e.g. function(v) return v == "Advanced"\n    -- end.\n    dependsOn: any?,\n    condition: ((value: any) -> boolean)?,\n    -- A row of columns stacks into one column on a narrow screen. Opt-in (or window-wide via\n    -- WindowProps.columnStacking); stackBelow = false opts a row out of the window default.\n    stackBelow: (number | boolean)?, -- stack while the viewport is narrower than this (px)\n    minColumnWidth: number?, -- stack while a column would get less than this (px)\n    stackOnCompact: boolean?, -- stack while Window:GetLayoutMode() is "compact"\n    -- CreateColumns only: how many columns (default 2, max 6), or one spec per column\n    count: number?,\n    columns: { { width: number?, weight: number?, visibleWhen: VisibleWhen? } }?,\n    visibleWhen: VisibleWhen?,\n}',
+        methods = "export type Group = Moveable & {\n    CreateButton: (self: Group, props: ButtonProps) -> Button,\n    CreateFlipButton: (self: Group, props: FlipButtonProps) -> FlipButton,\n    CreateCopyButton: (self: Group, props: CopyButtonProps) -> CopyButton,\n    CreateRippleButton: (self: Group, props: RippleButtonProps) -> RippleButton,\n    CreateToggle: (self: Group, props: ToggleProps) -> Toggle,\n    CreateSwitch: (self: Group, props: ToggleProps) -> Toggle,\n    CreateCheckbox: (self: Group, props: CheckboxProps) -> Checkbox,\n    CreateSlider: (self: Group, props: SliderProps) -> Slider,\n    CreateDropdown: (self: Group, props: DropdownProps) -> Dropdown,\n    CreatePlayerDropdown: (self: Group, props: PlayerDropdownProps) -> PlayerDropdown,\n    CreateReorderList: (self: Group, props: ReorderListProps) -> ReorderList,\n    CreateItemGrid: (self: Group, props: ItemGridProps) -> ItemGrid,\n    CreateListPicker: (self: Group, props: ListPickerProps) -> ListPicker,\n    CreateTabbox: (self: Group, props: TabboxProps) -> Tabbox,\n    CreatePanel: (self: Group, props: PanelProps) -> Panel,\n    CreateInput: (self: Group, props: InputProps) -> Input,\n    CreateKeybind: (self: Group, props: KeybindProps) -> Keybind,\n    CreateColorPicker: (self: Group, props: ColorPickerProps) -> ColorPicker,\n    CreateGradientPicker: (self: Group, props: GradientPickerProps?) -> GradientPicker,\n    CreateStat: (self: Group, props: StatProps) -> Stat,\n    CreateStatusCard: (self: Group, props: StatusCardProps) -> StatusCard,\n    CreateSection: (self: Group, props: SectionProps) -> Section,\n    CreateLabel: (self: Group, props: LabelProps?) -> Label,\n    CreateParagraph: (self: Group, props: ParagraphProps?) -> Paragraph,\n    CreateRichText: (self: Group, props: RichTextProps?) -> RichText,\n    CreateInfoPanel: (self: Group, props: InfoPanelProps?) -> InfoPanel,\n    CreateDivider: (self: Group, props: DividerProps?) -> Divider,\n    CreateProgressBar: (self: Group, props: ProgressBarProps) -> ProgressBar,\n    CreateConsole: (self: Group, props: ConsoleProps) -> Console,\n    CreateChart: (self: Group, props: ChartProps) -> Chart,\n    CreateStackedChart: (self: Group, props: StackedChartProps) -> StackedChart,\n    CreateTarget: (self: Group, props: TargetProps) -> Target,\n    CreateItemPicker: (self: Group, props: ItemPickerProps) -> ItemPicker,\n    CreateItemDetails: (self: Group, props: ItemDetailsProps?) -> ItemDetails,\n    CreateDashboard: (self: Group, props: DashboardProps?) -> Dashboard,\n    CreateESPPreview: (self: Group, props: ESPPreviewProps?) -> ESPPreview,\n    CreateSkinPreview: (self: Group, props: SkinPreviewProps?) -> SkinPreview,\n    CreateColorSwatch: (self: Group, props: ColorSwatchProps) -> ColorSwatch,\n    CreateCountdown: (self: Group, props: CountdownProps) -> Countdown,\n    CreateFAQ: (self: Group, props: FAQProps) -> FAQ,\n    CreateTable: (self: Group, props: TableProps) -> Table,\n    CreateStepper: (self: Group, props: StepperProps) -> Stepper,\n    CreateScrollHint: (self: Group, props: ScrollHintProps?) -> ScrollHint,\n    CreateSegmentedPicker: (self: Group, props: SegmentedPickerProps?) -> SegmentedPicker,\n    CreateShimmerLabel: (self: Group, props: ShimmerLabelProps?) -> ShimmerLabel,\n    CreateGroup: (self: Group, props: GroupProps?) -> Group,\n    -- a row of columns in one call; the columns are in row.columns\n    CreateColumns: (self: Group, props: GroupProps?) -> Group,\n    CreateHoldButton: (self: Group, props: HoldButtonProps?) -> HoldButton,\n    CreateCollapsible: (self: Group, props: CollapsibleProps?) -> Collapsible,\n    CreateChangelog: (self: Group, props: ChangelogProps?) -> Changelog,\n    CreateSpacer: (self: Group, props: SpacerProps?) -> Spacer,\n}",
+        props = { name = "Columns" },
     },
     {
         name = "CreateTabbox",
         code = 'local control = tab:CreateTabbox({name = "Tabbox"})\nlocal page = control:CreateTab({name = "First"})\npage:CreateLabel({text = "Page content"})',
-        properties = "export type TabboxProps = {\n    name: string?,\n}",
+        properties = "export type TabboxProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    name: string?,\n}",
         methods = "export type Tabbox = Moveable & {\n    -- returns the page, which hosts elements exactly like a Group does\n    CreateTab: (self: Tabbox, props: { name: string? }) -> TabboxPage,\n}",
         props = { name = "Tabbox" },
     },
     {
         name = "CreatePanel",
         code = 'local control = tab:CreatePanel({name = "Panel"})\nlocal page = control:CreatePage({name = "First"})\npage:CreateLabel({text = "Page content"})',
-        properties = "export type PanelProps = {\n    showPagePills: boolean?, -- false when a separate selector owns page navigation\n    name: string?, -- the card's instance name; the header shows the CURRENT page, not this\n    onPageChanged: ((page: string) -> ())?, -- a page change the player (or SelectPage) made\n    flag: string?, -- config key for the open page; derived from the name when omitted\n    forgetState: boolean?, -- don't persist which page is open\n}",
+        properties = 'export type PanelProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    showPagePills: boolean?, -- false when a separate selector owns page navigation\n    -- page pills that do not fit beside the title: "text" (default) clips and scrolls them with\n    -- faded edges, "icons" shows icon-only pills with the name as a tooltip, "auto" switches to\n    -- icons only while names do not fit. Identical to before whenever everything fits.\n    pageTabs: ("text" | "icons" | "auto")?,\n    name: string?, -- the card\'s instance name; the header shows the CURRENT page, not this\n    onPageChanged: ((page: string) -> ())?, -- a page change the player (or SelectPage) made\n    flag: string?, -- config key for the open page; derived from the name when omitted\n    forgetState: boolean?, -- don\'t persist which page is open\n}',
         methods = "export type Panel = Moveable & {\n    -- the first page created is the one the panel opens on\n    CreatePage: (self: Panel, props: { name: string?, icon: (string | number)? }) -> PanelPage,\n    -- by index, by name, or by the page object; false for a page this panel does not have\n    SelectPage: (self: Panel, page: number | string | PanelPage, skipCallback: boolean?) -> boolean,\n    -- like SelectPage, but a page this panel does not have YET is remembered and opened when built\n    Set: (self: Panel, page: number | string | PanelPage, skipCallback: boolean?) -> boolean,\n    GetPage: (self: Panel) -> string?,\n}",
         props = { name = "Panel" },
     },
     {
         name = "CreateHoldButton",
         code = 'local control = tab:CreateHoldButton({name = "HoldButton"})',
-        properties = "export type HoldButtonProps = {\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    flag: string?,\n    holdDuration: number?, -- seconds the fill takes to complete (default 1)\n    danger: boolean?, -- tint the fill red instead of the accent colour\n    locked: boolean?,\n    callback: (() -> ())?,\n}",
+        properties = "export type HoldButtonProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    flag: string?,\n    holdDuration: number?, -- seconds the fill takes to complete (default 1)\n    danger: boolean?, -- tint the fill red instead of the accent colour\n    locked: boolean?,\n    callback: (() -> ())?,\n}",
         methods = "export type HoldButton = Moveable & {\n    locked: boolean,\n    SetLocked: (self: HoldButton, locked: boolean, reason: string?) -> (),\n    -- Shared Lock/Unlock/IsLocked naming, aliased into SetLocked - see lockable.luau.\n    Lock: (self: HoldButton, reason: string?) -> (),\n    Unlock: (self: HoldButton) -> (),\n    IsLocked: (self: HoldButton) -> boolean,\n}",
         props = { name = "HoldButton" },
     },
     {
         name = "CreateCollapsible",
         code = 'local control = tab:CreateCollapsible({name = "Collapsible"})',
-        properties = "export type CollapsibleProps = {\n    name: string?,\n    icon: (string | number)?,\n    expanded: boolean?, -- start open (default false)\n    flag: string?, -- config key for open/closed; derived from the name when omitted\n    forgetState: boolean?, -- don't persist open/closed\n}",
-        methods = "export type Collapsible = Moveable & {\n    expanded: boolean,\n    Toggle: (self: Collapsible) -> (),\n    SetExpanded: (self: Collapsible, expanded: boolean) -> (),\n    Set: (self: Collapsible, expanded: boolean, skipAnimation: boolean?) -> (),\n    Get: (self: Collapsible) -> boolean,\n    CreateButton: (self: Collapsible, props: ButtonProps) -> Button,\n    CreateFlipButton: (self: Collapsible, props: FlipButtonProps) -> FlipButton,\n    CreateCopyButton: (self: Collapsible, props: CopyButtonProps) -> CopyButton,\n    CreateRippleButton: (self: Collapsible, props: RippleButtonProps) -> RippleButton,\n    CreateToggle: (self: Collapsible, props: ToggleProps) -> Toggle,\n    CreateSwitch: (self: Collapsible, props: ToggleProps) -> Toggle,\n    CreateCheckbox: (self: Collapsible, props: CheckboxProps) -> Checkbox,\n    CreateSlider: (self: Collapsible, props: SliderProps) -> Slider,\n    CreateDropdown: (self: Collapsible, props: DropdownProps) -> Dropdown,\n    CreatePlayerDropdown: (self: Collapsible, props: PlayerDropdownProps) -> PlayerDropdown,\n    CreateReorderList: (self: Collapsible, props: ReorderListProps) -> ReorderList,\n    CreateItemGrid: (self: Collapsible, props: ItemGridProps) -> ItemGrid,\n    CreateListPicker: (self: Collapsible, props: ListPickerProps) -> ListPicker,\n    CreateTabbox: (self: Collapsible, props: TabboxProps) -> Tabbox,\n    CreatePanel: (self: Collapsible, props: PanelProps) -> Panel,\n    CreateInput: (self: Collapsible, props: InputProps) -> Input,\n    CreateKeybind: (self: Collapsible, props: KeybindProps) -> Keybind,\n    CreateColorPicker: (self: Collapsible, props: ColorPickerProps) -> ColorPicker,\n    CreateGradientPicker: (self: Collapsible, props: GradientPickerProps?) -> GradientPicker,\n    CreateStat: (self: Collapsible, props: StatProps) -> Stat,\n    CreateStatusCard: (self: Collapsible, props: StatusCardProps) -> StatusCard,\n    CreateSection: (self: Collapsible, props: SectionProps) -> Section,\n    CreateLabel: (self: Collapsible, props: LabelProps?) -> Label,\n    CreateParagraph: (self: Collapsible, props: ParagraphProps?) -> Paragraph,\n    CreateRichText: (self: Collapsible, props: RichTextProps?) -> RichText,\n    CreateDivider: (self: Collapsible, props: DividerProps?) -> Divider,\n    CreateProgressBar: (self: Collapsible, props: ProgressBarProps) -> ProgressBar,\n    CreateConsole: (self: Collapsible, props: ConsoleProps) -> Console,\n    CreateChart: (self: Collapsible, props: ChartProps) -> Chart,\n    CreateStackedChart: (self: Collapsible, props: StackedChartProps) -> StackedChart,\n    CreateTarget: (self: Collapsible, props: TargetProps) -> Target,\n    CreateItemPicker: (self: Collapsible, props: ItemPickerProps) -> ItemPicker,\n    CreateItemDetails: (self: Collapsible, props: ItemDetailsProps?) -> ItemDetails,\n    CreateDashboard: (self: Collapsible, props: DashboardProps?) -> Dashboard,\n    CreateESPPreview: (self: Collapsible, props: ESPPreviewProps?) -> ESPPreview,\n    CreateSkinPreview: (self: Collapsible, props: SkinPreviewProps?) -> SkinPreview,\n    CreateColorSwatch: (self: Collapsible, props: ColorSwatchProps) -> ColorSwatch,\n    CreateCountdown: (self: Collapsible, props: CountdownProps) -> Countdown,\n    CreateFAQ: (self: Collapsible, props: FAQProps) -> FAQ,\n    CreateTable: (self: Collapsible, props: TableProps) -> Table,\n    CreateStepper: (self: Collapsible, props: StepperProps) -> Stepper,\n    CreateScrollHint: (self: Collapsible, props: ScrollHintProps?) -> ScrollHint,\n    CreateSegmentedPicker: (self: Collapsible, props: SegmentedPickerProps?) -> SegmentedPicker,\n    CreateShimmerLabel: (self: Collapsible, props: ShimmerLabelProps?) -> ShimmerLabel,\n    CreateGroup: (self: Collapsible, props: GroupProps?) -> Group,\n    CreateHoldButton: (self: Collapsible, props: HoldButtonProps?) -> HoldButton,\n    CreateCollapsible: (self: Collapsible, props: CollapsibleProps?) -> Collapsible,\n    CreateChangelog: (self: Collapsible, props: ChangelogProps?) -> Changelog,\n    CreateSpacer: (self: Collapsible, props: SpacerProps?) -> Spacer,\n}",
+        properties = "export type CollapsibleProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    name: string?,\n    icon: (string | number)?,\n    expanded: boolean?, -- start open (default false)\n    flag: string?, -- config key for open/closed; derived from the name when omitted\n    forgetState: boolean?, -- don't persist open/closed\n}",
+        methods = "export type Collapsible = Moveable & {\n    expanded: boolean,\n    Toggle: (self: Collapsible) -> (),\n    SetExpanded: (self: Collapsible, expanded: boolean) -> (),\n    Set: (self: Collapsible, expanded: boolean, skipAnimation: boolean?) -> (),\n    Get: (self: Collapsible) -> boolean,\n    CreateButton: (self: Collapsible, props: ButtonProps) -> Button,\n    CreateFlipButton: (self: Collapsible, props: FlipButtonProps) -> FlipButton,\n    CreateCopyButton: (self: Collapsible, props: CopyButtonProps) -> CopyButton,\n    CreateRippleButton: (self: Collapsible, props: RippleButtonProps) -> RippleButton,\n    CreateToggle: (self: Collapsible, props: ToggleProps) -> Toggle,\n    CreateSwitch: (self: Collapsible, props: ToggleProps) -> Toggle,\n    CreateCheckbox: (self: Collapsible, props: CheckboxProps) -> Checkbox,\n    CreateSlider: (self: Collapsible, props: SliderProps) -> Slider,\n    CreateDropdown: (self: Collapsible, props: DropdownProps) -> Dropdown,\n    CreatePlayerDropdown: (self: Collapsible, props: PlayerDropdownProps) -> PlayerDropdown,\n    CreateReorderList: (self: Collapsible, props: ReorderListProps) -> ReorderList,\n    CreateItemGrid: (self: Collapsible, props: ItemGridProps) -> ItemGrid,\n    CreateListPicker: (self: Collapsible, props: ListPickerProps) -> ListPicker,\n    CreateTabbox: (self: Collapsible, props: TabboxProps) -> Tabbox,\n    CreatePanel: (self: Collapsible, props: PanelProps) -> Panel,\n    CreateInput: (self: Collapsible, props: InputProps) -> Input,\n    CreateKeybind: (self: Collapsible, props: KeybindProps) -> Keybind,\n    CreateColorPicker: (self: Collapsible, props: ColorPickerProps) -> ColorPicker,\n    CreateGradientPicker: (self: Collapsible, props: GradientPickerProps?) -> GradientPicker,\n    CreateStat: (self: Collapsible, props: StatProps) -> Stat,\n    CreateStatusCard: (self: Collapsible, props: StatusCardProps) -> StatusCard,\n    CreateSection: (self: Collapsible, props: SectionProps) -> Section,\n    CreateLabel: (self: Collapsible, props: LabelProps?) -> Label,\n    CreateParagraph: (self: Collapsible, props: ParagraphProps?) -> Paragraph,\n    CreateRichText: (self: Collapsible, props: RichTextProps?) -> RichText,\n    CreateInfoPanel: (self: Collapsible, props: InfoPanelProps?) -> InfoPanel,\n    CreateDivider: (self: Collapsible, props: DividerProps?) -> Divider,\n    CreateProgressBar: (self: Collapsible, props: ProgressBarProps) -> ProgressBar,\n    CreateConsole: (self: Collapsible, props: ConsoleProps) -> Console,\n    CreateChart: (self: Collapsible, props: ChartProps) -> Chart,\n    CreateStackedChart: (self: Collapsible, props: StackedChartProps) -> StackedChart,\n    CreateTarget: (self: Collapsible, props: TargetProps) -> Target,\n    CreateItemPicker: (self: Collapsible, props: ItemPickerProps) -> ItemPicker,\n    CreateItemDetails: (self: Collapsible, props: ItemDetailsProps?) -> ItemDetails,\n    CreateDashboard: (self: Collapsible, props: DashboardProps?) -> Dashboard,\n    CreateESPPreview: (self: Collapsible, props: ESPPreviewProps?) -> ESPPreview,\n    CreateSkinPreview: (self: Collapsible, props: SkinPreviewProps?) -> SkinPreview,\n    CreateColorSwatch: (self: Collapsible, props: ColorSwatchProps) -> ColorSwatch,\n    CreateCountdown: (self: Collapsible, props: CountdownProps) -> Countdown,\n    CreateFAQ: (self: Collapsible, props: FAQProps) -> FAQ,\n    CreateTable: (self: Collapsible, props: TableProps) -> Table,\n    CreateStepper: (self: Collapsible, props: StepperProps) -> Stepper,\n    CreateScrollHint: (self: Collapsible, props: ScrollHintProps?) -> ScrollHint,\n    CreateSegmentedPicker: (self: Collapsible, props: SegmentedPickerProps?) -> SegmentedPicker,\n    CreateShimmerLabel: (self: Collapsible, props: ShimmerLabelProps?) -> ShimmerLabel,\n    CreateGroup: (self: Collapsible, props: GroupProps?) -> Group,\n    -- a row of columns in one call; the columns are in row.columns\n    CreateColumns: (self: Collapsible, props: GroupProps?) -> Group,\n    CreateHoldButton: (self: Collapsible, props: HoldButtonProps?) -> HoldButton,\n    CreateCollapsible: (self: Collapsible, props: CollapsibleProps?) -> Collapsible,\n    CreateChangelog: (self: Collapsible, props: ChangelogProps?) -> Changelog,\n    CreateSpacer: (self: Collapsible, props: SpacerProps?) -> Spacer,\n}",
         props = { name = "Collapsible" },
     },
     {
         name = "CreateChangelog",
         code = 'local control = tab:CreateChangelog({name = "Changelog"})',
-        properties = 'export type ChangelogProps = {\n    name: string?, -- card title (default "Update Log")\n    version: string?,\n    date: string?,\n    entries: { ChangelogEntry }?,\n}',
+        properties = 'export type ChangelogProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    name: string?, -- card title (default "Update Log")\n    version: string?,\n    date: string?,\n    entries: { ChangelogEntry }?,\n}',
         methods = "export type Changelog = Moveable & {}",
         props = { name = "Changelog" },
     },
     {
         name = "CreateSubTab",
         code = 'local control = tab:CreateSubTab({name = "SubTab"})',
-        properties = "export type SubTabProps = {\n    name: string?,\n    icon: (string | number)?,\n}",
+        properties = "export type SubTabProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    name: string?,\n    icon: (string | number)?,\n}",
         methods = "export type SubTab = Group & {\n    Select: (self: SubTab) -> (),\n}",
         props = { name = "SubTab" },
     },
     {
         name = "CreateSpacer",
         code = 'local control = tab:CreateSpacer({name = "Spacer"})',
-        properties = "export type SpacerProps = {\n    height: number?, -- pixel gap (default 12)\n}",
+        properties = "export type SpacerProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    height: number?, -- pixel gap (default 12)\n}",
         methods = "export type Spacer = Moveable & {\n    height: number,\n    SetHeight: (self: Spacer, height: number, animate: boolean?) -> (),\n}",
         props = { name = "Spacer" },
     },
@@ -58566,6 +61085,7 @@ function elementLifecycle.teardown(window, elements)
             element._disconnectThemeHook = nil
         end
         if element.__type == "ItemGrid" then
+            element:_releaseAllPreviews()
             element:_setPageScrollPaused(false)
             element:_clearSkeleton()
             for _, cell in element._cellPool or element.cells or {} do
@@ -60163,27 +62683,90 @@ local function fetchPack(pack: string): any
     return nil
 end
 
+-- Lucide renamed a large batch of icons (shape first: "arrow-up-circle" became "circle-arrow-up",
+-- "line-chart" became "chart-line"), and a hub written against the old names got an empty image
+-- with nothing to say why. Explicit renames first, then the two generic "<x>-circle"/"<x>-square"
+-- flips. Every explicit target below was checked against the pinned lucide snapshot; a miss
+-- after aliasing still reports the name the caller actually wrote.
+icons.aliases = {
+    lucide = {
+        ["alert-circle"] = "circle-alert",
+        ["alert-octagon"] = "octagon-alert",
+        ["alert-triangle"] = "triangle-alert",
+        ["area-chart"] = "chart-area",
+        ["bar-chart"] = "chart-no-axes-column",
+        ["bar-chart-3"] = "chart-column",
+        ["bar-chart-4"] = "chart-column-increasing",
+        ["bar-chart-big"] = "chart-column-big",
+        ["bar-chart-horizontal"] = "chart-bar",
+        ["candlestick-chart"] = "chart-candlestick",
+        ["check-circle"] = "circle-check-big",
+        ["check-circle-2"] = "circle-check",
+        ["check-square"] = "square-check-big",
+        ["check-square-2"] = "square-check",
+        ["edit"] = "square-pen",
+        ["edit-2"] = "pen",
+        ["edit-3"] = "pen-line",
+        ["gantt-chart"] = "chart-gantt",
+        ["gauge-circle"] = "circle-gauge",
+        ["grid"] = "grid-3x3",
+        ["help-circle"] = "circle-question-mark",
+        ["home"] = "house",
+        ["line-chart"] = "chart-line",
+        ["loader-2"] = "loader-circle",
+        ["more-horizontal"] = "ellipsis",
+        ["more-vertical"] = "ellipsis-vertical",
+        ["pie-chart"] = "chart-pie",
+        ["scatter-chart"] = "chart-scatter",
+        ["sliders"] = "sliders-vertical",
+        ["unlock"] = "lock-open",
+        ["user-circle-2"] = "circle-user-round",
+        ["wand-2"] = "wand-sparkles",
+        ["x-octagon"] = "octagon-x",
+    },
+}
+
+-- Candidate names to try after `name` itself misses, in order.
+function icons.candidates(name: string, pack: string): { string }
+    local list = {}
+    local explicit = icons.aliases[pack] and icons.aliases[pack][name]
+    if explicit then
+        table.insert(list, explicit)
+    end
+    if pack == "lucide" then
+        for _, shape in { "circle", "square" } do
+            local stem = string.match(name, "^(.+)%-" .. shape .. "$")
+            if stem then
+                table.insert(list, shape .. "-" .. stem)
+            end
+        end
+    end
+    return list
+end
+
 -- Looks up one icon, normalized to the same shape regardless of which on-disk format its pack
 -- uses. Returns nil if the pack name is unknown, its fetch failed, or the icon isn't in it -
 -- callers should have a plain fallback ready (a built-in rbxassetid, or draw one from Frames)
 -- rather than assume this always succeeds, since it depends on a third-party repo staying up.
-function icons.find(name: string, pack: string?): IconEntry?
+-- The second return says why a lookup missed ("unknown-pack", "pack-unavailable", "missing"),
+-- so a warning can tell a typo apart from a pack that simply failed to download.
+function icons.find(name: string, pack: string?): (IconEntry?, string?)
     -- a fresh local, not a reassigned parameter: Luau keeps the declared `string?` on the
     -- parameter however it is written to, so fetchPack still saw an optional
     local packName = pack or "lucide"
     if not icons.packNames[packName] then
-        return nil
+        return nil, "unknown-pack"
     end
 
     local data = fetchPack(packName)
     if not data then
-        return nil
+        return nil, "pack-unavailable"
     end
 
     if data.Icons then
         local entry = data.Icons[name]
         if not entry or not entry.Image then
-            return nil
+            return nil, "missing"
         end
         -- entry.Image is an index into data.Spritesheets (e.g. 4), not a usable rbxassetid on
         -- its own - a spritesheet icon pack packs many icons' rects onto a handful of shared
@@ -60206,7 +62789,15 @@ function icons.find(name: string, pack: string?): IconEntry?
 
     local raw = data[name]
     if typeof(raw) ~= "string" then
-        return nil
+        for _, candidate in icons.candidates(name, packName) do
+            raw = data[candidate]
+            if typeof(raw) == "string" then
+                break
+            end
+        end
+    end
+    if typeof(raw) ~= "string" then
+        return nil, "missing"
     end
     return { Image = raw }
 end
@@ -60421,7 +63012,7 @@ function image.resolve(value: unknown): string
             if not icons.packNames[packName] then
                 warnUnresolvedIcon(value, ("unknown icon pack '%s'"):format(packName))
             else
-                local found = icons.find(iconName, packName)
+                local found, missReason = icons.find(iconName, packName)
                 if found and not found.ImageRectSize then
                     return found.Image
                 end
@@ -60431,6 +63022,17 @@ function image.resolve(value: unknown): string
                         value,
                         ("'%s' is a spritesheet pack; use icons.apply() rather than an icon string"):format(packName)
                     )
+                elseif missReason == "pack-unavailable" then
+                    -- once per pack, not per icon: a failed download misses every name in it
+                    if not warnedIcons["@pack:" .. packName] then
+                        warnedIcons["@pack:" .. packName] = true
+                        log.warn(
+                            ("Rayfield: the '%s' icon pack could not be downloaded; '%s' shows blank"):format(
+                                packName,
+                                value
+                            )
+                        )
+                    end
                 else
                     warnUnresolvedIcon(value, ("no icon named '%s' in '%s'"):format(iconName, packName))
                 end
@@ -61390,6 +63992,71 @@ end
 return network
 ]=====]
 
+sources["utility/numberFormat"] = [=====[
+--!strict
+
+-- Copyright (c) 2026 Corridon Capital
+-- This Source Code Form is subject to the terms of the Mozilla Public
+-- License, v. 2.0. If a copy of the MPL was not distributed with this
+-- file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+-- Short numbers for tight spaces (chart axes, status rows): 1250000 -> "1.25M". Three
+-- significant digits, trailing zeros dropped. Past Sx (1e21) it falls back to e-notation rather
+-- than inventing a suffix nobody reads.
+
+local numberFormat = {}
+
+numberFormat.suffixes = { "", "K", "M", "B", "T", "Qd", "Qn", "Sx" }
+
+local function trim(text: string): string
+    if string.find(text, "%.") then
+        text = string.gsub(text, "0+$", "")
+        text = string.gsub(text, "%.$", "")
+    end
+    return text
+end
+
+function numberFormat.compact(value: number): string
+    if type(value) ~= "number" or value ~= value then
+        return tostring(value)
+    end
+    if value == math.huge or value == -math.huge then
+        return if value > 0 then "inf" else "-inf"
+    end
+    local sign = if value < 0 then "-" else ""
+    local magnitude = math.abs(value)
+    if magnitude < 1000 then
+        if magnitude % 1 == 0 then
+            return sign .. tostring(math.floor(magnitude))
+        end
+        local decimals = if magnitude >= 100 then 0 elseif magnitude >= 10 then 1 else 2
+        return sign .. trim(string.format("%." .. decimals .. "f", magnitude))
+    end
+
+    local tier = 1
+    local scaled = magnitude
+    while scaled >= 1000 and tier < #numberFormat.suffixes do
+        scaled /= 1000
+        tier += 1
+    end
+    if scaled >= 1000 then
+        return sign .. trim(string.format("%.2e", magnitude))
+    end
+    local decimals = if scaled >= 100 then 0 elseif scaled >= 10 then 1 else 2
+    local text = string.format("%." .. decimals .. "f", scaled)
+    -- 999.96K rounds to "1000K": that is 1M
+    if tonumber(text) and (tonumber(text) :: number) >= 1000 then
+        if tier < #numberFormat.suffixes then
+            return sign .. "1" .. numberFormat.suffixes[tier + 1]
+        end
+        return sign .. trim(string.format("%.2e", magnitude))
+    end
+    return sign .. trim(text) .. numberFormat.suffixes[tier]
+end
+
+return numberFormat
+]=====]
+
 sources["utility/odometer"] = [=====[
 --!nonstrict
 
@@ -61900,6 +64567,7 @@ persistence.load = config.load
 persistence.applyTo = config.applyTo
 persistence.list = config.list
 persistence.delete = config.delete
+persistence.copyFrom = config.copyFrom
 persistence.encode = config.encode
 persistence.decode = config.decode
 persistence.applyFlags = config.applyFlags
@@ -62291,6 +64959,45 @@ function persistenceConfig.list(window: ConfigWindow): { string }
     return names
 end
 
+-- Copies every saved config from another scope into this window's current one: the way a hub
+-- that turns on scopeByUser/scopeByPlace (or moves customFolder) keeps what players already had.
+-- source is a partial configuration ({ customFolder, scopeByPlace, scopeByUser }); fields it
+-- leaves out read as off/absent, so the default source ({}) is the plain unscoped folder under
+-- this window's own fileName. Copies, never moves, and skips names that already exist here
+-- unless overwrite is set. Returns the names actually copied.
+function persistenceConfig.copyFrom(window: ConfigWindow, source: { [string]: any }?, overwrite: boolean?): { string }
+    local copied: { string } = {}
+    if not filesystem.usable() then
+        return copied
+    end
+    local from: { [string]: any } = source or {}
+    local sourceWindow = {
+        name = window.name,
+        configuration = {
+            fileName = window.configuration.fileName,
+            customFolder = from.customFolder,
+            scopeByPlace = from.scopeByPlace == true,
+            scopeByUser = from.scopeByUser == true,
+        },
+    }
+    local sourceDir = paths.getConfigPath(sourceWindow :: any)
+    local targetDir = persistenceConfig.getPath(window)
+    if sourceDir == targetDir then
+        return copied
+    end
+    for _, name in persistenceConfig.list(sourceWindow :: any) do
+        local _, fromPath = paths.getConfigPath(sourceWindow :: any, name)
+        local _, toPath = persistenceConfig.getPath(window, name)
+        if overwrite or not filesystem.isfile(toPath) then
+            local readOk, contents = pcall(filesystem.readfile, fromPath)
+            if readOk and type(contents) == "string" and (pcall(atomic.write, targetDir, toPath, contents)) then
+                table.insert(copied, name)
+            end
+        end
+    end
+    return copied
+end
+
 function persistenceConfig.delete(window: ConfigWindow, name: unknown): boolean
     if type(name) ~= "string" or name == "" then
         return false
@@ -62328,6 +65035,7 @@ type ConfigWindow = {
         fileName: string?,
         customFolder: string?,
         scopeByPlace: boolean?,
+        scopeByUser: boolean?,
     },
     name: string,
 }
@@ -62342,6 +65050,19 @@ local function placeFolderName(): string
     return "Studio_" .. tostring(game.GameId)
 end
 
+-- The local account's UserId. Studio test players read negative ids, which are still distinct
+-- per test player, so only a missing player (or a 0) falls back to a fixed folder name.
+local function userFolderName(): string
+    local player = variables.localPlayer
+    local id = player and (player :: any).UserId
+    if type(id) == "number" and id ~= 0 then
+        return tostring(id)
+    end
+    return "NoUser"
+end
+
+paths.userFolderName = userFolderName
+
 function paths.getConfigPath(window: ConfigWindow, name: unknown?): (string, string)
     local dir = variables.fileSystemManager:getPath("Configurations")
     if window.configuration.customFolder then
@@ -62354,6 +65075,12 @@ function paths.getConfigPath(window: ConfigWindow, name: unknown?): (string, str
     -- would silently orphan whatever was already saved at the old, unscoped path.
     if window.configuration.scopeByPlace then
         dir = path.join(dir, path.sanitizeFolder(placeFolderName()))
+    end
+    -- scopeByUser: one more folder per Roblox account (after the place folder when both are on),
+    -- so two accounts on the same machine never share or overwrite each other's configs. Opt-in
+    -- for the same reason as scopeByPlace; Window:CopyConfigsFrom carries the old files over.
+    if window.configuration.scopeByUser then
+        dir = path.join(dir, path.sanitizeFolder(userFolderName()))
     end
     local base = name or window.configuration.fileName or window.name
     local safe = path.sanitizeFile(base)
@@ -62840,6 +65567,96 @@ function chrome.field(window, owner, parent, caption)
 end
 
 return chrome
+]=====]
+
+sources["utility/quietTweens"] = [=====[
+--!nonstrict
+
+-- Copyright (c) 2026 Corridon Capital
+-- This Source Code Form is subject to the terms of the Mozilla Public
+-- License, v. 2.0. If a copy of the MPL was not distributed with this
+-- file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+-- Hidden content should not animate. Inactive tab pages are already taken out of layout (their
+-- children are culled to Visible = false, see Window:_finishPageTransition), but a Set/Refresh
+-- on an element there still started full-length tweens nobody could see. With the window option
+-- quietHiddenTabs on, a tween created on an instance that is not currently visible gets a zero
+-- duration instead: the end state lands at once, the Tween object (Completed, Cancel,
+-- PlaybackState) behaves exactly as before, and callbacks and values are untouched.
+--
+-- Opt-in per window: only instances under a registered ScreenGui are ever affected.
+
+local quietTweens = {}
+
+-- ScreenGui -> that window's culled-children set (instance -> page), both weak
+local enabledGuis = setmetatable({}, { __mode = "k" })
+local instantInfo = TweenInfo.new(0)
+local installed = false
+
+function quietTweens.enable(screenGui: Instance, culledChildren: { [Instance]: any }?)
+    enabledGuis[screenGui] = culledChildren or {}
+end
+
+function quietTweens.disable(screenGui: Instance)
+    enabledGuis[screenGui] = nil
+end
+
+-- True when `instance` sits under an opted-in ScreenGui and something on its path to it is not
+-- shown: an ancestor GuiObject with Visible = false, a disabled ScreenGui, or the instance
+-- itself being a culled page child.
+function quietTweens.isHidden(instance: any): boolean
+    if next(enabledGuis) == nil or instance == nil then
+        return false
+    end
+    local hidden = false
+    local node = instance.Parent
+    local depth = 0
+    while node and depth < 64 do
+        local culled = enabledGuis[node]
+        if culled then
+            return hidden or culled[instance] ~= nil or node.Enabled == false
+        end
+        if node:IsA("GuiObject") and node.Visible == false then
+            hidden = true
+        end
+        node = node.Parent
+        depth += 1
+    end
+    return false
+end
+
+-- Wraps a TweenService so Create honours isHidden. Everything else passes straight through.
+function quietTweens.wrap(service: any): any
+    local proxy = {}
+    function proxy.Create(_, instance, info, properties)
+        if quietTweens.isHidden(instance) then
+            info = instantInfo
+        end
+        return service:Create(instance, info, properties)
+    end
+    return setmetatable(proxy, {
+        __index = function(_, key)
+            local member = service[key]
+            if type(member) == "function" then
+                return function(_, ...)
+                    return member(service, ...)
+                end
+            end
+            return member
+        end,
+    })
+end
+
+-- Swap the shared tweenService reference once; every component reads it at call time.
+function quietTweens.install(variables: any)
+    if installed then
+        return
+    end
+    installed = true
+    variables.tweenService = quietTweens.wrap(variables.tweenService)
+end
+
+return quietTweens
 ]=====]
 
 sources["utility/richtext"] = [=====[
