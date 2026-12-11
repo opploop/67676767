@@ -1831,7 +1831,8 @@ function Chart:_redraw(animate: boolean?)
                     local t = piece / pieces
                     table.insert(vx, catmull(x0, x1, x2, x3, t))
                     -- the curve can overshoot between two points; never past the plot's own edges
-                    table.insert(vy, math.clamp(catmull(y0, y1, y2, y3, t), 2, height - 2))
+                    -- (a plot shorter than 4px mid-animation still gets a valid range)
+                    table.insert(vy, math.clamp(catmull(y0, y1, y2, y3, t), 2, math.max(height - 2, 2)))
                 end
             end
             table.insert(vx, xs[count])
@@ -5895,6 +5896,10 @@ local stepInfo = TweenInfo.new(1, Enum.EasingStyle.Linear)
 
 -- 125 -> "02:05", 3725 -> "1:02:05"
 local function clockText(seconds: number): string
+    -- %d throws on NaN and infinity ("no integer representation"), so a bad duration reads 00:00
+    if seconds ~= seconds or seconds == math.huge or seconds == -math.huge then
+        seconds = 0
+    end
     seconds = math.max(math.ceil(seconds), 0)
     local hours = math.floor(seconds / 3600)
     local minutes = math.floor((seconds % 3600) / 60)
@@ -14681,7 +14686,10 @@ function GradientPicker:_moveStop(stop, time)
     elseif index == #sorted then
         stop.time = 1
     else
-        stop.time = math.clamp(time, sorted[index - 1].time + 0.001, sorted[index + 1].time - 0.001)
+        -- neighbours 0.002 or less apart leave no room between them: stay on the lower one
+        -- rather than throw on an inverted range
+        local low = sorted[index - 1].time + 0.001
+        stop.time = math.clamp(time, low, math.max(low, sorted[index + 1].time - 0.001))
     end
     self.value = buildSequence(self.stops)
 end
@@ -16982,6 +16990,24 @@ function Inbox:Close()
     variables.tweenService:Create(self.action.iconLabel, hoverInfo, { ImageTransparency = 0.6 }):Play()
 end
 
+-- The window's own size in its unscaled offsets (UIScale and Mobile Scale divided back out).
+function Inbox:_mainSize(): Vector2
+    local main = self.window.main
+    local scale = if main.Size.X.Offset > 0 then main.AbsoluteSize.X / main.Size.X.Offset else 1
+    scale = if scale > 0 then scale else 1
+    return main.AbsoluteSize / scale
+end
+
+-- 340px, or what a narrow window has room for: a phone window can be narrower than the panel,
+-- and the panel then has to shrink rather than hang off the window's left edge.
+function Inbox:_panelWidth(): number
+    local mainWidth = self:_mainSize().X
+    if mainWidth <= 0 then
+        return panelWidth
+    end
+    return math.max(200, math.min(panelWidth, mainWidth - 16))
+end
+
 -- Under the bell, its right edge a little past the bell's, kept inside the window.
 function Inbox:_place()
     local window, panel = self.window, self.panel
@@ -16992,8 +17018,12 @@ function Inbox:_place()
     local bellAt = (bell.AbsolutePosition - main.AbsolutePosition) / scale
     local bellSize = bell.AbsoluteSize / scale
     local mainWidth = main.AbsoluteSize.X / scale
-    local right = math.clamp(bellAt.X + bellSize.X + 60, panelWidth + 8, mainWidth - 8)
+    local width = self:_panelWidth()
+    -- the upper bound never below the lower: a window narrower than the panel used to throw
+    -- here ("max must be greater than or equal to min") the moment the bell was tapped
+    local right = math.clamp(bellAt.X + bellSize.X + 60, width + 8, math.max(width + 8, mainWidth - 8))
     panel.Position = UDim2.fromOffset(right, bellAt.Y + bellSize.Y + 8)
+    panel.Size = UDim2.fromOffset(width, panel.Size.Y.Offset)
 end
 
 function Inbox:_ensurePanel()
@@ -17210,9 +17240,15 @@ function Inbox:_fit()
     end
     local size = self.listLayout.AbsoluteContentSize
     local content = (if typeof(size) == "Vector2" then size.Y else 0) + pad
-    local listHeight = math.clamp(content, 96, panelMaxList)
+    -- as tall as the list, but never past the window's bottom on a short landscape phone
+    local mainHeight = self:_mainSize().Y
+    local ceiling = panelMaxList
+    if mainHeight > 0 then
+        ceiling = math.max(96, math.min(panelMaxList, mainHeight - headerHeight - chipsHeight - 70))
+    end
+    local listHeight = math.clamp(content, 96, ceiling)
     self.list.Size = UDim2.new(1, -pad * 2 + 6, 0, listHeight)
-    self.panel.Size = UDim2.fromOffset(panelWidth, headerHeight + chipsHeight + listHeight)
+    self.panel.Size = UDim2.fromOffset(self:_panelWidth(), headerHeight + chipsHeight + listHeight)
 end
 
 function Inbox:_visible(): { any }
@@ -28660,9 +28696,9 @@ function ProgressBar.new(tab, properties)
         suffix = properties.suffix or properties.Suffix or "",
     }, ProgressBar)
 
-    if self.max <= 0 then
-        self.max = 100
-    end
+    -- a string, NaN, infinite or non-positive max falls back: clamp(value, 0, max) needs a real one
+    local max = tonumber(self.max)
+    self.max = if max and max == max and max > 0 and max < math.huge then max else 100
 
     local declared = functions.readValue(properties, { "value", "Value" })
     local initialValue = if declared ~= nil then declared else 0
@@ -41341,7 +41377,8 @@ function Toast:_measure()
         else 0
 
     local left = if self.iconLabel then self._leftPad + self._iconSize + iconGap else self._leftPad
-    local width = math.clamp(left + textWidth + actionWidth + self._rightPad, self._minWidth, MAX_WIDTH)
+    local width =
+        math.clamp(left + textWidth + actionWidth + self._rightPad, math.min(self._minWidth, MAX_WIDTH), MAX_WIDTH)
 
     local textHeight = if self.subtitleLabel then 16 + 1 + 14 else 16
     local height = math.max(textHeight, if self.iconLabel then self._iconSize else 0) + 18
