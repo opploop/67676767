@@ -62661,13 +62661,14 @@ sources["utility/icons"] = [=====[
 --   flat:        { [iconName] = "rbxassetid://..." }                      (lucide, solar, sfsymbols, gravity)
 --   spritesheet: { Icons = { [iconName] = { Image, ImageRectSize, ImageRectPosition } }, Spritesheets = {...} }  (geist, craft)
 
+local network = require(script.Parent.network)
+
 local icons = {}
 
 -- Bump this (and re-verify every pack still resolves) to pick up a newer snapshot - never point
 -- this at a branch name instead, or every future fetch trusts whatever's there at the time
 -- without anyone having actually looked at it first.
 local pinnedCommit = "47b8b275ec886ceb58b074bf491d28be48427779"
-local baseUrl = "https://raw.githubusercontent.com/opploop/97979797/" .. pinnedCommit .. "/"
 
 icons.packNames = {
     lucide = true,
@@ -62702,12 +62703,19 @@ local function fetchPack(pack: string): any
     fetching[pack] = true
     attempted[pack] = (attempted[pack] or 0) + 1
 
-    local ok, result = pcall(function()
-        local code = game:HttpGet(baseUrl .. pack .. "/dist/Icons.lua", true)
-        local fn = loadstring(code)
-        assert(fn, "loadstring failed")
-        return fn()
-    end)
+    -- the mirror only runs when the first host fails (a phone that cannot resolve it, for one)
+    local ok, result = false, nil
+    for _, url in network.githubUrls("opploop", "97979797", pinnedCommit, pack .. "/dist/Icons.lua") do
+        ok, result = pcall(function()
+            local code = game:HttpGet(url, true)
+            local fn = loadstring(code)
+            assert(fn, "loadstring failed")
+            return fn()
+        end)
+        if ok and typeof(result) == "table" then
+            break
+        end
+    end
 
     fetching[pack] = nil
     if ok and typeof(result) == "table" then
@@ -63115,6 +63123,7 @@ sources["utility/imageCache"] = [=====[
 -- file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 local filesystem = require(script.Parent.filesystem)
+local network = require(script.Parent.network)
 local path = require(script.Parent.path)
 local variables = require(script.Parent.variables)
 local constants = require(script.Parent.constants)
@@ -63137,17 +63146,17 @@ local cacheRoot = variables.fileSystemManager:getRootFolder()
 local cacheFolder = variables.fileSystemManager:getAssetsFolder()
 local assetResolver = variables.assetResolver
 
--- raw host, not the /blob/ page: that 302s and executors that dont follow redirects
--- would cache the redirect body instead of the png
-local assetBase = "https://raw.githubusercontent.com/SiriusSoftwareLtd/rayfield-gen2/main/assets/"
 local headshotPx = 48
 local thumbEndpoint =
     "https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds=%d&size=%dx%d&format=Png&isCircular=false"
 
-local manifest: { [number]: string } = {}
+-- raw host (and its jsDelivr mirror), not the /blob/ page: that 302s and executors that dont
+-- follow redirects would cache the redirect body instead of the png
+local manifest: { [number]: { string } } = {}
 for _, id in constants.icons do
     local iconId = id :: number
-    manifest[iconId] = assetBase .. tostring(iconId) .. ".png"
+    manifest[iconId] =
+        network.githubUrls("SiriusSoftwareLtd", "rayfield-gen2", "main", "assets/" .. tostring(iconId) .. ".png")
 end
 local manifestSize = 0
 for _ in manifest do
@@ -63222,7 +63231,9 @@ local function cachedUri(filePath: string): string?
     return if ok and type(uri) == "string" and #uri > 0 then uri else nil
 end
 
-local function cacheFile(filePath: string, url: string, active: (() -> boolean)?): string?
+-- urls are tried in order until one answers with a png: the mirror covers a primary host the
+-- device cannot reach
+local function cacheFile(filePath: string, urls: { string }, active: (() -> boolean)?): string?
     -- no custom assets or no file API means nothing can be cached at all
     if type(getfenv().getcustomasset) ~= "function" or not filesystem.usable() then
         return nil
@@ -63233,11 +63244,23 @@ local function cacheFile(filePath: string, url: string, active: (() -> boolean)?
     end
     pcall(filesystem.ensureFolder, cacheRoot)
     pcall(filesystem.ensureFolder, cacheFolder)
-    local body = assetResolver:getAssetContentFromUrl(url, filePath, true)
-    if active and not active() then
-        return nil
+    local body: string? = nil
+    for _, url in urls do
+        local ok, fetched = pcall(assetResolver.getAssetContentFromUrl, assetResolver, url, filePath, true)
+        if active and not active() then
+            return nil
+        end
+        if
+            ok
+            and type(fetched) == "string"
+            and #fetched <= 8 * 1024 * 1024
+            and string.sub(fetched, 1, 8) == pngMagic
+        then
+            body = fetched
+            break
+        end
     end
-    if not body or #body > 8 * 1024 * 1024 or string.sub(body, 1, 8) ~= pngMagic then
+    if not body then
         return nil
     end
     if not pcall(filesystem.writefile, filePath, body) then
@@ -63301,7 +63324,7 @@ local function fetchAvatar(userId: number, active: (() -> boolean)?): string?
         return nil
     end
 
-    return cacheFile(avatarPath(userId), cdnUrl, active)
+    return cacheFile(avatarPath(userId), { cdnUrl }, active)
 end
 
 -- onSettled(failed) fires once every background download has finished, with the count that never
@@ -63328,14 +63351,14 @@ function imageCache.preload(onSettled: PreloadCallback?): (boolean, number)
     preloadMissing = 0
     local rewrites = imageCache.rewrites
     table.clear(rewrites)
-    local missing: { { id: number, url: string, filePath: string } } = {}
-    for id, url in manifest do
+    local missing: { { id: number, urls: { string }, filePath: string } } = {}
+    for id, urls in manifest do
         local filePath = path.join(cacheFolder, tostring(id) .. ".png")
         local uri = cachedUri(filePath)
         if uri then
             rewrites[id] = uri
         else
-            table.insert(missing, { id = id, url = url, filePath = filePath })
+            table.insert(missing, { id = id, urls = urls, filePath = filePath })
         end
     end
     local remaining = #missing
@@ -63370,7 +63393,7 @@ function imageCache.preload(onSettled: PreloadCallback?): (boolean, number)
         end
         enqueue(function(active: () -> boolean)
             -- Protect completion accounting from filesystem and provider exceptions too.
-            local ok, uri = pcall(cacheFile, entry.filePath, entry.url, active)
+            local ok, uri = pcall(cacheFile, entry.filePath, entry.urls, active)
             if active() and ok and uri then
                 rewrites[entry.id] = uri
                 if imageCache.onCached then
@@ -63998,6 +64021,17 @@ function network.httpGetFallback(options: any): any
         return { Success = false, StatusCode = 0, Body = "", Headers = {} }
     end
     return { Success = true, StatusCode = 200, Body = body, Headers = {} }
+end
+
+-- The URLs to try, in order, for one file of a public GitHub repository. raw.githubusercontent.com
+-- comes first, but some phones cannot resolve it at all: Delta on Android failed with
+-- "HttpError: DnsResolve" there. jsDelivr serves the same file from the same commit under another
+-- domain, so a failed lookup costs one extra request instead of every icon and image.
+function network.githubUrls(owner: string, repo: string, ref: string, filePath: string): { string }
+    return {
+        `https://raw.githubusercontent.com/{owner}/{repo}/{ref}/{filePath}`,
+        `https://cdn.jsdelivr.net/gh/{owner}/{repo}@{ref}/{filePath}`,
+    }
 end
 
 -- accepts the environment table from getfenv()
