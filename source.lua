@@ -62713,6 +62713,7 @@ local function fetchPack(pack: string): any
             return fn()
         end)
         if ok and typeof(result) == "table" then
+            network.noteGithubAnswer(url)
             break
         end
     end
@@ -63150,13 +63151,17 @@ local headshotPx = 48
 local thumbEndpoint =
     "https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds=%d&size=%dx%d&format=Png&isCircular=false"
 
--- raw host (and its jsDelivr mirror), not the /blob/ page: that 302s and executors that dont
--- follow redirects would cache the redirect body instead of the png
-local manifest: { [number]: { string } } = {}
+-- each id's file in the repo; the hosts (raw, then its jsDelivr mirror - not the /blob/ page: that
+-- 302s and executors that dont follow redirects would cache the redirect body instead of the png)
+-- are picked when the download starts, so a raw host found dead meanwhile is skipped
+local manifest: { [number]: string } = {}
 for _, id in constants.icons do
     local iconId = id :: number
-    manifest[iconId] =
-        network.githubUrls("SiriusSoftwareLtd", "rayfield-gen2", "main", "assets/" .. tostring(iconId) .. ".png")
+    manifest[iconId] = "assets/" .. tostring(iconId) .. ".png"
+end
+
+local function assetUrls(filePath: string): { string }
+    return network.githubUrls("SiriusSoftwareLtd", "rayfield-gen2", "main", filePath)
 end
 local manifestSize = 0
 for _ in manifest do
@@ -63257,6 +63262,7 @@ local function cacheFile(filePath: string, urls: { string }, active: (() -> bool
             and string.sub(fetched, 1, 8) == pngMagic
         then
             body = fetched
+            network.noteGithubAnswer(url)
             break
         end
     end
@@ -63351,14 +63357,14 @@ function imageCache.preload(onSettled: PreloadCallback?): (boolean, number)
     preloadMissing = 0
     local rewrites = imageCache.rewrites
     table.clear(rewrites)
-    local missing: { { id: number, urls: { string }, filePath: string } } = {}
-    for id, urls in manifest do
+    local missing: { { id: number, asset: string, filePath: string } } = {}
+    for id, asset in manifest do
         local filePath = path.join(cacheFolder, tostring(id) .. ".png")
         local uri = cachedUri(filePath)
         if uri then
             rewrites[id] = uri
         else
-            table.insert(missing, { id = id, urls = urls, filePath = filePath })
+            table.insert(missing, { id = id, asset = asset, filePath = filePath })
         end
     end
     local remaining = #missing
@@ -63393,7 +63399,7 @@ function imageCache.preload(onSettled: PreloadCallback?): (boolean, number)
         end
         enqueue(function(active: () -> boolean)
             -- Protect completion accounting from filesystem and provider exceptions too.
-            local ok, uri = pcall(cacheFile, entry.filePath, entry.urls, active)
+            local ok, uri = pcall(cacheFile, entry.filePath, assetUrls(entry.asset), active)
             if active() and ok and uri then
                 rewrites[entry.id] = uri
                 if imageCache.onCached then
@@ -64023,15 +64029,51 @@ function network.httpGetFallback(options: any): any
     return { Success = true, StatusCode = 200, Body = body, Headers = {} }
 end
 
+local rawHost = "https://raw.githubusercontent.com/"
+local mirrorHost = "https://cdn.jsdelivr.net/"
+
+-- Kept in the executor's shared environment (getgenv), so a hub loader that already found the raw
+-- host dead, and a second run in the same game, skip it too. A hub sets it to true before running
+-- the library when it had to load source.lua from jsDelivr.
+network.mirrorFlag = "RayfieldGithubMirrorFirst"
+
+local localShared = {}
+
+local function sharedEnv(): any
+    local ok, env = pcall(function()
+        local getgenv = (getfenv() :: any).getgenv
+        return if type(getgenv) == "function" then getgenv() else nil
+    end)
+    return if ok and type(env) == "table" then env else localShared
+end
+
+function network.mirrorFirst(): boolean
+    return sharedEnv()[network.mirrorFlag] == true
+end
+
+function network.setMirrorFirst(value: boolean)
+    sharedEnv()[network.mirrorFlag] = if value then true else nil
+end
+
 -- The URLs to try, in order, for one file of a public GitHub repository. raw.githubusercontent.com
 -- comes first, but some phones cannot resolve it at all: Delta on Android failed with
 -- "HttpError: DnsResolve" there. jsDelivr serves the same file from the same commit under another
--- domain, so a failed lookup costs one extra request instead of every icon and image.
+-- domain. Once the raw host has failed in this session, jsDelivr goes first (see noteGithubAnswer),
+-- so a dead host costs one failed request, not one per icon pack and image.
 function network.githubUrls(owner: string, repo: string, ref: string, filePath: string): { string }
-    return {
-        `https://raw.githubusercontent.com/{owner}/{repo}/{ref}/{filePath}`,
-        `https://cdn.jsdelivr.net/gh/{owner}/{repo}@{ref}/{filePath}`,
-    }
+    local raw = `{rawHost}{owner}/{repo}/{ref}/{filePath}`
+    local mirror = `{mirrorHost}gh/{owner}/{repo}@{ref}/{filePath}`
+    return if network.mirrorFirst() then { mirror, raw } else { raw, mirror }
+end
+
+-- Call with the URL that answered a githubUrls download: whichever host answered goes first from
+-- then on. Any other URL is ignored.
+function network.noteGithubAnswer(url: string)
+    if string.sub(url, 1, #mirrorHost) == mirrorHost then
+        network.setMirrorFirst(true)
+    elseif string.sub(url, 1, #rawHost) == rawHost then
+        network.setMirrorFirst(false)
+    end
 end
 
 -- accepts the environment table from getfenv()
