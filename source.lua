@@ -62606,13 +62606,42 @@ local filesystem = {}
 
 local isStudio = services.getService("RunService"):IsStudio()
 
--- An executor's own globals live in the running script's environment, not in _G. Read through
--- getfenv() so a missing one reads as nil instead of throwing on an executor that sandboxes
--- unknown global reads, and pcall the read itself for the ones that sandbox getfenv too.
-local env: any = (function()
-    local ok, fenv = pcall(getfenv)
-    return if ok and type(fenv) == "table" then fenv else {}
-end)()
+-- An executor's own globals live in the running script's environment, not in _G. Where exactly
+-- differs per executor and per loader: some keep them only in getgenv(), and `pcall(getfenv)` can
+-- answer the environment of pcall itself (a C function, so Roblox's own globals, with no
+-- writefile) instead of this script's. So look in every place they can be - this module's own
+-- environment read from a Lua closure, then getgenv() - and take each function
+-- from the first place that has it. Every read is pcalled, for executors that sandbox them.
+local function environments(): { any }
+    local found: { any } = {}
+    local function add(read: () -> any)
+        local ok, value = pcall(read)
+        if ok and type(value) == "table" and not table.find(found, value) then
+            table.insert(found, value)
+        end
+    end
+    add(function()
+        return getfenv()
+    end)
+    add(function()
+        return (getfenv() :: any).getgenv()
+    end)
+    return found
+end
+
+local env: any = setmetatable({}, {
+    __index = function(_, name)
+        for _, source in environments() do
+            local ok, value = pcall(function()
+                return source[name]
+            end)
+            if ok and typeof(value) == "function" then
+                return value
+            end
+        end
+        return nil
+    end,
+})
 
 local fileNames = {
     "writefile",
@@ -62895,6 +62924,14 @@ else
     end
     filesystem.missing = resolved.missing
     filesystem.available = resolved.available
+    -- say once why nothing is saved, instead of every save failing without a word
+    if not resolved.available or table.find(resolved.missing, "makefolder") then
+        warn(
+            "Rayfield: this executor exposes no "
+                .. table.concat(resolved.missing, ", ")
+                .. " - configs and settings cannot be saved to disk"
+        )
+    end
 end
 
 -- Whether anything can actually be read from or written to disk.
@@ -62907,8 +62944,15 @@ function filesystem.usable(): boolean
     return filesystem.available == true and typeof(filesystem.isfile) == "function"
 end
 
+-- An isfolder that throws (some mobile executors do, for a path that is not there yet) must not
+-- stop the makefolder that follows: only a clear "yes, it exists" skips it.
+local function folderExists(path: string): boolean
+    local ok, exists = pcall(filesystem.isfolder, path)
+    return ok and exists == true
+end
+
 function filesystem.ensureFolder(path: string)
-    if not filesystem.isfolder(path) then
+    if not folderExists(path) then
         filesystem.makefolder(path)
     end
 end
@@ -62917,7 +62961,7 @@ function filesystem.ensureDir(dir: string)
     local built = ""
     for part in string.gmatch(dir, "[^/]+") do
         built = if built == "" then part else built .. "/" .. part
-        if not filesystem.isfolder(built) then
+        if not folderExists(built) then
             filesystem.makefolder(built)
         end
     end
