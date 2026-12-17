@@ -23352,6 +23352,9 @@ function Keybind.new(tab, properties)
         holdThreshold = properties.holdThreshold or properties.HoldThreshold or 0.2,
 
         recording = false,
+        -- a Toggle this key flips (or holds on, in hold mode); it also joins that toggle's
+        -- KeybindPanel row
+        toggles = properties.toggles or properties.Toggles,
     }, Keybind)
 
     self.value = coerceKey(functions.readValue(properties, { "value", "Value" }))
@@ -23521,10 +23524,25 @@ function Keybind.new(tab, properties)
             if self.hold then
                 self:_beginHold(input)
             else
+                local toggle = self.toggles
+                if toggle and not toggle._removed and not (toggle.IsLocked and toggle:IsLocked()) then
+                    toggle:Set(not toggle.value)
+                end
                 self.window:_runGuarded(self, self.callback, self.value)
             end
         end
     end)
+
+    local toggle = self.toggles
+    if type(toggle) == "table" and toggle.__type == "Toggle" then
+        toggle._linkedKeybind = self
+        if toggle._keybindPanelRow then
+            toggle._keybindPanelRow:SetKeybind(self)
+        end
+    elseif toggle ~= nil then
+        log.warn("Rayfield: Keybind `toggles` needs a Toggle handle; ignored")
+        self.toggles = nil
+    end
 
     self.window:_wireElementHover(self)
     self.window:_wireTooltip(self)
@@ -23569,6 +23587,16 @@ function Keybind:_startRecording()
     -- is a state nothing else on this element produces, so it's unambiguous which box (if any)
     -- is currently listening.
     self:_startRecordPulse()
+    self:_emitState()
+end
+
+-- internal listeners (a KeybindPanel row): the key or the recording state changed
+function Keybind:_emitState()
+    if self._stateListeners then
+        for _, listener in table.clone(self._stateListeners) do
+            task.spawn(listener, self.value, self.recording)
+        end
+    end
 end
 
 -- breathing glow while self.recording holds, same loop shape shimmerlabel.luau's own
@@ -23595,6 +23623,7 @@ end
 -- revert the glow + label and relabel to whatever value we ended up with
 function Keybind:_stopRecording()
     self.recording = false
+    self._clearOnDelete = nil
     -- clear next frame, not now: the key that stops us (a toggle-key clash) is still being
     -- dispatched, and the window's toggle listener may run after us. keep the flag up so it
     -- still bails instead of hiding the window on the same press.
@@ -23612,6 +23641,7 @@ function Keybind:_stopRecording()
     variables.tweenService
         :Create(self.keyLabel, recordInfo, { TextTransparency = self.window.theme.FieldTextTransparency })
         :Play()
+    self:_emitState()
 end
 
 -- capture the next input while recording. Esc cancels, Backspace clears, MB1 is the click
@@ -23623,7 +23653,11 @@ function Keybind:_capture(input)
             self:_stopRecording()
             return
         end
-        if input.KeyCode == Enum.KeyCode.Backspace then
+        -- Delete clears too when the recording was started from a KeybindPanel chip (the
+        -- element itself keeps Delete bindable, as it always was)
+        if
+            input.KeyCode == Enum.KeyCode.Backspace or (input.KeyCode == Enum.KeyCode.Delete and self._clearOnDelete)
+        then
             self:_bind(Enum.KeyCode.Unknown)
             return
         end
@@ -23718,6 +23752,10 @@ function Keybind:_beginHold(input)
             return -- released (or rebound) before it armed
         end
         self._holding = true
+        local toggle = self.toggles
+        if toggle and not toggle._removed and not (toggle.IsLocked and toggle:IsLocked()) then
+            toggle:Set(true)
+        end
         self.window:_runGuarded(self, self.callback, true)
     end)
 
@@ -23745,6 +23783,10 @@ function Keybind:_beginHold(input)
         end
         if self._holding then
             self._holding = false
+            local toggle = self.toggles
+            if toggle and not toggle._removed and not (toggle.IsLocked and toggle:IsLocked()) then
+                toggle:Set(false)
+            end
             self.window:_runGuarded(self, self.callback, false)
         end
     end)
@@ -23781,6 +23823,7 @@ function Keybind:Set(value, skipChanged)
     else
         self.keyLabel.Text = keyName(self.value)
         self:_sizeBox(true)
+        self:_emitState()
     end
 
     if not skipChanged then
@@ -23843,6 +23886,1068 @@ moveable(Keybind)
 lockable(Keybind)
 
 return Keybind
+]=====]
+
+sources["components/keybindpanel"] = [=====[
+--!nonstrict
+
+-- Copyright (c) 2026 Corridon Capital
+-- This Source Code Form is subject to the terms of the Mozilla Public
+-- License, v. 2.0. If a copy of the MPL was not distributed with this
+-- file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+-- A floating list of features: each row shows a Toggle's state and the key a Keybind holds,
+-- flips the Toggle on a click or tap, and rebinds the key in place. The panel never keeps a
+-- copy of either value: a row reads the elements it was given and listens to them (see the
+-- _stateListeners hooks in toggle.luau and keybind.luau), so a change from the window, a key
+-- press or code shows here at once, and a click here goes through the element's own Set.
+--
+--   local panel = Window:CreateKeybindPanel({ name = "Keybinds", position = UDim2.fromOffset(20, 220) })
+--   local row = panel:Add({ id = "aimLock", toggle = aimLockToggle, keybind = aimLockKeybind, group = "Combat" })
+--
+-- Like a HUD it lives in window.screenGui, so it stays up while the window is hidden or
+-- minimised, and its dragged corner is remembered in the library-chrome settings
+-- (hudPositions). The player's own choices (show, filters, compact rows, size, lock, collapsed)
+-- are saved there too, per window, never in the hub's config.
+--
+-- Nothing here runs per frame: RenderStepped is connected only while the header is being dragged,
+-- and the layout is recomputed from events (a row's element changing, the screen resizing).
+
+local KeybindPanel = {}
+KeybindPanel.__index = KeybindPanel
+KeybindPanel.__type = "KeybindPanel"
+
+local Row = {}
+Row.__index = Row
+Row.__type = "KeybindPanelRow"
+
+local utility = script.Parent.Parent.utility
+local variables = require(utility.variables)
+local functions = require(utility.functions)
+local image = require(utility.image)
+local locale = require(utility.locale)
+local log = require(utility.log)
+local hapticEngine = require(utility.HapticEngine)
+local soundEngine = require(utility.sound)
+
+local headerHeight = 34
+local rowHeight = 30
+local compactRowHeight = 24
+local groupHeight = 20
+local minWidth = 200
+local maxWidth = 380
+local maxVisibleRows = 10
+local maxScreenShare = 0.45
+local edgeMargin = 4
+local dragThreshold = 4 -- px a press must travel before it drags, so a tap on the header never moves it
+
+local fadeInfo = TweenInfo.new(0.35, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+local sizeInfo = TweenInfo.new(0.3, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+local stateInfo = TweenInfo.new(0.2, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+local pulseInfo = TweenInfo.new(0.6, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut)
+
+local mouseNames = {
+    [Enum.UserInputType.MouseButton1] = "MB1",
+    [Enum.UserInputType.MouseButton2] = "MB2",
+    [Enum.UserInputType.MouseButton3] = "MB3",
+}
+
+local function keyText(value): string
+    if typeof(value) ~= "EnumItem" or value == Enum.KeyCode.Unknown then
+        return "—"
+    end
+    return mouseNames[value] or value.Name
+end
+
+local function hasKey(keybind): boolean
+    return keybind ~= nil and typeof(keybind.value) == "EnumItem" and keybind.value ~= Enum.KeyCode.Unknown
+end
+
+-- The settings every panel of a window shares, saved with the library-chrome settings.
+local defaults = {
+    show = true,
+    keysOnly = false,
+    onOnly = false,
+    compact = false,
+    scale = 100,
+    locked = false,
+    collapsed = false,
+}
+
+local function readPrefs(window, visibleDefault)
+    window.settings.keybindPanels = window.settings.keybindPanels or {}
+    local saved = window.settings.keybindPanels[window.name]
+    local prefs = table.clone(defaults)
+    prefs.show = visibleDefault ~= false
+    if type(saved) == "table" then
+        for key, value in defaults do
+            if type(saved[key]) == type(value) then
+                prefs[key] = saved[key]
+            end
+        end
+    end
+    prefs.scale = math.clamp(math.floor(tonumber(prefs.scale) or 100), 75, 150)
+    return prefs
+end
+
+-- ===== the panel =====
+
+function KeybindPanel.new(window, properties)
+    properties = if typeof(properties) == "table" then properties else {}
+    local self = setmetatable({
+        window = assert(window, "Missing argument #1 (Window expected)"),
+        name = tostring(properties.name or properties.Name or "Keybinds"),
+        icon = properties.icon or properties.Icon or "lucide:keyboard",
+        rows = {},
+        _order = {},
+        _groups = {},
+        _groupOrder = {},
+        connections = {},
+        destroyed = false,
+    }, KeybindPanel)
+    self.positionKey = "KeybindPanel/" .. self.name
+    self.prefs = readPrefs(window, properties.visible ~= false and properties.Visible ~= false)
+
+    local start = properties.position or properties.Position or UDim2.fromOffset(20, 220)
+    start = window:_savedHudPosition(self.positionKey) or start
+    self:_build(start)
+    self:_layout()
+    self:_applyVisibility(false)
+
+    -- a corner saved on a bigger screen is pulled back inside once this one has a size
+    task.defer(function()
+        if not self.destroyed then
+            self:_clampToScreen()
+        end
+    end)
+    -- the pills are coloured by hand (ON / OFF), so a theme swap repaints them
+    self._disconnectTheme = window:OnThemeChanged(function()
+        for _, row in self._order do
+            row:_refreshState(false)
+        end
+    end)
+    if window.screenGui then
+        window:ConnectFor(self, window.screenGui:GetPropertyChangedSignal("AbsoluteSize"), function()
+            self:_layout()
+            self:_clampToScreen()
+        end)
+    end
+    return self
+end
+
+function KeybindPanel:_build(position)
+    local window = self.window
+    self.main = window:Create("Frame", {
+        Name = "KeybindPanel",
+        Size = UDim2.fromOffset(minWidth, headerHeight),
+        Position = position,
+        BackgroundColor3 = Color3.new(1, 1, 1),
+        BorderSizePixel = 0,
+        Active = true,
+        ClipsDescendants = true,
+        ZIndex = 20,
+        BackgroundTransparency = 1, -- In = 0
+        Parent = window.screenGui,
+    })
+    window:Create("UIGradient", {
+        Rotation = 270,
+        Offset = Vector2.new(0, -0.1),
+        Parent = self.main,
+    }, { Color = { "WindowColor", functions.toColorSequence } })
+    window:Create("UICorner", { Parent = self.main }, { CornerRadius = "ElementCornerRadius" })
+    self.stroke = window:Create("UIStroke", {
+        Thickness = 1,
+        Transparency = 1, -- In = 0.8
+        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+        Parent = self.main,
+    }, { Color = "SurfaceStroke" })
+    self.scale = window:Create("UIScale", { Scale = self.prefs.scale / 100, Parent = self.main })
+
+    -- header: icon, title, "3 on", lock, collapse. The header itself is the drag handle.
+    self.header = window:Create("Frame", {
+        Name = "Header",
+        Size = UDim2.new(1, 0, 0, headerHeight),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        Active = true,
+        ZIndex = 21,
+        Parent = self.main,
+    })
+    self.iconLabel = window:Create("ImageLabel", {
+        Size = UDim2.fromOffset(16, 16),
+        Position = UDim2.new(0, 10, 0.5, 0),
+        AnchorPoint = Vector2.new(0, 0.5),
+        BackgroundTransparency = 1,
+        ImageTransparency = 1, -- In = 0
+        ZIndex = 22,
+        Parent = self.header,
+    }, { ImageColor3 = "ContentColor" })
+    image.assign(self.iconLabel, "Image", self.icon)
+    self.title = window:Create("TextLabel", {
+        Text = locale.t(self.name),
+        Size = UDim2.new(1, -110, 1, 0),
+        Position = UDim2.fromOffset(32, 0),
+        BackgroundTransparency = 1,
+        TextSize = 14,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+        TextTransparency = 1, -- In = 0
+        ZIndex = 22,
+        Parent = self.header,
+    }, { TextColor3 = "ContentColor", FontFace = "TitleFont" })
+    self.countLabel = window:Create("TextLabel", {
+        Text = "",
+        Size = UDim2.fromOffset(0, headerHeight),
+        AutomaticSize = Enum.AutomaticSize.X,
+        BackgroundTransparency = 1,
+        TextSize = 12,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextTransparency = 1, -- In = 0.45
+        ZIndex = 22,
+        Parent = self.header,
+    }, { TextColor3 = "ContentColor", FontFace = "Font" })
+
+    local function headerButton(name, icon)
+        local button = window:Create("ImageButton", {
+            Name = name,
+            Size = UDim2.fromOffset(22, 22),
+            AnchorPoint = Vector2.new(1, 0.5),
+            BackgroundTransparency = 1,
+            AutoButtonColor = false,
+            ImageTransparency = 1, -- In = 0.4
+            ZIndex = 23,
+            Parent = self.header,
+        }, { ImageColor3 = "ContentColor" })
+        image.assign(button, "Image", icon)
+        return button
+    end
+    self.collapseButton = headerButton("Collapse", "lucide:chevron-up")
+    self.lockButton = headerButton("Lock", "lucide:lock-open")
+    window:ConnectFor(self, self.collapseButton.MouseButton1Click, function()
+        hapticEngine.click()
+        soundEngine.click()
+        self:SetCollapsed(not self.prefs.collapsed)
+    end)
+    window:ConnectFor(self, self.lockButton.MouseButton1Click, function()
+        hapticEngine.click()
+        soundEngine.click()
+        self:SetLocked(not self.prefs.locked)
+    end)
+
+    self.divider = window:Create("Frame", {
+        Size = UDim2.new(1, -16, 0, 1),
+        Position = UDim2.fromOffset(8, headerHeight),
+        BorderSizePixel = 0,
+        BackgroundTransparency = 1, -- In = 0.9
+        ZIndex = 21,
+        Parent = self.main,
+    }, { BackgroundColor3 = "ContentColor" })
+
+    self.body = window:Create("ScrollingFrame", {
+        Name = "Rows",
+        Size = UDim2.new(1, 0, 0, 0),
+        Position = UDim2.fromOffset(0, headerHeight + 1),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        ScrollBarThickness = 3,
+        ScrollBarImageTransparency = 0.6,
+        CanvasSize = UDim2.new(),
+        ScrollingDirection = Enum.ScrollingDirection.Y,
+        ZIndex = 21,
+        Parent = self.main,
+    }, { ScrollBarImageColor3 = "ContentColor" })
+    window:Create("UIPadding", {
+        PaddingTop = UDim.new(0, 4),
+        PaddingBottom = UDim.new(0, 4),
+        PaddingLeft = UDim.new(0, 4),
+        PaddingRight = UDim.new(0, 4),
+        Parent = self.body,
+    })
+    self.list = window:Create("UIListLayout", {
+        SortOrder = Enum.SortOrder.LayoutOrder,
+        Padding = UDim.new(0, 2),
+        Parent = self.body,
+    })
+    self.emptyLabel = window:Create("TextLabel", {
+        Text = locale.resolve("No features to show"),
+        Size = UDim2.new(1, 0, 0, rowHeight),
+        BackgroundTransparency = 1,
+        TextSize = 12,
+        TextTransparency = 1, -- In = 0.55
+        LayoutOrder = 1e9,
+        ZIndex = 22,
+        Parent = self.body,
+    }, { TextColor3 = "ContentColor", FontFace = "Font" })
+
+    self:_wireDrag()
+end
+
+function KeybindPanel:_isTouchOnly(): boolean
+    return self.window:IsMobile() == true
+end
+
+function KeybindPanel:_rowHeight(): number
+    local base = if self.prefs.compact then compactRowHeight else rowHeight
+    if self:_isTouchOnly() then
+        base = math.floor(base * (tonumber(self.window.mobileHitScale) or 1.4) + 0.5)
+    end
+    return base
+end
+
+function KeybindPanel:_headerHeight(): number
+    if self:_isTouchOnly() then
+        return math.floor(headerHeight * math.min(tonumber(self.window.mobileHitScale) or 1.4, 1.3) + 0.5)
+    end
+    return headerHeight
+end
+
+-- ===== rows =====
+
+function KeybindPanel:Add(properties)
+    assert(not self.destroyed, "KeybindPanel:Add on a destroyed panel")
+    properties = if typeof(properties) == "table" then properties else {}
+    local toggle = properties.toggle or properties.Toggle
+    assert(type(toggle) == "table" and toggle.__type == "Toggle", "KeybindPanel:Add needs a Toggle handle as `toggle`")
+    local id = tostring(properties.id or properties.Id or toggle.flag or toggle.name)
+    if self.rows[id] then
+        log.warn("Rayfield: KeybindPanel already has a row '" .. id .. "'; replacing it")
+        self.rows[id]:Remove()
+    end
+
+    local row = setmetatable({
+        panel = self,
+        window = self.window,
+        id = id,
+        name = tostring(properties.name or properties.Name or toggle.name or id),
+        icon = properties.icon or properties.Icon or toggle.icon,
+        toggle = toggle,
+        group = properties.group or properties.Group,
+        connections = {},
+    }, Row)
+    self.rows[id] = row
+    table.insert(self._order, row)
+    if row.group and not self._groups[row.group] then
+        self:_addGroup(row.group)
+    end
+
+    row:_build()
+    row:_listenToggle()
+    toggle._keybindPanelRow = row
+    -- a Keybind created with `toggles = toggle` before the toggle joined finds its row now
+    local keybind = properties.keybind or properties.Keybind or toggle._linkedKeybind
+    if keybind then
+        row:SetKeybind(keybind)
+    else
+        row:_refreshKey()
+    end
+    row:_refreshState(false)
+    self:_layout()
+    return row
+end
+
+function KeybindPanel:_addGroup(name)
+    local window = self.window
+    table.insert(self._groupOrder, name)
+    local label = window:Create("TextLabel", {
+        Name = "Group",
+        Text = string.upper(tostring(locale.t(tostring(name)))),
+        Size = UDim2.new(1, 0, 0, groupHeight),
+        BackgroundTransparency = 1,
+        TextSize = 11,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Bottom,
+        TextTransparency = 0.5,
+        ZIndex = 22,
+        Parent = self.body,
+    }, { TextColor3 = "ContentColor", FontFace = "TitleFont" })
+    window:Create("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingBottom = UDim.new(0, 2), Parent = label })
+    self._groups[name] = label
+end
+
+function KeybindPanel:_removeRow(row)
+    self.rows[row.id] = nil
+    local index = table.find(self._order, row)
+    if index then
+        table.remove(self._order, index)
+    end
+    if not self.destroyed then
+        self:_layout()
+    end
+end
+
+function KeybindPanel:Get(id)
+    return self.rows[tostring(id)]
+end
+
+-- Which rows the filters let through, in order.
+function KeybindPanel:_isShown(row): boolean
+    if self.prefs.keysOnly and not hasKey(row.keybind) then
+        return false
+    end
+    if self.prefs.onOnly and row.toggle.value ~= true then
+        return false
+    end
+    return true
+end
+
+-- Sizes, order and visibility of everything in the panel, from the rows' current content.
+function KeybindPanel:_layout()
+    if self.destroyed then
+        return
+    end
+    local touch = self:_isTouchOnly()
+    local height = self:_rowHeight()
+    local header = self:_headerHeight()
+    local font = self.window.theme.Font
+    local titleFont = self.window.theme.TitleFont or font
+
+    -- order: ungrouped rows first, then each group under its header, in the order they appeared
+    local groupIndex = {}
+    for index, name in self._groupOrder do
+        groupIndex[name] = index
+    end
+    local shownCount, groupsShown, onCount = 0, {}, 0
+    local width = minWidth
+    for index, row in self._order do
+        local gi = if row.group then groupIndex[row.group] else 0
+        row.frame.LayoutOrder = gi * 10000 + index
+        local shown = self:_isShown(row)
+        row.frame.Visible = shown
+        if row.toggle.value == true then
+            onCount += 1
+        end
+        if shown then
+            shownCount += 1
+            if row.group then
+                groupsShown[row.group] = true
+            end
+            width = math.max(width, row:_layout(height, touch, font))
+        end
+    end
+    local groupCount = 0
+    for name, label in self._groups do
+        label.LayoutOrder = groupIndex[name] * 10000
+        label.Visible = groupsShown[name] == true
+        if label.Visible then
+            groupCount += 1
+        end
+    end
+
+    local titleWidth = 32
+        + functions.textWidth(titleFont, 14, self.title.Text)
+        + 8
+        + functions.textWidth(font, 12, self.countLabel.Text)
+        + 70
+    width = math.clamp(math.max(width, titleWidth), minWidth, maxWidth)
+    self._contentWidth = width
+
+    self.countLabel.Text = string.format(locale.resolve("%d on"), onCount)
+    local titleRoom = width - 32 - (functions.textWidth(font, 12, self.countLabel.Text) + 8) - 64
+    local titleShown = math.min(functions.textWidth(titleFont, 14, self.title.Text) + 2, math.max(titleRoom, 40))
+    self.title.Size = UDim2.new(0, titleShown, 1, 0)
+    self.countLabel.Position = UDim2.fromOffset(32 + titleShown + 8, 0)
+    self.countLabel.Size = UDim2.new(0, 0, 0, header)
+    self.header.Size = UDim2.new(1, 0, 0, header)
+    self.divider.Position = UDim2.fromOffset(8, header)
+    self.body.Position = UDim2.fromOffset(0, header + 1)
+
+    local buttonSize = if touch then 30 else 22
+    self.collapseButton.Size = UDim2.fromOffset(buttonSize, buttonSize)
+    self.collapseButton.Position = UDim2.new(1, -8, 0.5, 0)
+    self.lockButton.Size = UDim2.fromOffset(buttonSize, buttonSize)
+    self.lockButton.Position = UDim2.new(1, -8 - buttonSize - 4, 0.5, 0)
+    image.assign(
+        self.collapseButton,
+        "Image",
+        if self.prefs.collapsed then "lucide:chevron-down" else "lucide:chevron-up"
+    )
+    image.assign(self.lockButton, "Image", if self.prefs.locked then "lucide:lock" else "lucide:lock-open")
+
+    self.emptyLabel.Visible = shownCount == 0
+    self.emptyLabel.Size = UDim2.new(1, 0, 0, height)
+
+    -- the list as tall as its content, up to ~10 rows or 45% of the screen; past that it scrolls
+    local content = 8
+        + (math.max(shownCount, if shownCount == 0 then 1 else 0)) * (height + 2)
+        + groupCount * (groupHeight + 2)
+    local screen = self.window.screenGui and self.window.screenGui.AbsoluteSize or Vector2.zero
+    local scale = self.scale.Scale
+    local cap = 8 + maxVisibleRows * (height + 2) + groupCount * (groupHeight + 2)
+    if screen.Y > 0 then
+        cap = math.min(cap, math.max(screen.Y * maxScreenShare / scale - header, height * 2))
+    end
+    local bodyHeight = math.min(content, cap)
+    self.body.CanvasSize = UDim2.fromOffset(0, content)
+    self.body.Size = UDim2.new(1, 0, 0, bodyHeight)
+
+    local collapsed = self.prefs.collapsed
+    self.divider.Visible = not collapsed
+    self.body.Visible = not collapsed
+    local target = UDim2.fromOffset(width, if collapsed then header else header + 1 + bodyHeight)
+    if self._laidOut and self.main.Visible and self.main.Size ~= target then
+        variables.tweenService:Create(self.main, sizeInfo, { Size = target }):Play()
+    else
+        self.main.Size = target
+    end
+    self._laidOut = true
+end
+
+-- ===== visibility, settings =====
+
+function KeybindPanel:_applyVisibility(animate)
+    local shown = self.prefs.show and not self.destroyed
+    self.main.Visible = shown
+    if not shown then
+        return
+    end
+    local function to(instance, goal)
+        if animate then
+            variables.tweenService:Create(instance, fadeInfo, goal):Play()
+        else
+            for key, value in goal do
+                instance[key] = value
+            end
+        end
+    end
+    to(self.main, { BackgroundTransparency = 0 })
+    to(self.stroke, { Transparency = 0.8 })
+    to(self.iconLabel, { ImageTransparency = 0 })
+    to(self.title, { TextTransparency = 0 })
+    to(self.countLabel, { TextTransparency = 0.45 })
+    to(self.collapseButton, { ImageTransparency = 0.4 })
+    to(self.lockButton, { ImageTransparency = if self.prefs.locked then 0.1 else 0.4 })
+    to(self.divider, { BackgroundTransparency = 0.9 })
+    to(self.emptyLabel, { TextTransparency = 0.55 })
+end
+
+function KeybindPanel:_savePrefs()
+    local window = self.window
+    window.settings.keybindPanels = window.settings.keybindPanels or {}
+    window.settings.keybindPanels[window.name] = table.clone(self.prefs)
+    if window.SaveSettings then
+        window:SaveSettings()
+    end
+end
+
+-- One preference changed (from the header, the Settings page or code): apply, save, and keep
+-- every other panel of this window and the Settings switches in step.
+function KeybindPanel:_setPref(key, value, save)
+    for _, panel in self.window._keybindPanels or { self } do
+        if not panel.destroyed then
+            panel.prefs[key] = value
+            if key == "scale" then
+                panel.scale.Scale = value / 100
+            end
+            if key == "show" then
+                panel:_applyVisibility(true)
+            end
+            if key == "locked" then
+                panel.lockButton.ImageTransparency = if value then 0.1 else 0.4
+            end
+            panel:_layout()
+            if key == "scale" then
+                panel:_clampToScreen()
+            end
+        end
+    end
+    self.window:_syncKeybindPanelSettings(key, value)
+    if save ~= false then
+        self:_savePrefs()
+    end
+end
+
+function KeybindPanel:SetVisible(visible: boolean)
+    self:_setPref("show", visible == true, false)
+end
+
+function KeybindPanel:SetCollapsed(collapsed: boolean)
+    self:_setPref("collapsed", collapsed == true)
+end
+
+function KeybindPanel:SetLocked(locked: boolean)
+    self:_setPref("locked", locked == true)
+end
+
+-- ===== dragging =====
+
+function KeybindPanel:_clampToScreen()
+    local position = self.main.Position
+    if position.X.Scale ~= 0 or position.Y.Scale ~= 0 then
+        return
+    end
+    local screen = self.window.screenGui and self.window.screenGui.AbsoluteSize
+    if not screen or screen.X <= 0 or screen.Y <= 0 then
+        return
+    end
+    local size = self.main.AbsoluteSize
+    local x = math.clamp(position.X.Offset, edgeMargin, math.max(edgeMargin, screen.X - size.X - edgeMargin))
+    local y = math.clamp(position.Y.Offset, edgeMargin, math.max(edgeMargin, screen.Y - size.Y - edgeMargin))
+    if x ~= position.X.Offset or y ~= position.Y.Offset then
+        self.main.Position = UDim2.fromOffset(x, y)
+    end
+end
+
+function KeybindPanel:_overButton(point: Vector2): boolean
+    for _, button in { self.collapseButton, self.lockButton } do
+        local at, size = button.AbsolutePosition, button.AbsoluteSize
+        if point.X >= at.X and point.X <= at.X + size.X and point.Y >= at.Y and point.Y <= at.Y + size.Y then
+            return true
+        end
+    end
+    return false
+end
+
+-- Mouse and touch drag by the header, clamped fully on screen, remembered like a HUD's corner.
+-- RenderStepped runs only between a press and its release.
+function KeybindPanel:_wireDrag()
+    local window = self.window
+    local uis = variables.userInputService
+    local pressed, moved = false, false
+    local relative, origin = Vector2.zero, Vector2.zero
+    local stepper = nil
+
+    local function inset()
+        if window.screenGui and window.screenGui.IgnoreGuiInset then
+            return variables.guiService:GetGuiInset()
+        end
+        return Vector2.zero
+    end
+
+    local function stop()
+        self._dragStepper = nil
+        if stepper then
+            window:Disconnect(stepper)
+            local index = table.find(self.connections, stepper)
+            if index then
+                table.remove(self.connections, index)
+            end
+            stepper = nil
+        end
+        local wasDragging = pressed and moved
+        pressed, moved = false, false
+        variables.tweenService:Create(self.stroke, stateInfo, { Transparency = 0.8 }):Play()
+        if wasDragging then
+            window:_rememberHudPosition(self.positionKey, self.main.Position)
+        end
+    end
+
+    window:ConnectFor(self, self.header.InputBegan, function(input)
+        local kind = input.UserInputType
+        if kind ~= Enum.UserInputType.MouseButton1 and kind ~= Enum.UserInputType.Touch then
+            return
+        end
+        if self.prefs.locked or self.destroyed then
+            return
+        end
+        local mouse = uis:GetMouseLocation()
+        if self:_overButton(mouse - inset()) then
+            return
+        end
+        pressed, moved = true, false
+        origin = mouse
+        relative = self.main.AbsolutePosition - mouse
+        variables.tweenService:Create(self.stroke, stateInfo, { Transparency = 0.35 }):Play()
+        if stepper then
+            return
+        end
+        stepper = window:ConnectFor(self, variables.runService.RenderStepped, function()
+            if not pressed then
+                return
+            end
+            local now = uis:GetMouseLocation()
+            if not moved and (now - origin).Magnitude < dragThreshold then
+                return
+            end
+            moved = true
+            local position = now + relative + inset()
+            local size = self.main.AbsoluteSize
+            local screen = window.screenGui.AbsoluteSize
+            local x = math.clamp(position.X, edgeMargin, math.max(edgeMargin, screen.X - size.X - edgeMargin))
+            local y = math.clamp(position.Y, edgeMargin, math.max(edgeMargin, screen.Y - size.Y - edgeMargin))
+            self.main.Position = UDim2.fromOffset(x, y)
+        end)
+        self._dragStepper = stepper
+    end)
+    window:ConnectFor(self, uis.InputEnded, function(input)
+        local kind = input.UserInputType
+        if pressed and (kind == Enum.UserInputType.MouseButton1 or kind == Enum.UserInputType.Touch) then
+            stop()
+        end
+    end)
+    window:ConnectFor(self, uis.WindowFocusReleased, function()
+        if pressed then
+            stop()
+        end
+    end)
+end
+
+-- ===== lifetime =====
+
+function KeybindPanel:Destroy()
+    if self.destroyed then
+        return
+    end
+    self.destroyed = true
+    if self._disconnectTheme then
+        self._disconnectTheme()
+    end
+    for _, row in table.clone(self._order) do
+        row:_dispose()
+    end
+    table.clear(self.rows)
+    table.clear(self._order)
+    for _, connection in self.connections do
+        self.window:Disconnect(connection)
+    end
+    table.clear(self.connections)
+    local list = self.window._keybindPanels
+    if list then
+        local index = table.find(list, self)
+        if index then
+            table.remove(list, index)
+        end
+    end
+    self.window:DestroySubtree(self.main)
+end
+
+-- ===== a row =====
+
+function Row:_build()
+    local window, panel = self.window, self.panel
+    self.frame = window:Create("TextButton", {
+        Name = self.id,
+        Text = "",
+        AutoButtonColor = false,
+        Size = UDim2.new(1, 0, 0, rowHeight),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        ZIndex = 22,
+        Parent = panel.body,
+    }, { BackgroundColor3 = "ContentColor" })
+    window:Create("UICorner", { CornerRadius = UDim.new(0, 6), Parent = self.frame })
+
+    if self.icon then
+        self.iconLabel = window:Create("ImageLabel", {
+            Size = UDim2.fromOffset(16, 16),
+            Position = UDim2.new(0, 8, 0.5, 0),
+            AnchorPoint = Vector2.new(0, 0.5),
+            BackgroundTransparency = 1,
+            ImageTransparency = 0.2,
+            ZIndex = 23,
+            Parent = self.frame,
+        }, { ImageColor3 = "ContentColor" })
+        image.assign(self.iconLabel, "Image", self.icon)
+    end
+    self.nameLabel = window:Create("TextLabel", {
+        Text = locale.t(self.name),
+        Position = UDim2.fromOffset(if self.icon then 32 else 10, 0),
+        Size = UDim2.new(1, -100, 1, 0),
+        BackgroundTransparency = 1,
+        TextSize = 13,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+        ZIndex = 23,
+        Parent = self.frame,
+    }, { TextColor3 = "ContentColor", FontFace = "Font" })
+
+    -- the state pill: ON in the accent (accent text on an accent wash), OFF dimmed
+    self.pill = window:Create("TextLabel", {
+        Text = "OFF",
+        Size = UDim2.fromOffset(36, 18),
+        AnchorPoint = Vector2.new(1, 0.5),
+        Position = UDim2.new(1, -6, 0.5, 0),
+        BackgroundTransparency = 0.9,
+        BorderSizePixel = 0,
+        TextSize = 11,
+        ZIndex = 23,
+        Parent = self.frame,
+    }, { FontFace = "TitleFont" })
+    window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = self.pill })
+
+    -- the key chip: a field pill that hugs the key name; a click records through the Keybind
+    self.chip = window:Create("TextButton", {
+        Name = "Key",
+        Text = "—",
+        AutoButtonColor = false,
+        Size = UDim2.fromOffset(32, 20),
+        AnchorPoint = Vector2.new(1, 0.5),
+        BorderSizePixel = 0,
+        TextSize = 11,
+        Visible = false,
+        ZIndex = 24,
+        Parent = self.frame,
+    }, {
+        BackgroundColor3 = "FieldBackground",
+        BackgroundTransparency = "FieldTransparency",
+        TextColor3 = "ContentColor",
+        FontFace = "Font",
+    })
+    window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = self.chip })
+    self.chipStroke = window:Create("UIStroke", {
+        Transparency = 0.85,
+        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+        Parent = self.chip,
+    }, { Color = "SurfaceStroke" })
+    self.holdTag = window:Create("TextLabel", {
+        Text = locale.resolve("hold"),
+        Size = UDim2.fromOffset(0, 16),
+        AutomaticSize = Enum.AutomaticSize.X,
+        AnchorPoint = Vector2.new(1, 0.5),
+        BackgroundTransparency = 1,
+        TextSize = 10,
+        TextTransparency = 0.5,
+        Visible = false,
+        ZIndex = 23,
+        Parent = self.frame,
+    }, { TextColor3 = "ContentColor", FontFace = "Font" })
+
+    local frame = self.frame
+    table.insert(
+        self.connections,
+        window:Connect(frame.MouseEnter, function()
+            variables.tweenService:Create(frame, stateInfo, { BackgroundTransparency = 0.94 }):Play()
+        end)
+    )
+    table.insert(
+        self.connections,
+        window:Connect(frame.MouseLeave, function()
+            variables.tweenService:Create(frame, stateInfo, { BackgroundTransparency = 1 }):Play()
+        end)
+    )
+    -- anywhere on the row but the chip: flip the Toggle through its own Set, so its callback,
+    -- flag, autosave and the window's switch all follow as if it were clicked there
+    table.insert(
+        self.connections,
+        window:Connect(frame.MouseButton1Click, function()
+            self:Activate()
+        end)
+    )
+    table.insert(
+        self.connections,
+        window:Connect(self.chip.MouseButton1Click, function()
+            self:_record()
+        end)
+    )
+end
+
+-- Click / tap: the same as clicking the window's own switch.
+function Row:Activate()
+    local toggle = self.toggle
+    if self.removed or not toggle or toggle._removed then
+        return
+    end
+    if toggle.IsLocked and toggle:IsLocked() then
+        return
+    end
+    hapticEngine.click()
+    soundEngine.click()
+    toggle:Set(not toggle.value)
+end
+
+function Row:_record()
+    local keybind = self.keybind
+    if not keybind or keybind._removed or self.panel:_isTouchOnly() then
+        return
+    end
+    hapticEngine.click()
+    soundEngine.click()
+    if keybind.recording then
+        keybind:_stopRecording()
+    else
+        -- recording from here also clears on Delete (Backspace already does everywhere)
+        keybind._clearOnDelete = true
+        keybind:_startRecording()
+    end
+end
+
+function Row:_listenToggle()
+    local toggle = self.toggle
+    toggle._stateListeners = toggle._stateListeners or {}
+    self._toggleListener = function()
+        self:_refreshState(true)
+    end
+    table.insert(toggle._stateListeners, self._toggleListener)
+    if toggle.main then
+        table.insert(
+            self.connections,
+            self.window:Connect(toggle.main.Destroying, function()
+                self:Remove()
+            end)
+        )
+    end
+end
+
+-- Attach (or swap, or with nil drop) the Keybind whose key this row shows.
+function Row:SetKeybind(keybind)
+    if self.keybind and self._keyListener then
+        local list = self.keybind._stateListeners
+        local index = list and table.find(list, self._keyListener)
+        if index then
+            table.remove(list, index)
+        end
+        if self._keyDestroying then
+            self.window:Disconnect(self._keyDestroying)
+            self._keyDestroying = nil
+        end
+    end
+    self.keybind = keybind
+    if keybind then
+        assert(type(keybind) == "table" and keybind.__type == "Keybind", "keybind must be a Keybind handle")
+        keybind._stateListeners = keybind._stateListeners or {}
+        self._keyListener = function()
+            self:_refreshKey()
+        end
+        table.insert(keybind._stateListeners, self._keyListener)
+        if keybind.main then
+            self._keyDestroying = self.window:Connect(keybind.main.Destroying, function()
+                if self.keybind == keybind then
+                    self:SetKeybind(nil)
+                end
+            end)
+        end
+    end
+    self:_refreshKey()
+    if not self.panel.destroyed then
+        self.panel:_layout()
+    end
+end
+
+function Row:_refreshState(animate)
+    if self.removed then
+        return
+    end
+    local on = self.toggle.value == true
+    local theme = self.window.theme
+    local goal = {
+        BackgroundColor3 = if on then theme.AccentColor else theme.ContentColor,
+        BackgroundTransparency = if on then 0.8 else 0.92,
+        TextColor3 = if on then theme.AccentColor else theme.ContentColor,
+        TextTransparency = if on then 0 else 0.55,
+    }
+    self.pill.Text = if on then "ON" else "OFF"
+    if animate then
+        variables.tweenService:Create(self.pill, stateInfo, goal):Play()
+    else
+        for key, value in goal do
+            self.pill[key] = value
+        end
+    end
+    self.nameLabel.TextTransparency = if on then 0 else 0.25
+    local panel = self.panel
+    if not panel.destroyed then
+        -- the count, and the "only on" filter, follow the state
+        panel:_layout()
+    end
+end
+
+function Row:_refreshKey()
+    if self.removed then
+        return
+    end
+    local keybind = self.keybind
+    local recording = keybind ~= nil and keybind.recording == true
+    self.chip.Text = if recording then locale.resolve("...") else keyText(keybind and keybind.value)
+    self.holdTag.Visible = keybind ~= nil and keybind.hold == true and not self.panel:_isTouchOnly()
+    if recording and not self._pulsing then
+        self:_pulse()
+    end
+    if not self.panel.destroyed then
+        self.panel:_layout()
+    end
+end
+
+-- Breathes the chip's outline while its Keybind listens, like the element's own glow does.
+function Row:_pulse()
+    self._pulsing = true
+    task.spawn(function()
+        while not self.removed and self.keybind and self.keybind.recording do
+            local up = variables.tweenService:Create(self.chipStroke, pulseInfo, { Transparency = 0.1 })
+            up:Play()
+            up.Completed:Wait()
+            if self.removed or not (self.keybind and self.keybind.recording) then
+                break
+            end
+            local down = variables.tweenService:Create(self.chipStroke, pulseInfo, { Transparency = 0.6 })
+            down:Play()
+            down.Completed:Wait()
+        end
+        self._pulsing = false
+        if not self.removed then
+            variables.tweenService:Create(self.chipStroke, stateInfo, { Transparency = 0.85 }):Play()
+        end
+    end)
+end
+
+-- Places the row's pieces for a row height; returns the panel width this row needs.
+function Row:_layout(height, touch, font): number
+    self.frame.Size = UDim2.new(1, 0, 0, height)
+    local right = 6
+    local pillWidth = 36
+    self.pill.Size = UDim2.fromOffset(pillWidth, math.min(18, height - 6))
+    right += pillWidth
+    local showChip = self.keybind ~= nil and not touch
+    self.chip.Visible = showChip
+    if showChip then
+        local chipWidth = math.max(32, functions.textWidth(font, 11, self.chip.Text) + 16)
+        self.chip.Size = UDim2.fromOffset(chipWidth, math.min(20, height - 4))
+        self.chip.Position = UDim2.new(1, -(right + 6), 0.5, 0)
+        right += 6 + chipWidth
+        if self.holdTag.Visible then
+            self.holdTag.Position = UDim2.new(1, -(right + 5), 0.5, 0)
+            right += 5 + functions.textWidth(font, 10, self.holdTag.Text)
+        end
+    end
+    local left = if self.icon then 32 else 10
+    if self.iconLabel then
+        local size = if touch then 18 else 16
+        self.iconLabel.Size = UDim2.fromOffset(size, size)
+    end
+    self.nameLabel.Size = UDim2.new(1, -(left + right + 8), 1, 0)
+    self.nameLabel.TextSize = if touch then 14 else 13
+    return 8 + left + functions.textWidth(font, self.nameLabel.TextSize, self.nameLabel.Text) + 12 + right
+end
+
+function Row:_dispose()
+    if self.removed then
+        return
+    end
+    self.removed = true
+    local toggle = self.toggle
+    if toggle and toggle._stateListeners and self._toggleListener then
+        local index = table.find(toggle._stateListeners, self._toggleListener)
+        if index then
+            table.remove(toggle._stateListeners, index)
+        end
+    end
+    if toggle and toggle._keybindPanelRow == self then
+        toggle._keybindPanelRow = nil
+    end
+    local keybind = self.keybind
+    if keybind and keybind._stateListeners and self._keyListener then
+        local index = table.find(keybind._stateListeners, self._keyListener)
+        if index then
+            table.remove(keybind._stateListeners, index)
+        end
+    end
+    if self._keyDestroying then
+        self.window:Disconnect(self._keyDestroying)
+    end
+    for _, connection in self.connections do
+        self.window:Disconnect(connection)
+    end
+    table.clear(self.connections)
+    self.window:DestroySubtree(self.frame)
+end
+
+function Row:Remove()
+    if self.removed then
+        return
+    end
+    self:_dispose()
+    self.panel:_removeRow(self)
+end
+
+return KeybindPanel
 ]=====]
 
 sources["components/label"] = [=====[
@@ -31770,8 +32875,11 @@ function search.layoutHeader(window)
             controls += child.Size.X.Offset + 6
         end
     end
+    -- The open window's width. While the window is the "tap to show" pill, rolled up or
+    -- animating, main is not the window this header is laid out for: a pill-sized room left the
+    -- title 0 px wide, its letters stacked one per line until something resized the window.
     local windowWidth = window.main.Size.X.Offset
-    if windowWidth <= 0 then
+    if window.hidden or window.minimised or window.animating or windowWidth <= 0 then
         windowWidth = window.size.X.Offset
     end
     local room = math.max(32, windowWidth - (window._headerLeft or 12) - controls - 16)
@@ -41603,6 +42711,11 @@ function Toggle.new(tab, properties)
         self:_stopLoop()
     end)
 
+    -- keybindPanel = true (the window's panel) or a KeybindPanel handle: this toggle gets a row
+    local joinPanel = properties.keybindPanel or properties.KeybindPanel
+    if joinPanel then
+        self.window:_joinKeybindPanel(self, joinPanel, properties)
+    end
     return self
 end
 
@@ -42183,6 +43296,12 @@ function Toggle:Set(value, skipCallback)
 
     if changed then
         self:_animateIndicator()
+        -- internal listeners (a KeybindPanel row) see every change, a silent Set included
+        if self._stateListeners then
+            for _, listener in table.clone(self._stateListeners) do
+                task.spawn(listener, self.value)
+            end
+        end
         -- Loop is part of "what being on actually does", same as callback - a skipCallback Set
         -- (syncing the visual/value state without triggering side effects, e.g. the F9 shortcut
         -- keeping its own Settings toggle in sync) shouldn't start or stop the feature either.
@@ -44766,7 +45885,10 @@ function Window.new(properties)
             BackgroundTransparency = 1,
             TextSize = 21,
             TextXAlignment = Enum.TextXAlignment.Left,
-            TextWrapped = true,
+            -- one line, never wrapped: an auto-width label that wraps measures itself against
+            -- its parent, so a narrow header stacked the name one letter per line. Too long
+            -- for the header, it is cut off at the edge instead (the compact header clips).
+            TextWrapped = false,
             LayoutOrder = 1,
 
             -- Animations
@@ -44800,7 +45922,7 @@ function Window.new(properties)
             BackgroundTransparency = 1,
             TextSize = 13,
             TextXAlignment = Enum.TextXAlignment.Left,
-            TextWrapped = true,
+            TextWrapped = false, -- one line, like the name above it
             LayoutOrder = 2,
 
             -- Animations
@@ -51572,6 +52694,124 @@ function Window:CreateHUD(properties)
     return require(script.Parent.hud).new(self, properties)
 end
 
+-- A floating list of features (Toggle state + Keybind key) that toggles on a click and rebinds
+-- in place - see keybindpanel.luau. The first one also adds a "Keybind panel" section to the
+-- Settings page; every panel of a window shares those player preferences.
+function Window:CreateKeybindPanel(properties)
+    local panel = require(script.Parent.keybindpanel).new(self, properties)
+    if not self._keybindPanels then
+        self._keybindPanels = {}
+        self:OnUnload(function()
+            for _, open in table.clone(self._keybindPanels) do
+                open:Destroy()
+            end
+        end)
+    end
+    table.insert(self._keybindPanels, panel)
+    if not self._keybindPanelSettings then
+        self:_buildKeybindPanelSettings(panel)
+    end
+    return panel
+end
+
+-- Toggle({ keybindPanel = true | panel }): the given panel, or this window's first one (made
+-- with the defaults when the hub has none yet).
+function Window:_joinKeybindPanel(toggle, target, properties)
+    local panel = if type(target) == "table" and target.__type == "KeybindPanel" then target else nil
+    if not panel then
+        panel = self._keybindPanels and self._keybindPanels[1] or self:CreateKeybindPanel({})
+    end
+    return panel:Add({
+        id = properties.keybindPanelId or toggle.flag or toggle.name,
+        group = properties.keybindPanelGroup,
+        toggle = toggle,
+    })
+end
+
+-- The Settings page section, built once per window with the first panel.
+function Window:_buildKeybindPanelSettings(panel)
+    local tab = self.rfSettings
+    if not tab then
+        return
+    end
+    local prefs = panel.prefs
+    local controls = {}
+    self._keybindPanelSettings = controls
+    local function pref(key, value)
+        local first = self._keybindPanels and self._keybindPanels[1]
+        if first then
+            first:_setPref(key, value)
+        end
+    end
+    tab:CreateSection({ name = "Keybind panel" })
+    controls.show = tab:CreateToggle({
+        name = "Show panel",
+        icon = "lucide:keyboard",
+        forgetState = true,
+        value = prefs.show,
+        callback = function(state)
+            pref("show", state)
+        end,
+    })
+    controls.keysOnly = tab:CreateToggle({
+        name = "Only features with a key",
+        icon = "lucide:funnel",
+        forgetState = true,
+        value = prefs.keysOnly,
+        callback = function(state)
+            pref("keysOnly", state)
+        end,
+    })
+    controls.onOnly = tab:CreateToggle({
+        name = "Only features that are on",
+        icon = "lucide:toggle-right",
+        forgetState = true,
+        value = prefs.onOnly,
+        callback = function(state)
+            pref("onOnly", state)
+        end,
+    })
+    controls.compact = tab:CreateToggle({
+        name = "Compact rows",
+        icon = "lucide:rows-3",
+        forgetState = true,
+        value = prefs.compact,
+        callback = function(state)
+            pref("compact", state)
+        end,
+    })
+    controls.scale = tab:CreateSlider({
+        name = "Panel size",
+        icon = "lucide:scaling",
+        forgetState = true,
+        range = { 75, 150 },
+        increment = 5,
+        suffix = "%",
+        value = prefs.scale,
+        callback = function(value)
+            pref("scale", value)
+        end,
+    })
+    controls.locked = tab:CreateToggle({
+        name = "Lock panel position",
+        icon = "lucide:lock",
+        forgetState = true,
+        value = prefs.locked,
+        callback = function(state)
+            pref("locked", state)
+        end,
+    })
+end
+
+-- A preference changed somewhere else (the panel's header, code): the Settings switch follows
+-- without running its callback again.
+function Window:_syncKeybindPanelSettings(key, value)
+    local control = self._keybindPanelSettings and self._keybindPanelSettings[key]
+    if control and control.value ~= value then
+        control:Set(value, true)
+    end
+end
+
 -- The hub's card on screen for the session - see watermark.luau's own header.
 function Window:CreateWatermark(properties)
     return require(script.Parent.watermark).new(self, properties)
@@ -55645,6 +56885,36 @@ export type LuaSignal<T...> = {
     Connect: (self: any, callback: (T...) -> ()) -> { Connected: boolean, Disconnect: (self: any) -> () },
 }
 
+export type KeybindPanelProps = {
+    name: string?, -- header title, and the key its dragged position is remembered under
+    icon: (string | number)?,
+    position: UDim2?, -- the default corner; a position the player dragged it to wins
+    visible: boolean?, -- the default of the Settings page's "Show panel" switch
+}
+export type KeybindPanelRowProps = {
+    id: string?, -- unique in the panel (defaults to the toggle's flag or name)
+    name: string?, -- defaults to toggle.name
+    icon: (string | number)?, -- defaults to toggle.icon
+    toggle: any, -- the Toggle handle whose state the row shows and flips (required)
+    keybind: any?, -- the Keybind handle whose key the row shows and rebinds
+    group: string?, -- a section header inside the panel
+}
+export type KeybindPanelRow = {
+    id: string,
+    -- flip the toggle, exactly as a click on the row does
+    Activate: (self: KeybindPanelRow) -> (),
+    SetKeybind: (self: KeybindPanelRow, keybind: any?) -> (),
+    Remove: (self: KeybindPanelRow) -> (),
+}
+export type KeybindPanel = {
+    Add: (self: KeybindPanel, props: KeybindPanelRowProps) -> KeybindPanelRow,
+    Get: (self: KeybindPanel, id: string) -> KeybindPanelRow?,
+    SetVisible: (self: KeybindPanel, visible: boolean) -> (),
+    SetCollapsed: (self: KeybindPanel, collapsed: boolean) -> (),
+    SetLocked: (self: KeybindPanel, locked: boolean) -> (),
+    Destroy: (self: KeybindPanel) -> (),
+}
+
 export type WindowProps = {
     -- compact/wide breakpoints for Window:GetLayoutMode (defaults 900 and 1100 px)
     layout: { compactBelow: number?, touchCompactBelow: number? }?,
@@ -55952,6 +57222,9 @@ export type ButtonProps = {
 
 export type ToggleProps = {
     visibleWhen: VisibleWhen?, -- shown only while this holds
+    -- true: a row in the window's Keybind panel (made with defaults if there is none); or a panel
+    keybindPanel: (boolean | KeybindPanel)?,
+    keybindPanelGroup: string?, -- the row's section header in that panel
     name: string?,
     description: string?,
     icon: (string | number)?,
@@ -56376,6 +57649,8 @@ export type InputProps = {
 
 export type KeybindProps = {
     visibleWhen: VisibleWhen?, -- shown only while this holds
+    -- the Toggle this key flips (hold mode: on while held); joins that toggle's Keybind panel row
+    toggles: any?,
     name: string?,
     description: string?,
     icon: (string | number)?,
@@ -57758,6 +59033,8 @@ export type Window = {
         source: { customFolder: string?, scopeByPlace: boolean?, scopeByUser: boolean? }?,
         options: { overwrite: boolean? }?
     ) -> { string },
+    -- a floating list of features: toggle state + key, toggles on a click, rebinds in place
+    CreateKeybindPanel: (self: Window, props: KeybindPanelProps?) -> KeybindPanel,
     -- "compact" or "wide" (see WindowProps.layout); SetLayoutMode forces one, nil/"auto" clears
     GetLayoutMode: (self: Window) -> string,
     SetLayoutMode: (self: Window, mode: string?) -> boolean,
@@ -59623,14 +60900,14 @@ reference.entries = {
     {
         name = "CreateToggle",
         code = 'local control = tab:CreateToggle({name = "Toggle"})',
-        properties = 'export type ToggleProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    flag: string?,\n    value: boolean?,\n    locked: boolean?,\n    forgetState: boolean?,\n    callback: ((value: boolean) -> ())?,\n    -- a small colour chip beside the switch that opens a picker; saved under colorFlag (default\n    -- the toggle\'s flag and "Color")\n    color: (Color3 | string)?,\n    colorFlag: string?,\n    colorCallback: ((color: Color3) -> ())?,\n}',
+        properties = "export type ToggleProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    -- true: a row in the window's Keybind panel (made with defaults if there is none); or a panel\n    keybindPanel: (boolean | KeybindPanel)?,\n    keybindPanelGroup: string?, -- the row's section header in that panel\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    flag: string?,\n    value: boolean?,\n    locked: boolean?,\n    forgetState: boolean?,\n    callback: ((value: boolean) -> ())?,\n    -- a small colour chip beside the switch that opens a picker; saved under colorFlag (default\n    -- the toggle's flag and \"Color\")\n    color: (Color3 | string)?,\n    colorFlag: string?,\n    colorCallback: ((color: Color3) -> ())?,\n}",
         methods = "export type Toggle = Moveable & {\n    value: boolean,\n    locked: boolean,\n    Set: (self: Toggle, value: boolean, skipCallback: boolean?) -> (),\n    SetLocked: (self: Toggle, locked: boolean, reason: string?) -> (),\n    -- Element Locking (ported from upstream Rayfield Gen2 1.2): shared Lock/Unlock/IsLocked\n    -- naming, aliased into this component's own SetLocked - see lockable.luau's own comment.\n    Lock: (self: Toggle, reason: string?) -> (),\n    Unlock: (self: Toggle) -> (),\n    IsLocked: (self: Toggle) -> boolean,\n\n    -- Runs fn(toggle) on a repeating timer for as long as this toggle is on; fn can return a\n    -- number to override the wait before the next call instead of `interval` (default 0.5s).\n    -- Managed and error-isolated per tick - see toggle.luau's own comment on why this beats a\n    -- hand-rolled while loop in the toggle's own callback.\n    Loop: (self: Toggle, fn: (toggle: any) -> number?, interval: number?) -> (),\n    color: Color3?, -- the chip's colour, when it has one\n    SetColor: (self: Toggle, color: Color3 | string, skipCallback: boolean?) -> (),\n}",
         props = { name = "Toggle" },
     },
     {
         name = "CreateSwitch",
         code = 'local control = tab:CreateSwitch({name = "Switch"})',
-        properties = 'export type ToggleProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    flag: string?,\n    value: boolean?,\n    locked: boolean?,\n    forgetState: boolean?,\n    callback: ((value: boolean) -> ())?,\n    -- a small colour chip beside the switch that opens a picker; saved under colorFlag (default\n    -- the toggle\'s flag and "Color")\n    color: (Color3 | string)?,\n    colorFlag: string?,\n    colorCallback: ((color: Color3) -> ())?,\n}',
+        properties = "export type ToggleProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    -- true: a row in the window's Keybind panel (made with defaults if there is none); or a panel\n    keybindPanel: (boolean | KeybindPanel)?,\n    keybindPanelGroup: string?, -- the row's section header in that panel\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    flag: string?,\n    value: boolean?,\n    locked: boolean?,\n    forgetState: boolean?,\n    callback: ((value: boolean) -> ())?,\n    -- a small colour chip beside the switch that opens a picker; saved under colorFlag (default\n    -- the toggle's flag and \"Color\")\n    color: (Color3 | string)?,\n    colorFlag: string?,\n    colorCallback: ((color: Color3) -> ())?,\n}",
         methods = "export type Toggle = Moveable & {\n    value: boolean,\n    locked: boolean,\n    Set: (self: Toggle, value: boolean, skipCallback: boolean?) -> (),\n    SetLocked: (self: Toggle, locked: boolean, reason: string?) -> (),\n    -- Element Locking (ported from upstream Rayfield Gen2 1.2): shared Lock/Unlock/IsLocked\n    -- naming, aliased into this component's own SetLocked - see lockable.luau's own comment.\n    Lock: (self: Toggle, reason: string?) -> (),\n    Unlock: (self: Toggle) -> (),\n    IsLocked: (self: Toggle) -> boolean,\n\n    -- Runs fn(toggle) on a repeating timer for as long as this toggle is on; fn can return a\n    -- number to override the wait before the next call instead of `interval` (default 0.5s).\n    -- Managed and error-isolated per tick - see toggle.luau's own comment on why this beats a\n    -- hand-rolled while loop in the toggle's own callback.\n    Loop: (self: Toggle, fn: (toggle: any) -> number?, interval: number?) -> (),\n    color: Color3?, -- the chip's colour, when it has one\n    SetColor: (self: Toggle, color: Color3 | string, skipCallback: boolean?) -> (),\n}",
         props = { name = "Switch" },
     },
@@ -59872,7 +61149,7 @@ reference.entries = {
     {
         name = "CreateKeybind",
         code = 'local control = tab:CreateKeybind({name = "Unbound keybind", value = Enum.KeyCode.Unknown})',
-        properties = "export type KeybindProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    flag: string?,\n    value: (EnumItem | string)?, -- an Enum.KeyCode / mouse button, or a KeyCode name\n    forgetState: boolean?,\n    isMenuToggle: boolean?, -- internal: the settings menu-toggle keybind, clash check runs in reverse\n    hold: boolean?, -- fire callback(true) once held, callback(false) on release\n    holdThreshold: number?, -- seconds to hold before it counts (default 0.2)\n    callback: ((value: EnumItem | boolean) -> ())?, -- bound key on press, or true/false in hold mode\n    onChanged: ((key: EnumItem) -> ())?, -- fires when the binding is changed\n}",
+        properties = "export type KeybindProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    -- the Toggle this key flips (hold mode: on while held); joins that toggle's Keybind panel row\n    toggles: any?,\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    flag: string?,\n    value: (EnumItem | string)?, -- an Enum.KeyCode / mouse button, or a KeyCode name\n    forgetState: boolean?,\n    isMenuToggle: boolean?, -- internal: the settings menu-toggle keybind, clash check runs in reverse\n    hold: boolean?, -- fire callback(true) once held, callback(false) on release\n    holdThreshold: number?, -- seconds to hold before it counts (default 0.2)\n    callback: ((value: EnumItem | boolean) -> ())?, -- bound key on press, or true/false in hold mode\n    onChanged: ((key: EnumItem) -> ())?, -- fires when the binding is changed\n}",
         methods = "export type Keybind = Moveable & {\n    value: EnumItem,\n    locked: boolean,\n    Set: (self: Keybind, value: EnumItem | string, skipChanged: boolean?) -> (),\n    -- Element Locking (ported from upstream Rayfield Gen2 1.2): dims the element and covers it\n    -- with an input-blocking scrim. `reason` replaces its description while locked.\n    Lock: (self: Keybind, reason: string?) -> (),\n    Unlock: (self: Keybind) -> (),\n    IsLocked: (self: Keybind) -> boolean,\n}",
         props = { name = "Unbound keybind", value = Enum.KeyCode.Unknown },
     },
@@ -65257,6 +66534,8 @@ type SettingsWindow = {
         dashboards: { [string]: { [string]: any } }?,
         -- the inbox's entries, per window name - see inbox.luau
         inboxes: { [string]: { any } }?,
+        -- the Keybind panel's player preferences, per window name - see keybindpanel.luau
+        keybindPanels: { [string]: { [string]: any } }?,
         theme: string?,
     },
 }
@@ -65342,6 +66621,7 @@ function persistenceSettings.saveSettings(window: SettingsWindow): boolean
         hudPositions = window.settings.hudPositions,
         dashboards = window.settings.dashboards,
         inboxes = window.settings.inboxes,
+        keybindPanels = window.settings.keybindPanels,
     }
 
     local ok, encoded = pcall(variables.httpService.JSONEncode, variables.httpService, data)
@@ -65500,6 +66780,26 @@ function persistenceSettings.loadSettings(window: SettingsWindow): boolean
     window.settings.collapsedPositions = readPositionMap(settings.collapsedPositions)
         or window.settings.collapsedPositions
     window.settings.hudPositions = readPositionMap(settings.hudPositions) or window.settings.hudPositions
+
+    -- per window name: the panel's switches, size and collapsed state, only what reads right
+    if type((settings :: any).keybindPanels) == "table" then
+        local panels = {}
+        for name, state in (settings :: any).keybindPanels do
+            if type(name) == "string" and type(state) == "table" then
+                local clean = {}
+                for _, key in { "show", "keysOnly", "onOnly", "compact", "locked", "collapsed" } do
+                    if type(state[key]) == "boolean" then
+                        clean[key] = state[key]
+                    end
+                end
+                if type(state.scale) == "number" and state.scale == state.scale then
+                    clean.scale = math.clamp(state.scale, 75, 150)
+                end
+                panels[name] = clean
+            end
+        end
+        window.settings.keybindPanels = panels
+    end
 
     -- per window name: a list of entries, each one checked by the inbox as it reads it back
     if type(settings.inboxes) == "table" then
