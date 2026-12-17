@@ -23930,11 +23930,12 @@ local log = require(utility.log)
 local hapticEngine = require(utility.HapticEngine)
 local soundEngine = require(utility.sound)
 
-local headerHeight = 34
-local rowHeight = 30
-local compactRowHeight = 24
-local groupHeight = 20
-local minWidth = 200
+local headerHeight = 38
+local rowHeight = 32
+local compactRowHeight = 26
+local groupHeight = 22
+local bodyPadding = 6
+local minWidth = 210
 local maxWidth = 380
 local maxVisibleRows = 10
 local maxScreenShare = 0.45
@@ -23945,6 +23946,12 @@ local fadeInfo = TweenInfo.new(0.35, Enum.EasingStyle.Quint, Enum.EasingDirectio
 local sizeInfo = TweenInfo.new(0.3, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
 local stateInfo = TweenInfo.new(0.2, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
 local pulseInfo = TweenInfo.new(0.6, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut)
+
+-- the row's switch: a smaller copy of the window's own (track, a pill knob that slides)
+local trackWidth, trackHeight = 30, 16
+local knobWidth, knobHeight = 14, 10
+local knobOff = UDim2.new(0, 3, 0.5, 0)
+local knobOn = UDim2.new(0, trackWidth - knobWidth - 3, 0.5, 0)
 
 local mouseNames = {
     [Enum.UserInputType.MouseButton1] = "MB1",
@@ -24063,7 +24070,9 @@ function KeybindPanel:_build(position)
     }, { Color = "SurfaceStroke" })
     self.scale = window:Create("UIScale", { Scale = self.prefs.scale / 100, Parent = self.main })
 
-    -- header: icon, title, "3 on", lock, collapse. The header itself is the drag handle.
+    self.shadow = window:CreateGlow(self.main, "ShadowColor", 16, 1) -- In = 0.55
+
+    -- header: icon badge, title, "3 on" badge, lock, collapse. The header is the drag handle.
     self.header = window:Create("Frame", {
         Name = "Header",
         Size = UDim2.new(1, 0, 0, headerHeight),
@@ -24073,20 +24082,30 @@ function KeybindPanel:_build(position)
         ZIndex = 21,
         Parent = self.main,
     })
-    self.iconLabel = window:Create("ImageLabel", {
-        Size = UDim2.fromOffset(16, 16),
-        Position = UDim2.new(0, 10, 0.5, 0),
+    self.iconBadge = window:Create("Frame", {
+        Size = UDim2.fromOffset(24, 24),
+        Position = UDim2.new(0, 9, 0.5, 0),
         AnchorPoint = Vector2.new(0, 0.5),
-        BackgroundTransparency = 1,
-        ImageTransparency = 1, -- In = 0
+        BorderSizePixel = 0,
+        BackgroundTransparency = 1, -- In = 0.84
         ZIndex = 22,
         Parent = self.header,
-    }, { ImageColor3 = "ContentColor" })
+    }, { BackgroundColor3 = "AccentColor" })
+    window:Create("UICorner", { CornerRadius = UDim.new(0, 7), Parent = self.iconBadge })
+    self.iconLabel = window:Create("ImageLabel", {
+        Size = UDim2.fromOffset(14, 14),
+        Position = UDim2.fromScale(0.5, 0.5),
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        BackgroundTransparency = 1,
+        ImageTransparency = 1, -- In = 0
+        ZIndex = 23,
+        Parent = self.iconBadge,
+    }, { ImageColor3 = "AccentColor" })
     image.assign(self.iconLabel, "Image", self.icon)
     self.title = window:Create("TextLabel", {
         Text = locale.t(self.name),
         Size = UDim2.new(1, -110, 1, 0),
-        Position = UDim2.fromOffset(32, 0),
+        Position = UDim2.fromOffset(41, 0),
         BackgroundTransparency = 1,
         TextSize = 14,
         TextXAlignment = Enum.TextXAlignment.Left,
@@ -24095,34 +24114,61 @@ function KeybindPanel:_build(position)
         ZIndex = 22,
         Parent = self.header,
     }, { TextColor3 = "ContentColor", FontFace = "TitleFont" })
+    -- how many features are on, as a small accent badge beside the title
     self.countLabel = window:Create("TextLabel", {
         Text = "",
-        Size = UDim2.fromOffset(0, headerHeight),
+        Size = UDim2.fromOffset(0, 18),
+        AnchorPoint = Vector2.new(0, 0.5),
         AutomaticSize = Enum.AutomaticSize.X,
-        BackgroundTransparency = 1,
-        TextSize = 12,
-        TextXAlignment = Enum.TextXAlignment.Left,
-        TextTransparency = 1, -- In = 0.45
+        BorderSizePixel = 0,
+        BackgroundTransparency = 1, -- In = 0.86
+        TextSize = 11,
+        TextTransparency = 1, -- In = 0
         ZIndex = 22,
         Parent = self.header,
-    }, { TextColor3 = "ContentColor", FontFace = "Font" })
+    }, { BackgroundColor3 = "AccentColor", TextColor3 = "AccentColor", FontFace = "TitleFont" })
+    window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = self.countLabel })
+    window:Create("UIPadding", {
+        PaddingLeft = UDim.new(0, 7),
+        PaddingRight = UDim.new(0, 7),
+        Parent = self.countLabel,
+    })
 
     local function headerButton(name, icon)
         local button = window:Create("ImageButton", {
             Name = name,
-            Size = UDim2.fromOffset(22, 22),
+            Size = UDim2.fromOffset(24, 24),
             AnchorPoint = Vector2.new(1, 0.5),
             BackgroundTransparency = 1,
+            BorderSizePixel = 0,
             AutoButtonColor = false,
-            ImageTransparency = 1, -- In = 0.4
             ZIndex = 23,
             Parent = self.header,
+        }, { BackgroundColor3 = "ContentColor" })
+        window:Create("UICorner", { CornerRadius = UDim.new(0, 6), Parent = button })
+        local glyph = window:Create("ImageLabel", {
+            Name = "Glyph",
+            Size = UDim2.fromOffset(14, 14),
+            Position = UDim2.fromScale(0.5, 0.5),
+            AnchorPoint = Vector2.new(0.5, 0.5),
+            BackgroundTransparency = 1,
+            ImageTransparency = 1, -- In = 0.45
+            ZIndex = 24,
+            Parent = button,
         }, { ImageColor3 = "ContentColor" })
-        image.assign(button, "Image", icon)
-        return button
+        image.assign(glyph, "Image", icon)
+        window:ConnectFor(self, button.MouseEnter, function()
+            variables.tweenService:Create(button, stateInfo, { BackgroundTransparency = 0.92 }):Play()
+            variables.tweenService:Create(glyph, stateInfo, { ImageTransparency = 0.1 }):Play()
+        end)
+        window:ConnectFor(self, button.MouseLeave, function()
+            variables.tweenService:Create(button, stateInfo, { BackgroundTransparency = 1 }):Play()
+            variables.tweenService:Create(glyph, stateInfo, { ImageTransparency = self:_glyphRest(button) }):Play()
+        end)
+        return button, glyph
     end
-    self.collapseButton = headerButton("Collapse", "lucide:chevron-up")
-    self.lockButton = headerButton("Lock", "lucide:lock-open")
+    self.collapseButton, self.collapseGlyph = headerButton("Collapse", "lucide:chevron-up")
+    self.lockButton, self.lockGlyph = headerButton("Lock", "lucide:lock-open")
     window:ConnectFor(self, self.collapseButton.MouseButton1Click, function()
         hapticEngine.click()
         soundEngine.click()
@@ -24157,10 +24203,10 @@ function KeybindPanel:_build(position)
         Parent = self.main,
     }, { ScrollBarImageColor3 = "ContentColor" })
     window:Create("UIPadding", {
-        PaddingTop = UDim.new(0, 4),
-        PaddingBottom = UDim.new(0, 4),
-        PaddingLeft = UDim.new(0, 4),
-        PaddingRight = UDim.new(0, 4),
+        PaddingTop = UDim.new(0, bodyPadding),
+        PaddingBottom = UDim.new(0, bodyPadding),
+        PaddingLeft = UDim.new(0, 6),
+        PaddingRight = UDim.new(0, 6),
         Parent = self.body,
     })
     self.list = window:Create("UIListLayout", {
@@ -24180,6 +24226,14 @@ function KeybindPanel:_build(position)
     }, { TextColor3 = "ContentColor", FontFace = "Font" })
 
     self:_wireDrag()
+end
+
+-- A header glyph's resting look: the lock reads stronger while it holds the panel.
+function KeybindPanel:_glyphRest(button): number
+    if button == self.lockButton and self.prefs.locked then
+        return 0.1
+    end
+    return 0.45
 end
 
 function KeybindPanel:_isTouchOnly(): boolean
@@ -24248,20 +24302,41 @@ end
 function KeybindPanel:_addGroup(name)
     local window = self.window
     table.insert(self._groupOrder, name)
-    local label = window:Create("TextLabel", {
+    local text = string.upper(tostring(locale.resolve(tostring(name))))
+    local holder = window:Create("Frame", {
         Name = "Group",
-        Text = string.upper(tostring(locale.t(tostring(name)))),
         Size = UDim2.new(1, 0, 0, groupHeight),
         BackgroundTransparency = 1,
-        TextSize = 11,
+        ZIndex = 22,
+        Parent = self.body,
+    })
+    local label = window:Create("TextLabel", {
+        Text = text,
+        Size = UDim2.new(0, 0, 1, -3),
+        AutomaticSize = Enum.AutomaticSize.X,
+        Position = UDim2.fromOffset(8, 0),
+        BackgroundTransparency = 1,
+        TextSize = 10,
         TextXAlignment = Enum.TextXAlignment.Left,
         TextYAlignment = Enum.TextYAlignment.Bottom,
         TextTransparency = 0.5,
         ZIndex = 22,
-        Parent = self.body,
+        Parent = holder,
     }, { TextColor3 = "ContentColor", FontFace = "TitleFont" })
-    window:Create("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingBottom = UDim.new(0, 2), Parent = label })
-    self._groups[name] = label
+    -- a hairline from the name to the edge, so a section reads as one block
+    local lineX = 8 + functions.textWidth(self.window.theme.TitleFont or self.window.theme.Font, 10, text) + 8
+    window:Create("Frame", {
+        Name = "Rule",
+        Size = UDim2.new(1, -(lineX + 8), 0, 1),
+        Position = UDim2.new(0, lineX, 1, -8),
+        BorderSizePixel = 0,
+        BackgroundTransparency = 0.9,
+        ZIndex = 22,
+        Parent = holder,
+    }, { BackgroundColor3 = "ContentColor" })
+    self._groups[name] = holder
+    self._groupLabels = self._groupLabels or {}
+    self._groupLabels[name] = label
 end
 
 function KeybindPanel:_removeRow(row)
@@ -24333,46 +24408,44 @@ function KeybindPanel:_layout()
         end
     end
 
-    local titleWidth = 32
-        + functions.textWidth(titleFont, 14, self.title.Text)
-        + 8
-        + functions.textWidth(font, 12, self.countLabel.Text)
-        + 70
-    width = math.clamp(math.max(width, titleWidth), minWidth, maxWidth)
+    self.countLabel.Text = string.format(locale.resolve("%d on"), onCount)
+    local countWidth = functions.textWidth(titleFont, 11, self.countLabel.Text) + 14
+    local buttonSize = if touch then 30 else 24
+    local buttonsWidth = 2 * buttonSize + 4 + 10
+    local titleFull = functions.textWidth(titleFont, 14, self.title.Text) + 2
+    width = math.clamp(math.max(width, 41 + titleFull + 8 + countWidth + 8 + buttonsWidth), minWidth, maxWidth)
     self._contentWidth = width
 
-    self.countLabel.Text = string.format(locale.resolve("%d on"), onCount)
-    local titleRoom = width - 32 - (functions.textWidth(font, 12, self.countLabel.Text) + 8) - 64
-    local titleShown = math.min(functions.textWidth(titleFont, 14, self.title.Text) + 2, math.max(titleRoom, 40))
+    local titleRoom = width - 41 - 8 - countWidth - 8 - buttonsWidth
+    local titleShown = math.min(titleFull, math.max(titleRoom, 40))
     self.title.Size = UDim2.new(0, titleShown, 1, 0)
-    self.countLabel.Position = UDim2.fromOffset(32 + titleShown + 8, 0)
-    self.countLabel.Size = UDim2.new(0, 0, 0, header)
+    self.countLabel.Position = UDim2.new(0, 41 + titleShown + 8, 0.5, 0)
     self.header.Size = UDim2.new(1, 0, 0, header)
-    self.divider.Position = UDim2.fromOffset(8, header)
+    self.divider.Position = UDim2.fromOffset(10, header)
+    self.divider.Size = UDim2.new(1, -20, 0, 1)
     self.body.Position = UDim2.fromOffset(0, header + 1)
 
-    local buttonSize = if touch then 30 else 22
     self.collapseButton.Size = UDim2.fromOffset(buttonSize, buttonSize)
-    self.collapseButton.Position = UDim2.new(1, -8, 0.5, 0)
+    self.collapseButton.Position = UDim2.new(1, -7, 0.5, 0)
     self.lockButton.Size = UDim2.fromOffset(buttonSize, buttonSize)
-    self.lockButton.Position = UDim2.new(1, -8 - buttonSize - 4, 0.5, 0)
+    self.lockButton.Position = UDim2.new(1, -7 - buttonSize - 4, 0.5, 0)
     image.assign(
-        self.collapseButton,
+        self.collapseGlyph,
         "Image",
         if self.prefs.collapsed then "lucide:chevron-down" else "lucide:chevron-up"
     )
-    image.assign(self.lockButton, "Image", if self.prefs.locked then "lucide:lock" else "lucide:lock-open")
+    image.assign(self.lockGlyph, "Image", if self.prefs.locked then "lucide:lock" else "lucide:lock-open")
 
     self.emptyLabel.Visible = shownCount == 0
     self.emptyLabel.Size = UDim2.new(1, 0, 0, height)
 
     -- the list as tall as its content, up to ~10 rows or 45% of the screen; past that it scrolls
-    local content = 8
+    local content = bodyPadding * 2
         + (math.max(shownCount, if shownCount == 0 then 1 else 0)) * (height + 2)
         + groupCount * (groupHeight + 2)
     local screen = self.window.screenGui and self.window.screenGui.AbsoluteSize or Vector2.zero
     local scale = self.scale.Scale
-    local cap = 8 + maxVisibleRows * (height + 2) + groupCount * (groupHeight + 2)
+    local cap = bodyPadding * 2 + maxVisibleRows * (height + 2) + groupCount * (groupHeight + 2)
     if screen.Y > 0 then
         cap = math.min(cap, math.max(screen.Y * maxScreenShare / scale - header, height * 2))
     end
@@ -24411,12 +24484,14 @@ function KeybindPanel:_applyVisibility(animate)
     end
     to(self.main, { BackgroundTransparency = 0 })
     to(self.stroke, { Transparency = 0.8 })
+    to(self.shadow, { Transparency = 0.55 })
+    to(self.iconBadge, { BackgroundTransparency = 0.84 })
     to(self.iconLabel, { ImageTransparency = 0 })
     to(self.title, { TextTransparency = 0 })
-    to(self.countLabel, { TextTransparency = 0.45 })
-    to(self.collapseButton, { ImageTransparency = 0.4 })
-    to(self.lockButton, { ImageTransparency = if self.prefs.locked then 0.1 else 0.4 })
-    to(self.divider, { BackgroundTransparency = 0.9 })
+    to(self.countLabel, { TextTransparency = 0, BackgroundTransparency = 0.86 })
+    to(self.collapseGlyph, { ImageTransparency = self:_glyphRest(self.collapseButton) })
+    to(self.lockGlyph, { ImageTransparency = self:_glyphRest(self.lockButton) })
+    to(self.divider, { BackgroundTransparency = 0.92 })
     to(self.emptyLabel, { TextTransparency = 0.55 })
 end
 
@@ -24442,7 +24517,7 @@ function KeybindPanel:_setPref(key, value, save)
                 panel:_applyVisibility(true)
             end
             if key == "locked" then
-                panel.lockButton.ImageTransparency = if value then 0.1 else 0.4
+                panel.lockGlyph.ImageTransparency = panel:_glyphRest(panel.lockButton)
             end
             panel:_layout()
             if key == "scale" then
@@ -24624,15 +24699,15 @@ function Row:_build()
         ZIndex = 22,
         Parent = panel.body,
     }, { BackgroundColor3 = "ContentColor" })
-    window:Create("UICorner", { CornerRadius = UDim.new(0, 6), Parent = self.frame })
+    window:Create("UICorner", { CornerRadius = UDim.new(0, 8), Parent = self.frame })
 
     if self.icon then
         self.iconLabel = window:Create("ImageLabel", {
             Size = UDim2.fromOffset(16, 16),
-            Position = UDim2.new(0, 8, 0.5, 0),
+            Position = UDim2.new(0, 9, 0.5, 0),
             AnchorPoint = Vector2.new(0, 0.5),
             BackgroundTransparency = 1,
-            ImageTransparency = 0.2,
+            ImageTransparency = 0.45,
             ZIndex = 23,
             Parent = self.frame,
         }, { ImageColor3 = "ContentColor" })
@@ -24640,7 +24715,7 @@ function Row:_build()
     end
     self.nameLabel = window:Create("TextLabel", {
         Text = locale.t(self.name),
-        Position = UDim2.fromOffset(if self.icon then 32 else 10, 0),
+        Position = UDim2.fromOffset(if self.icon then 33 else 10, 0),
         Size = UDim2.new(1, -100, 1, 0),
         BackgroundTransparency = 1,
         TextSize = 13,
@@ -24650,26 +24725,40 @@ function Row:_build()
         Parent = self.frame,
     }, { TextColor3 = "ContentColor", FontFace = "Font" })
 
-    -- the state pill: ON in the accent (accent text on an accent wash), OFF dimmed
-    self.pill = window:Create("TextLabel", {
-        Text = "OFF",
-        Size = UDim2.fromOffset(36, 18),
+    -- the state: a small switch like the window's own, accent knob on the right when on
+    self.track = window:Create("Frame", {
+        Name = "Switch",
+        Size = UDim2.fromOffset(trackWidth, trackHeight),
         AnchorPoint = Vector2.new(1, 0.5),
-        Position = UDim2.new(1, -6, 0.5, 0),
-        BackgroundTransparency = 0.9,
+        Position = UDim2.new(1, -8, 0.5, 0),
         BorderSizePixel = 0,
-        TextSize = 11,
         ZIndex = 23,
         Parent = self.frame,
-    }, { FontFace = "TitleFont" })
-    window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = self.pill })
+    }, { BackgroundColor3 = "ToggleTrack", BackgroundTransparency = "ToggleTrackTransparency" })
+    window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = self.track })
+    window:Create("UIStroke", {
+        Transparency = 0.85,
+        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+        Parent = self.track,
+    }, { Color = "SurfaceStroke" })
+    self.knob = window:Create("Frame", {
+        Size = UDim2.fromOffset(knobWidth, knobHeight),
+        AnchorPoint = Vector2.new(0, 0.5),
+        Position = knobOff,
+        BorderSizePixel = 0,
+        ZIndex = 24,
+        Parent = self.track,
+    })
+    window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = self.knob })
+    self.knobStroke = window:Create("UIStroke", { Transparency = 0.7, Parent = self.knob })
+    self.knobGlow = window:CreateGlow(self.knob, "AccentColor", 10, 1)
 
-    -- the key chip: a field pill that hugs the key name; a click records through the Keybind
+    -- the key chip: a keycap that hugs the key name; a click records through the Keybind
     self.chip = window:Create("TextButton", {
         Name = "Key",
         Text = "—",
         AutoButtonColor = false,
-        Size = UDim2.fromOffset(32, 20),
+        Size = UDim2.fromOffset(24, 20),
         AnchorPoint = Vector2.new(1, 0.5),
         BorderSizePixel = 0,
         TextSize = 11,
@@ -24680,32 +24769,43 @@ function Row:_build()
         BackgroundColor3 = "FieldBackground",
         BackgroundTransparency = "FieldTransparency",
         TextColor3 = "ContentColor",
-        FontFace = "Font",
+        FontFace = "TitleFont",
     })
-    window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = self.chip })
+    window:Create("UICorner", { CornerRadius = UDim.new(0, 5), Parent = self.chip })
     self.chipStroke = window:Create("UIStroke", {
-        Transparency = 0.85,
+        Transparency = 0.8,
         ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
         Parent = self.chip,
     }, { Color = "SurfaceStroke" })
     self.holdTag = window:Create("TextLabel", {
-        Text = locale.resolve("hold"),
-        Size = UDim2.fromOffset(0, 16),
+        Text = string.upper(tostring(locale.resolve("hold"))),
+        Size = UDim2.fromOffset(0, 14),
         AutomaticSize = Enum.AutomaticSize.X,
         AnchorPoint = Vector2.new(1, 0.5),
         BackgroundTransparency = 1,
-        TextSize = 10,
-        TextTransparency = 0.5,
+        TextSize = 9,
+        TextTransparency = 0.45,
         Visible = false,
         ZIndex = 23,
         Parent = self.frame,
-    }, { TextColor3 = "ContentColor", FontFace = "Font" })
+    }, { TextColor3 = "ContentColor", FontFace = "TitleFont" })
+    window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = self.holdTag })
+    window:Create("UIStroke", {
+        Transparency = 0.8,
+        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+        Parent = self.holdTag,
+    }, { Color = "ContentColor" })
+    window:Create("UIPadding", {
+        PaddingLeft = UDim.new(0, 4),
+        PaddingRight = UDim.new(0, 4),
+        Parent = self.holdTag,
+    })
 
     local frame = self.frame
     table.insert(
         self.connections,
         window:Connect(frame.MouseEnter, function()
-            variables.tweenService:Create(frame, stateInfo, { BackgroundTransparency = 0.94 }):Play()
+            variables.tweenService:Create(frame, stateInfo, { BackgroundTransparency = 0.95 }):Play()
         end)
     )
     table.insert(
@@ -24817,22 +24917,34 @@ function Row:_refreshState(animate)
         return
     end
     local on = self.toggle.value == true
+    self.isOn = on
     local theme = self.window.theme
-    local goal = {
-        BackgroundColor3 = if on then theme.AccentColor else theme.ContentColor,
-        BackgroundTransparency = if on then 0.8 else 0.92,
-        TextColor3 = if on then theme.AccentColor else theme.ContentColor,
-        TextTransparency = if on then 0 else 0.55,
-    }
-    self.pill.Text = if on then "ON" else "OFF"
-    if animate then
-        variables.tweenService:Create(self.pill, stateInfo, goal):Play()
-    else
-        for key, value in goal do
-            self.pill[key] = value
+    local function to(instance, goal)
+        if animate then
+            variables.tweenService:Create(instance, stateInfo, goal):Play()
+        else
+            for key, value in goal do
+                (instance :: any)[key] = value
+            end
         end
     end
-    self.nameLabel.TextTransparency = if on then 0 else 0.25
+    to(self.knob, {
+        Position = if on then knobOn else knobOff,
+        BackgroundColor3 = if on then theme.AccentColor else theme.ToggleKnobOff,
+        BackgroundTransparency = if on then 0 else theme.ToggleKnobOffTransparency,
+    })
+    to(self.knobStroke, {
+        Color = if on then theme.AccentStroke else Color3.fromRGB(255, 255, 255),
+        Transparency = if on then 0 else 0.7,
+    })
+    to(self.knobGlow, { Transparency = if on then theme.AccentGlow else 1 })
+    to(self.nameLabel, { TextTransparency = if on then 0 else 0.3 })
+    if self.iconLabel then
+        to(self.iconLabel, {
+            ImageColor3 = if on then theme.AccentColor else theme.ContentColor,
+            ImageTransparency = if on then 0 else 0.45,
+        })
+    end
     local panel = self.panel
     if not panel.destroyed then
         -- the count, and the "only on" filter, follow the state
@@ -24873,38 +24985,36 @@ function Row:_pulse()
         end
         self._pulsing = false
         if not self.removed then
-            variables.tweenService:Create(self.chipStroke, stateInfo, { Transparency = 0.85 }):Play()
+            variables.tweenService:Create(self.chipStroke, stateInfo, { Transparency = 0.8 }):Play()
         end
     end)
 end
 
 -- Places the row's pieces for a row height; returns the panel width this row needs.
 function Row:_layout(height, touch, font): number
+    local titleFont = self.window.theme.TitleFont or font
     self.frame.Size = UDim2.new(1, 0, 0, height)
-    local right = 6
-    local pillWidth = 36
-    self.pill.Size = UDim2.fromOffset(pillWidth, math.min(18, height - 6))
-    right += pillWidth
+    local right = 8 + trackWidth
     local showChip = self.keybind ~= nil and not touch
     self.chip.Visible = showChip
     if showChip then
-        local chipWidth = math.max(32, functions.textWidth(font, 11, self.chip.Text) + 16)
-        self.chip.Size = UDim2.fromOffset(chipWidth, math.min(20, height - 4))
-        self.chip.Position = UDim2.new(1, -(right + 6), 0.5, 0)
-        right += 6 + chipWidth
+        local chipWidth = math.max(24, functions.textWidth(titleFont, 11, self.chip.Text) + 14)
+        self.chip.Size = UDim2.fromOffset(chipWidth, math.min(20, height - 8))
+        self.chip.Position = UDim2.new(1, -(right + 8), 0.5, 0)
+        right += 8 + chipWidth
         if self.holdTag.Visible then
-            self.holdTag.Position = UDim2.new(1, -(right + 5), 0.5, 0)
-            right += 5 + functions.textWidth(font, 10, self.holdTag.Text)
+            self.holdTag.Position = UDim2.new(1, -(right + 6), 0.5, 0)
+            right += 6 + functions.textWidth(titleFont, 9, self.holdTag.Text) + 8
         end
     end
-    local left = if self.icon then 32 else 10
+    local left = if self.icon then 33 else 10
     if self.iconLabel then
         local size = if touch then 18 else 16
         self.iconLabel.Size = UDim2.fromOffset(size, size)
     end
     self.nameLabel.Size = UDim2.new(1, -(left + right + 8), 1, 0)
     self.nameLabel.TextSize = if touch then 14 else 13
-    return 8 + left + functions.textWidth(font, self.nameLabel.TextSize, self.nameLabel.Text) + 12 + right
+    return 12 + left + functions.textWidth(font, self.nameLabel.TextSize, self.nameLabel.Text) + 14 + right
 end
 
 function Row:_dispose()
