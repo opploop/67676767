@@ -3756,7 +3756,7 @@ function Collapsible:_setShown(shown, animate)
             BackgroundTransparency = if shown then cardTransparency(w.theme.ElementTransparency) else 1,
         }, animate)
     end
-    self._group:_setShown(shown, animate)
+    self._group:_setShown(shown, animate and self.expanded)
 end
 
 function Collapsible:_refreshTheme()
@@ -10679,16 +10679,19 @@ function Dropdown:Remove(option)
     self:_applyFilter(if self._searchOpen then self.searchInput.Text else "")
 end
 
+function Dropdown:_drawValue(animate)
+    for _, data in self._optionFrames do
+        self._renderOptionState(data, animate)
+    end
+    self._updateSelectedLabel()
+end
+
 function Dropdown:Set(value, skipCallback)
     local newValue = normalizeValue(value, self.multiSelect)
     -- keep the full request so options that arrive later can restore it (see Refresh)
     self._desiredValue = newValue
     self.value = intersectWithOptions(newValue, self.options)
-
-    for _, data in self._optionFrames do
-        self._renderOptionState(data, true)
-    end
-    self._updateSelectedLabel()
+    self.window:_drawControl(self)
 
     if not skipCallback then
         self.window:_runGuarded(self, self.callback, self:_callbackValue())
@@ -15528,9 +15531,7 @@ end
 -- hidden or mid-reveal, and this must not fight that.
 function Group:_applyDependency(animate)
     local shown = self:_actualShown(self._windowWantsShown)
-    for _, el in self.elements do
-        el:_setShown(shown, animate)
-    end
+    self.window:_applyShown(self.elements, shown, animate, self)
 end
 
 -- Padding is one property for the whole row, so it has to suit whatever the row ends up
@@ -15831,9 +15832,7 @@ end
 function Group:_setShown(shown, animate)
     self._windowWantsShown = shown
     local actual = self:_actualShown(shown)
-    for _, el in self.elements do
-        el:_setShown(actual, animate)
-    end
+    self.window:_applyShown(self.elements, actual, animate, self)
 end
 
 -- same reason: forward a runtime theme refresh down to the children (nested groups recurse).
@@ -28247,7 +28246,7 @@ function Panel:_setShown(shown, animate)
     w:_reveal(self.iconLabel, { ImageTransparency = if shown then 0 else 1 }, animate)
     w:_reveal(self.divider, { BackgroundTransparency = if shown then dividerRest else 1 }, animate)
 
-    for _, page in self.pages do
+    for index, page in self.pages do
         local pill = page.pill
         w:_reveal(pill.frame, { BackgroundTransparency = if shown then w.theme.FieldTransparency else 1 }, animate)
         w:_reveal(pill.label, { TextTransparency = if shown then pillRestText else 1 }, animate)
@@ -28255,7 +28254,7 @@ function Panel:_setShown(shown, animate)
         if pill.icon then
             w:_reveal(pill.icon, { ImageTransparency = if shown then pillRestIcon else 1 }, animate)
         end
-        page:_setShown(shown, animate)
+        page:_setShown(shown, animate and index == self.selectedIndex) -- nobody sees the others
     end
 end
 
@@ -33376,7 +33375,7 @@ function search.build(window)
         CanvasSize = UDim2.new(0, 0, 0, 0),
         ScrollBarThickness = 0,
         ScrollingDirection = Enum.ScrollingDirection.Y,
-        LayoutOrder = 2000, -- sits after every tab page
+        LayoutOrder = 2000 * 1000, -- sits after every tab page (see pageOrder in tab.luau)
 
         Parent = window.elements,
     })
@@ -35662,14 +35661,23 @@ function Slider:_fireCallback(value)
     self.window:_runGuarded(self, self.callback, value)
 end
 
+-- up: which way the digits roll
+function Slider:_drawValue(animate, up)
+    if self.valueOdo then
+        if animate then
+            self.valueOdo:to(self:_format(self.value), up)
+        else
+            self.valueOdo:snap(self:_format(self.value))
+        end
+    end
+    self:_renderProgress(if animate then tweenInfo else nil)
+end
+
 function Slider:Set(value, skipCallback)
     value = snapTo(self.range, self.increment, value)
     self.value = value
-    if self.valueOdo then
-        self.valueOdo:to(self:_format(value), value >= (self._lastValue or value))
-    end
+    self.window:_drawControl(self, value >= (self._lastValue or value))
     self._lastValue = value
-    self:_renderProgress(tweenInfo)
 
     if not skipCallback then
         self:_fireCallback(value)
@@ -38639,6 +38647,9 @@ function SubTabs.new(tab)
     window:OnThemeChanged(function()
         self:_syncFade(true)
     end)
+    window:Connect(self.pageArea:GetPropertyChangedSignal("AbsoluteSize"), function()
+        window:_queueSlotFit()
+    end)
     self.pagePadding = window:Create("UIPadding", {
         PaddingTop = UDim.new(0, pagesTop),
         PaddingBottom = UDim.new(0, pagesBottom),
@@ -38833,6 +38844,7 @@ function SubTabs:Create(properties)
     if self._shown then
         page:_setShown(true, false)
     end
+    window:_queueBuiltParking()
 
     return page
 end
@@ -38860,17 +38872,21 @@ function SubTabs:Select(target, noAnimation)
     local animate = not noAnimation and self._shown and self.window:_interactive()
 
     if previous then
+        previous.scroll = self.pageArea.CanvasPosition
         previous.frame.Visible = false
         previous.frame.Position = UDim2.new()
         self:_paint(previous, "unselected", animate)
     end
+    self.window:_unpark(page.frame)
     page.frame.Visible = true
+    self.window:_showSoon(page.elements, page)
     if self.window._pendingWhenShown then
         self.window:_flushShown()
     end
     self:_paint(page, "selected", animate)
-    self.pageArea.CanvasPosition = Vector2.zero
     self:_syncCanvas()
+    self:_scrollPageTo(page, page.scroll or Vector2.zero)
+    self.window:_queueParking(pageInfo.Time) -- the one just left, once this one is in place
 
     if animate then
         page.frame.Position = UDim2.fromOffset(0, pageDrop)
@@ -38895,6 +38911,22 @@ function SubTabs:Select(target, noAnimation)
         strip.CanvasPosition = Vector2.new(math.max(0, left - pillGap), 0)
     end
     return true
+end
+
+-- Put the area where `page` was left. The canvas takes its height on the next layout, so a scroll
+-- it could not hold yet is given once more after it.
+function SubTabs:_scrollPageTo(page, at: Vector2)
+    local area = self.pageArea
+    area.CanvasPosition = at
+    local now = area.CanvasPosition
+    if now == at then
+        return
+    end
+    task.defer(function()
+        if not self._removed and not self.window.unloaded and self.selected == page and area.CanvasPosition == now then
+            area.CanvasPosition = at
+        end
+    end)
 end
 
 -- How far the row can run sideways: 0 while every pill fits.
@@ -39019,7 +39051,7 @@ function SubTabs:_setShown(shown, animate)
     for _, page in self.pages do
         local state = if not shown then "hidden" elseif page == self.selected then "selected" else "unselected"
         self:_paint(page, state, animate)
-        page:_setShown(shown, animate)
+        page:_setShown(shown, animate and page == self.selected) -- nobody sees the others
     end
 end
 
@@ -39127,6 +39159,11 @@ function Tab.new(window, properties)
     end
 
     -- Tab Page
+    -- An order of its own per page: tabs that share a customOrder follow each other as built, and
+    -- a page put back after being parked has to land in the same place (see windowParking.luau).
+    self.window._pageSequence = (self.window._pageSequence or 0) + 1
+    local pageOrder = math.floor(math.clamp(self.customOrder, -2e6, 2e6) * 1000)
+        + math.min(self.window._pageSequence, 999)
     self.tabPage = self.window:Create("ScrollingFrame", {
         Name = self.name,
         Size = UDim2.new(1, -20, 1, 0),
@@ -39139,7 +39176,7 @@ function Tab.new(window, properties)
         ScrollBarThickness = 0,
         ScrollingDirection = Enum.ScrollingDirection.Y,
 
-        LayoutOrder = self.customOrder or 0,
+        LayoutOrder = pageOrder,
 
         Parent = self.window.elements,
     })
@@ -39290,6 +39327,7 @@ function Tab:Select(noAnimation)
     end
     self.window.selectedTab = self
     self.window:_jumpTo(self.tabPage)
+    self.window:_showSoon(self.elements)
     if not noAnimation then
         self.window:_firePageShown(self)
     end
@@ -40852,8 +40890,8 @@ end
 -- forwards reveal/theme calls the same shape Group itself uses, so a Tabbox nested inside
 -- another Group's reveal/theme pass reaches every page (and everything inside it)
 function Tabbox:_setShown(shown, animate)
-    for _, page in self.pages do
-        page:_setShown(shown, animate)
+    for index, page in self.pages do
+        page:_setShown(shown, animate and index == self.selectedIndex) -- nobody sees the others
     end
 end
 
@@ -43252,35 +43290,34 @@ function Toggle:IsLocked(): boolean
     return self.locked == true
 end
 
-function Toggle:_animateIndicator()
+function Toggle:_drawValue(animate)
     local info = TweenInfo.new(0.6, Enum.EasingStyle.Exponential, Enum.EasingDirection.Out)
+    local function apply(instance, goals)
+        if animate then
+            variables.tweenService:Create(instance, info, goals):Play()
+            return
+        end
+        for property, goal in goals do
+            instance[property] = goal
+        end
+    end
     if self.indicatorGlow then
-        variables.tweenService
-            :Create(self.indicatorGlow, info, { Transparency = self.value and self.window.theme.AccentGlow or 1 })
-            :Play()
+        apply(self.indicatorGlow, { Transparency = self.value and self.window.theme.AccentGlow or 1 })
     end
     if self.value then
-        variables.tweenService
-            :Create(self.indicator, info, {
-                Position = UDim2.new(1, -31, 0.5, 0),
-                BackgroundColor3 = self.window.theme.AccentColor,
-                BackgroundTransparency = 0,
-            })
-            :Play()
-        variables.tweenService
-            :Create(self.indicatorStroke, info, { Color = self.window.theme.AccentStroke, Transparency = 0 })
-            :Play()
+        apply(self.indicator, {
+            Position = UDim2.new(1, -31, 0.5, 0),
+            BackgroundColor3 = self.window.theme.AccentColor,
+            BackgroundTransparency = 0,
+        })
+        apply(self.indicatorStroke, { Color = self.window.theme.AccentStroke, Transparency = 0 })
     else
-        variables.tweenService
-            :Create(self.indicator, info, {
-                Position = UDim2.new(1, -55, 0.5, 0),
-                BackgroundColor3 = self.window.theme.ToggleKnobOff,
-                BackgroundTransparency = self.window.theme.ToggleKnobOffTransparency,
-            })
-            :Play()
-        variables.tweenService
-            :Create(self.indicatorStroke, info, { Color = Color3.fromRGB(255, 255, 255), Transparency = 0.7 })
-            :Play()
+        apply(self.indicator, {
+            Position = UDim2.new(1, -55, 0.5, 0),
+            BackgroundColor3 = self.window.theme.ToggleKnobOff,
+            BackgroundTransparency = self.window.theme.ToggleKnobOffTransparency,
+        })
+        apply(self.indicatorStroke, { Color = Color3.fromRGB(255, 255, 255), Transparency = 0.7 })
     end
 end
 
@@ -43405,7 +43442,7 @@ function Toggle:Set(value, skipCallback)
     self.value = value
 
     if changed then
-        self:_animateIndicator()
+        self.window:_drawControl(self)
         -- internal listeners (a KeybindPanel row) see every change, a silent Set included
         if self._stateListeners then
             for _, listener in table.clone(self._stateListeners) do
@@ -46258,6 +46295,7 @@ function Window.new(properties)
     self:Connect(self.elementsLayout.Stopped, function(page)
         self:_finishPageTransition(page)
     end)
+    self:_initParking()
 
     -- Tabs Preparation - each tab builds its own row/pill (see tabSelector.luau) and owns its own
     -- selected/hover/unselected background, ported from upstream Rayfield Gen2 1.2. Sidebar mode:
@@ -46754,6 +46792,12 @@ function Window.new(properties)
     self:_bindTopbarDrag()
     self:_initLayout(properties)
     self:_applyWindowSize()
+    -- Behind the loading splash the card snaps to its full size (see _firstShow), so give it that
+    -- size now. Built at the small one, every page was laid out again in the frame it opened: 260ms
+    -- for 38,000 objects.
+    if self:_playsSplash() then
+        self.main.Size = self.size
+    end
     self:Connect(self.contentScale:GetPropertyChangedSignal("Scale"), function()
         self:_layoutContentViewport()
     end)
@@ -46805,6 +46849,7 @@ require(script.Parent.windowExperience)
 require(script.Parent.windowJourney)
 require(script.Parent.windowUsability)
 require(script.Parent.windowLayout)
+require(script.Parent.windowParking)
 
 return Window
 ]=====]
@@ -47846,58 +47891,6 @@ function Window:LoadSettings()
     return persistence.loadSettings(self)
 end
 
--- Fade the open tab's elements out - the only ones actually on screen, since the page
--- navigation keeps the other tabs' elements invisible. Shared by Hide and minimise.
-function Window:_fadeSelectedElementsOut()
-    if self.selectedTab then
-        for _, element in ipairs(self.selectedTab.elements) do
-            element:_setShown(false, true)
-        end
-    end
-end
-
--- Reveal the open tab's elements with a quick top-to-bottom stagger, but only for the ones
--- actually within the scroll viewport - whatever's scrolled off (above or below) just snaps in,
--- since nobody's looking at it. So reopening a page scrolled halfway down animates from where
--- you left off, not from the very top. Everything is measured live off the scrolling frame's
--- real viewport + each element's real position, so it's correct at any window size, any scroll.
--- Other tabs snap ready off-screen too. `budget` caps how long the stagger runs before the
--- remaining on-screen elements come in together, so a tall viewport doesn't crawl.
-function Window:_revealElements(perElementDelay, budget)
-    for _, tab in pairs(self.tabs) do
-        if tab ~= self.selectedTab then
-            for _, element in ipairs(tab.elements) do
-                element:_setShown(true, false)
-            end
-        end
-    end
-
-    local tab = self.selectedTab
-    if not tab then
-        return
-    end
-
-    local page = tab.tabPage
-    local viewTop = page.AbsolutePosition.Y
-    local viewBottom = viewTop + page.AbsoluteWindowSize.Y
-
-    local maxStaggered = math.floor(budget / perElementDelay)
-    local staggered = 0
-    for _, element in ipairs(tab.elements) do
-        local top = element.main.AbsolutePosition.Y
-        local onScreen = (top + element.main.AbsoluteSize.Y) > viewTop and top < viewBottom
-        if onScreen then
-            element:_setShown(true, true)
-            staggered += 1
-            if staggered <= maxStaggered then
-                task.wait(perElementDelay)
-            end
-        else
-            element:_setShown(true, false) -- off-screen: no point animating what isn't visible
-        end
-    end
-end
-
 function Window:Show()
     -- idempotent: replaying the restore on a visible window teleports it to a stale position
     if self.animating or not self.hidden then
@@ -47905,6 +47898,11 @@ function Window:Show()
     end
     self.animating = true
     self._revealing = true
+
+    -- the elements only come in at the end of the first open: until then, what drawing the restored
+    -- values costs is spread over its frames
+    local firstOpen = not self.hasShownOnce
+    self._holdDraws = firstOpen
 
     -- autoLoad reflects the saved config once, on first open. Re-loading on every show would
     -- wipe any changes the user made and closed without saving. a load that throws must not
@@ -47927,6 +47925,7 @@ function Window:Show()
     -- missing, so a consumer can treat it as "the window's state has settled" rather than having
     -- to know whether a config existed - see Window:OnConfigLoaded.
     self:_fireConfigLoaded()
+    self._holdDraws = false
 
     self.hidden = false
     self.minimised = false
@@ -47934,7 +47933,11 @@ function Window:Show()
     -- a ChangeTheme landed while we were collapsed; apply it before anything fades back in
     if self._themeRefreshPending then
         self._themeRefreshPending = false
-        self:_refreshElementThemes()
+        if firstOpen then
+            self:_holdThemeRefresh()
+        else
+            self:_refreshElementThemes()
+        end
     end
 
     self.collapsedInteract.Visible = false -- first thing on click: stop it eating any more input
@@ -48072,6 +48075,7 @@ function Window:_quickRestore()
     task.delay(contentAt + 0.4, function()
         self.animating = false
         self._revealing = false
+        self:_queueParking() -- a page left while the window was closed
     end)
 end
 
@@ -48372,8 +48376,9 @@ function Window:_firstShow()
     self.tabDock.Visible = true
     self.drag.drag.Visible = false
     self.main.Visible = true
+    self:_startHeldDraws()
 
-    if self.loading and self.settings.loadingAnimationEnabled then
+    if self:_playsSplash() then
         -- Loading splash: main snaps straight to its resting size/opacity instead of growing in
         -- - nothing else on it is visible yet anyway (every bit of chrome below is still at its
         -- hidden transparency, untouched until the splash clears), so there's nothing to hide
@@ -48513,6 +48518,7 @@ function Window:_firstShow()
         self:_setTabSectionsShown(true, TweenInfo.new(0.4, Enum.EasingStyle.Quint, Enum.EasingDirection.Out))
     end)
 
+    self:_runHeldDraws(math.huge) -- whatever is left has to be done before the elements appear
     self:_revealElements(0.03, 2)
 
     -- the drag bar is the last thing in; 1s here was pure dead time at the end of an open that
@@ -48542,6 +48548,7 @@ function Window:_firstShow()
 
     self.animating = false
     self._revealing = false
+    self:_openParking()
     -- a tab selected while the window was still opening (a Navigate during the loading splash)
     -- could not be scrolled to on the track then; now the track has its size, it can
     tabSelector.revealSelected(self, true)
@@ -48749,6 +48756,7 @@ function Window:_trackTabPage(tab)
     if self._settledPage and self._settledPage ~= page and not self._pageTransition then
         self._culledPages[page] = page.CanvasPosition
     end
+    self:_queueBuiltParking()
     self:ConnectFor(tab, page.ChildAdded, function(child)
         if not self._culledPages[page] or not child:IsA("GuiObject") then
             return
@@ -48816,10 +48824,14 @@ function Window:_finishPageTransition(page)
             end
         end
     end
+    self:_queueParking()
 end
 
 -- Tab:Select owns the selection and pill; both it and search navigate through this method.
 function Window:_jumpTo(page)
+    if page then
+        self:_unpark(page)
+    end
     if not page or page.Parent ~= self.elements or self._pageTransition == page then
         return
     end
@@ -50881,6 +50893,7 @@ function Window:DestroySubtree(root)
     if not root then
         return
     end
+    self:_releaseParked(root)
 
     local inSubtree = { [root] = true }
     for _, descendant in root:GetDescendants() do
@@ -52210,6 +52223,10 @@ function Window:Unload()
     table.clear(self.localeProperties)
     table.clear(self.controls)
     table.clear(self.tabs)
+    table.clear(self._parkSlots)
+    table.clear(self._shownJobs)
+    table.clear(self._heldDraws)
+    table.clear(self._shownDone)
     for _, key in
         {
             "_unloadCallbacks",
@@ -54026,6 +54043,7 @@ local function toggleMinimise(self, restorePosition: UDim2?)
             self.main.ClipsDescendants = false
             self.resize.grip.Visible = self.settings.resizeGripEnabled and not self.maximized
             self.animating = false
+            self:_queueParking() -- a page left while the window was rolled up
         end)
     else
         self.minimised = true
@@ -54766,6 +54784,546 @@ function Window:SetHaptics(enabled)
     self.settings.haptics = enabled
     hapticEngine.setEnabled(enabled)
     self:SaveSettings()
+end
+
+return Window
+]=====]
+
+sources["components/windowParking"] = [=====[
+--!nonstrict
+
+-- Copyright (c) 2026 Corridon Capital
+-- This Source Code Form is subject to the terms of the Mozilla Public
+-- License, v. 2.0. If a copy of the MPL was not distributed with this
+-- file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+-- Keeps what nobody is looking at from costing frames when the window opens and closes.
+--
+-- Parking: opening and closing animate main's size and position, and every step of that makes
+-- Roblox lay out everything under main again - the pages of the other tabs too, whether or not
+-- they are Visible. A hub with 38,000 objects lost four frames of 90-160ms each time. So a page
+-- that is not on show leaves main for a slot of its own: a frame of the same pixel size under a
+-- hidden root on the ScreenGui, which never moves. It comes back before it is shown again.
+-- Parked pages are ordinary instances the whole time: Set, themes, locale, flags and elements
+-- created or removed on them work as they do on any page.
+--
+-- Shown jobs: revealing or hiding the elements the player cannot see is spread over frames
+-- instead of landing in one.
+local core = require(script.Parent.windowCore)
+local Window = core.Window
+local variables = core.variables
+local log = core.log
+
+-- how long the page area has to hold still before the slots take a new size from it
+local fitDelay = 0.25
+-- a tab or sub tab built after the window opened: let its elements land before moving it
+local buildDelay = 1
+-- per frame, for elements out of sight
+local jobBudget = 0.002
+-- per frame, for restored controls drawn during the first open: each costs Roblox several times this
+-- in layout
+local drawBudget = 0.001
+-- a page being opened before its turn came gets this much at once
+local openBudget = 0.008
+
+function Window:_initParking()
+    self.parksPages = true
+    self._parkSlots = {} -- page -> { page, home, frame, place, parked }
+    self._parkHomeSizes = setmetatable({}, { __mode = "k" }) -- home -> its size with the window open
+    self._shownJobs = {}
+    self._shownDone = setmetatable({}, { __mode = "k" })
+    self._shownPass = 0
+    self._heldDraws = {}
+
+    self._parkingLot = self:Create("Frame", {
+        Name = "ParkingLot",
+        Size = UDim2.new(),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        Visible = false,
+
+        Parent = self.screenGui,
+    })
+    -- the page area's own scale, so nothing on a parked page is measured differently
+    self._parkingScale = self:Create("UIScale", {
+        Scale = self.contentScale.Scale,
+        Parent = self._parkingLot,
+    })
+    self:Connect(self.contentScale:GetPropertyChangedSignal("Scale"), function()
+        self._parkingScale.Scale = self.contentScale.Scale
+        self:_queueSlotFit()
+    end)
+    self:Connect(self.elements:GetPropertyChangedSignal("AbsoluteSize"), function()
+        self:_queueSlotFit()
+    end)
+end
+
+-- The first open is complete: pages may leave from here on.
+function Window:_openParking()
+    self._parkingOpen = true
+    self:_queueParking(fitDelay)
+end
+
+-- The page area's size is only the real one while the window is open and still.
+function Window:_parkSteady(): boolean
+    return not self.hidden and not self.minimised and not self.animating
+end
+
+function Window:_parkSize(home): Vector2?
+    if self:_parkSteady() then
+        local size = home.AbsoluteSize
+        if size.X > 0 and size.Y > 0 then
+            self._parkHomeSizes[home] = size
+        end
+    end
+    return self._parkHomeSizes[home]
+end
+
+-- Give the slot its home's size. Returns true when that changed anything.
+function Window:_fitSlot(slot): boolean
+    local size = self:_parkSize(slot.home)
+    if not size then
+        return false
+    end
+    local scale = math.max(self.contentScale.Scale, 0.01)
+    local wanted = UDim2.fromOffset(math.round(size.X / scale), math.round(size.Y / scale))
+    if slot.frame.Size == wanted then
+        return false
+    end
+    slot.frame.Size = wanted
+    return true
+end
+
+-- Move page out of home. holdsPlace leaves an empty frame behind in its spot, so the page layout
+-- keeps the order and the distance between tabs that its slide is made of.
+function Window:_park(page, home, holdsPlace: boolean?)
+    if page.Parent ~= home or not self:_parkSize(home) then
+        return
+    end
+    local slot = self._parkSlots[page]
+    if not slot then
+        slot = { page = page, home = home }
+        slot.frame = self:Create("Frame", {
+            Name = "Slot",
+            BackgroundTransparency = 1,
+            BorderSizePixel = 0,
+            Parent = self._parkingLot,
+        })
+        if holdsPlace then
+            slot.place = self:Create("Frame", {
+                Name = "Parked",
+                Size = page.Size,
+                Position = page.Position,
+                AnchorPoint = page.AnchorPoint,
+                BackgroundTransparency = 1,
+                BorderSizePixel = 0,
+            })
+        end
+        self._parkSlots[page] = slot
+    end
+    self:_fitSlot(slot)
+    slot.parked = true
+    if slot.place then
+        slot.place.LayoutOrder = page.LayoutOrder
+        slot.place.Parent = home
+    end
+    page.Parent = slot.frame
+end
+
+-- Bring a page back where it belongs. Harmless on one that never left.
+function Window:_unpark(page)
+    local slot = self._parkSlots and self._parkSlots[page]
+    if not slot or not slot.parked then
+        return
+    end
+    slot.parked = false
+    if page.Parent == slot.frame then
+        page.Parent = slot.home
+    end
+    if slot.place then
+        slot.place.Parent = nil
+    end
+end
+
+-- What can leave next. Sub pages go before the tab pages that hold them, so a tab leaves (and
+-- later returns) with only the sub page it has open.
+function Window:_nextToPark(): (any, any, boolean)
+    for _, tab in self.tabs do
+        local row = tab._subTabs
+        if row and not row._removed and self:_parkSize(row.pageArea) then
+            for _, page in row.pages do
+                if page ~= row.selected and page.frame.Parent == row.pageArea then
+                    return page.frame, row.pageArea, false
+                end
+            end
+        end
+    end
+    -- mid-slide the page being left is still on screen; _finishPageTransition asks again
+    if self._pageTransition or not self:_parkSize(self.elements) then
+        return nil, nil, false
+    end
+    local selected = self.selectedTab and self.selectedTab.tabPage
+    local current = self.elementsLayout.CurrentPage
+    for _, tab in self.tabs do
+        local page = tab.tabPage
+        if
+            page
+            and page ~= selected
+            and page ~= current
+            and page ~= self.searchPage
+            and page.Parent == self.elements
+        then
+            return page, self.elements, true
+        end
+    end
+    return nil, nil, false
+end
+
+function Window:_queueParking(delay: number?)
+    if not self._parkingOpen or self.unloaded then
+        return
+    end
+    self._parkAt = math.max(self._parkAt or 0, os.clock() + (delay or 0))
+    self:_startParkStep()
+end
+
+function Window:_queueSlotFit()
+    if not self._parkingOpen or self.unloaded or next(self._parkSlots) == nil then
+        return
+    end
+    self._fitSlotsAt = os.clock() + fitDelay
+    self:_startParkStep()
+end
+
+function Window:_queueBuiltParking()
+    self:_queueParking(buildDelay)
+end
+
+function Window:_startParkStep()
+    if not self._parkStep then
+        self._parkStep = self:Connect(variables.runService.Heartbeat, function()
+            self:_stepParking()
+        end)
+    end
+end
+
+-- One move a frame, never while the window itself is moving.
+function Window:_stepParking()
+    if self.unloaded or self.animating then
+        return
+    end
+    local now = os.clock()
+    if self._fitSlotsAt then
+        if not self:_parkSteady() then
+            self._fitSlotsAt = nil -- opening it again changes the size again, and asks again
+        elseif now >= self._fitSlotsAt then
+            for _, slot in self._parkSlots do
+                if self:_fitSlot(slot) then
+                    return
+                end
+            end
+            self._fitSlotsAt = nil
+        end
+    end
+    if self._parkAt then
+        if now < self._parkAt then
+            return
+        end
+        local page, home, holdsPlace = self:_nextToPark()
+        if page then
+            self:_park(page, home, holdsPlace)
+            return
+        end
+        self._parkAt = nil
+    end
+    if not self._fitSlotsAt and self._parkStep then
+        self:Disconnect(self._parkStep)
+        self._parkStep = nil
+    end
+end
+
+-- root is being destroyed: take along the pages parked away from it, and the slots they used.
+function Window:_releaseParked(root)
+    local slots = self._parkSlots
+    if not slots or next(slots) == nil then
+        return
+    end
+    for page, slot in table.clone(slots) do
+        if
+            slots[page] == slot
+            and (page == root or slot.home == root or page:IsDescendantOf(root) or slot.home:IsDescendantOf(root))
+        then
+            slots[page] = nil
+            self:DestroySubtree(slot.frame)
+            if slot.place then
+                self:DestroySubtree(slot.place)
+            end
+        end
+    end
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- Shown jobs
+
+local function holdsOthers(element): boolean
+    return element.elements ~= nil or element.pages ~= nil or element._group ~= nil
+end
+
+-- Start over: whatever the last reveal or hide still had to do no longer applies.
+function Window:_beginShownPass(): number
+    table.clear(self._shownJobs)
+    table.clear(self._shownDone)
+    self._shownPass += 1
+    return self._shownPass
+end
+
+-- The band of the screen a page shows, or nil when it has not been laid out yet.
+function Window:_shownView(page)
+    local window = page and page.AbsoluteWindowSize
+    if not window or window.X <= 0 then
+        return nil
+    end
+    local top = page.AbsolutePosition.Y
+    return { top = top, bottom = top + window.Y }
+end
+
+local function rowInView(row, view): boolean
+    local top = row.AbsolutePosition.Y
+    return top + row.AbsoluteSize.Y > view.top and top < view.bottom
+end
+
+function Window:_inView(element, view): boolean
+    local main = element.main
+    if not main then
+        return true
+    end
+    if not main.Visible then
+        return false
+    end
+    if rowInView(main, view) then
+        return true
+    end
+    -- its description is a row of its own, and can be the only part in sight
+    local descriptor = element.descriptor
+    return descriptor ~= nil and descriptor.main ~= nil and rowInView(descriptor.main, view)
+end
+
+function Window:_pushShown(elements, shown: boolean, owner)
+    local jobs = self._shownJobs
+    -- taken from the end, so the first element goes on last
+    for index = #elements, 1, -1 do
+        table.insert(jobs, { element = elements[index], shown = shown, owner = owner })
+    end
+end
+
+-- What a container calls for the elements inside it. Outside a pass it is plain _setShown; in
+-- one, an element in sight animates now and the rest wait for their turn.
+function Window:_applyShown(elements, shown: boolean, animate: boolean?, owner)
+    local view = self._shownBatch
+    if not view then
+        for _, element in elements do
+            element:_setShown(shown, animate)
+        end
+        return
+    end
+    if not animate or not view.bottom then
+        self:_pushShown(elements, shown, owner)
+        return
+    end
+    local later = {}
+    for _, element in elements do
+        if self:_inView(element, view) then
+            self._shownDone[element] = true
+            element:_setShown(shown, true)
+        else
+            table.insert(later, element)
+        end
+    end
+    self:_pushShown(later, shown, owner)
+end
+
+-- Run fn with containers sorting their elements by view.
+function Window:_withShownBatch(view, fn)
+    local previous = self._shownBatch
+    self._shownBatch = view
+    local ok, err = pcall(fn)
+    self._shownBatch = previous
+    if not ok then
+        log.warn("Rayfield: an element failed to show or hide - " .. tostring(err))
+    end
+end
+
+local queued = {} -- a batch with no view: every element inside waits its turn
+
+function Window:_runShownJobs(budget: number)
+    local jobs, done = self._shownJobs, self._shownDone
+    local started = os.clock()
+    while #jobs > 0 and not self.unloaded do
+        local job = table.remove(jobs)
+        local element = job.element
+        if not element._removed and (not done[element] or holdsOthers(element)) then
+            done[element] = true
+            local shown = job.shown
+            -- a dependency can have flipped since the job was queued
+            if job.owner then
+                shown = job.owner:_actualShown(shown)
+            end
+            self:_withShownBatch(queued, function()
+                element:_setShown(shown, false)
+            end)
+        end
+        if os.clock() - started >= budget then
+            break
+        end
+    end
+end
+
+function Window:_startShownJobs()
+    if self._shownStep then
+        return
+    end
+    self:_runShownJobs(jobBudget)
+    if #self._shownJobs == 0 or self.unloaded then
+        return
+    end
+    self._shownStep = self:Connect(variables.runService.Heartbeat, function()
+        self:_runShownJobs(jobBudget)
+        if #self._shownJobs == 0 and self._shownStep then
+            self:Disconnect(self._shownStep)
+            self._shownStep = nil
+        end
+    end)
+end
+
+-- A page opened while its elements are still waiting: they go first.
+function Window:_showSoon(elements, owner)
+    if self.hidden or not self._shownJobs or #self._shownJobs == 0 then
+        return
+    end
+    self:_pushShown(elements, true, owner)
+    self:_runShownJobs(openBudget)
+end
+
+-- Whether the first open plays the loading splash.
+function Window:_playsSplash(): boolean
+    return self.loading ~= nil and self.settings.loadingAnimationEnabled == true
+end
+
+-- A control's value changed: draw it. While the first open restores the saved config the drawing
+-- is spread over its frames instead. Only the drawing: the value is set and the callback runs at once.
+function Window:_drawControl(control, ...)
+    if self._holdDraws then
+        table.insert(self._heldDraws, function()
+            control:_drawValue(false)
+        end)
+        return
+    end
+    control:_drawValue(true, ...)
+end
+
+-- _refreshElementThemes, held the same way: a theme saved in Settings waits for the first open.
+function Window:_holdThemeRefresh()
+    for _, tab in self.tabs do
+        for _, element in tab.elements do
+            if element._refreshTheme then
+                table.insert(self._heldDraws, function()
+                    if not element._removed then
+                        element:_refreshTheme()
+                    end
+                end)
+            end
+        end
+    end
+end
+
+function Window:_startHeldDraws()
+    if #self._heldDraws == 0 then
+        return
+    end
+    self._heldNext = 1
+    self._heldStep = self:Connect(variables.runService.Heartbeat, function()
+        self:_runHeldDraws(drawBudget)
+    end)
+end
+
+function Window:_runHeldDraws(budget: number)
+    local draws = self._heldDraws
+    if self.unloaded or not self._heldStep then
+        return
+    end
+    local started = os.clock()
+    while self._heldNext <= #draws and os.clock() - started < budget do
+        local draw = draws[self._heldNext]
+        self._heldNext += 1
+        local ok, err = pcall(draw)
+        if not ok then
+            log.warn("Rayfield: Failed to draw a restored control - " .. tostring(err))
+        end
+    end
+    if self._heldNext > #draws then
+        table.clear(draws)
+        self:Disconnect(self._heldStep)
+        self._heldStep = nil
+    end
+end
+
+-- Fade the open tab's elements out. Shared by Hide and minimise. Only what is in sight animates.
+function Window:_fadeSelectedElementsOut()
+    self:_beginShownPass()
+    local tab = self.selectedTab
+    if not tab then
+        return
+    end
+    self:_withShownBatch(self:_shownView(tab.tabPage), function()
+        self:_applyShown(tab.elements, false, true)
+    end)
+    self:_startShownJobs()
+end
+
+-- Reveal the open tab's elements with a quick top-to-bottom stagger, but only for the ones
+-- actually within the scroll viewport - whatever's scrolled off (above or below) just snaps in,
+-- since nobody's looking at it. So reopening a page scrolled halfway down animates from where
+-- you left off, not from the very top. Everything is measured live off the scrolling frame's
+-- real viewport + each element's real position, so it's correct at any window size, any scroll.
+-- Other tabs snap ready off-screen too, a little each frame. `budget` caps how long the stagger
+-- runs before the remaining on-screen elements come in together, so a tall viewport doesn't crawl.
+function Window:_revealElements(perElementDelay, budget)
+    local pass = self:_beginShownPass()
+    local tab = self.selectedTab
+    for index = #self.tabs, 1, -1 do
+        local other = self.tabs[index]
+        if other ~= tab then
+            self:_pushShown(other.elements, true)
+        end
+    end
+
+    local onScreen = {}
+    local view = tab and self:_shownView(tab.tabPage)
+    if tab then
+        local later = {}
+        for _, element in tab.elements do
+            table.insert(if not view or self:_inView(element, view) then onScreen else later, element)
+        end
+        self:_pushShown(later, true)
+    end
+    self:_startShownJobs()
+
+    local maxStaggered = math.floor(budget / perElementDelay)
+    for index, element in onScreen do
+        if self.unloaded or self._shownPass ~= pass then
+            return -- closed or unloaded halfway through
+        end
+        if not element._removed then
+            self._shownDone[element] = true
+            self:_withShownBatch(view, function()
+                element:_setShown(true, true)
+            end)
+            self:_startShownJobs()
+        end
+        if index <= maxStaggered then
+            task.wait(perElementDelay)
+        end
+    end
 end
 
 return Window
@@ -59113,6 +59671,7 @@ export type Window = {
     ResetSection: (self: Window, container: any?) -> boolean,
     CreateProfileManager: (self: Window, props: { name: string? }?) -> any,
     unloaded: boolean, -- true once Unload has run; the handle is spent
+    parksPages: boolean, -- pages not on show are kept out of the window, so opening it stays cheap
     Get: (self: Window, flag: string) -> unknown,
     Set: (self: Window, flag: string, value: unknown) -> boolean,
     RegisterFlag: (self: Window, flag: string, initial: unknown, onChanged: ((unknown) -> ())?) -> FlagControl,
