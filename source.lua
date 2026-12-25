@@ -117,7 +117,7 @@ function Action.new(window, properties)
     end)
 
     self.window:Connect(self.interact.MouseEnter, function()
-        if not self.window:_interactive() then
+        if not self.window:_interactive(self) then
             return -- window still revealing/hiding: dont light up mid-animation
         end
         variables.tweenService
@@ -156,12 +156,14 @@ local constants = require(utility.constants)
 local elementHeight = constants.elementHeight
 
 -- Variables
-local variables = require(utility.variables)
 local functions = require(utility.functions)
 local moveable = require(utility.moveable)
 local locale = require(utility.locale)
 local hapticEngine = require(utility.HapticEngine)
 local soundEngine = require(utility.sound)
+local core = require(script.Parent.windowCore)
+
+local chevronSize, chevronTransparency = 14, 0.55
 
 function Button.new(tab, properties)
     properties = if typeof(properties) == "table" then properties else {}
@@ -177,6 +179,7 @@ function Button.new(tab, properties)
         locked = properties.locked or properties.Locked or false,
 
         callback = properties.callback or properties.Callback or function() end,
+        style = core.buttonStyle(properties),
         busyOnClick = properties.busyOnClick == true,
         actionOptions = properties.actionOptions,
 
@@ -196,8 +199,6 @@ function Button.new(tab, properties)
     end
 
     self.lockIcon = self.window:_buildLockIcon(self.main)
-    -- compact mode has no separate self.container - icon/title parent straight to self.interact
-    self.prohibitedIcon = self.window:_buildProhibitedIcon(self.container or self.interact)
     self:_applyLocked(false)
     self.window:_wireTooltip(self)
 
@@ -333,7 +334,23 @@ function Button:_buildFull()
         Parent = self.main,
     })
 
-    self.window:_fitRowTitle(self, constants.elementInset) -- nothing on the right but the row's own padding
+    if self.style == "neutral" then
+        self.chevron = self.window:Create("ImageLabel", {
+            AnchorPoint = Vector2.new(1, 0.5),
+            Position = UDim2.new(1, -constants.elementInset, 0.5, 0),
+            Size = UDim2.fromOffset(chevronSize, chevronSize),
+            BorderSizePixel = 0,
+            BackgroundTransparency = 1,
+            Image = "rbxassetid://" .. tostring(constants.icons.chevron),
+            Rotation = 90, -- the asset points up
+
+            ImageTransparency = 1, -- In = chevronTransparency
+
+            Parent = self.main,
+        }, { ImageColor3 = "ContentColor" })
+    end
+    self.window:_fitRowTitle(self, constants.elementInset + (if self.chevron then chevronSize + 10 else 0))
+    self.window:_styleButton(self)
     self.window:_wireElementHover(self)
 
     -- press: ghost the stroke + squeeze the width around the callback
@@ -343,25 +360,7 @@ function Button:_buildFull()
         end
         hapticEngine.click()
         soundEngine.click()
-        variables.tweenService
-            :Create(
-                self.stroke,
-                TweenInfo.new(0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out),
-                { Transparency = 1 }
-            )
-            :Play()
-
         self:_runCallback()
-
-        task.wait(0.11)
-
-        variables.tweenService
-            :Create(
-                self.stroke,
-                TweenInfo.new(0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out),
-                { Transparency = self.window.theme.ElementStrokeTransparency }
-            )
-            :Play()
     end)
 end
 
@@ -373,8 +372,8 @@ function Button:_buildCompact()
     self.hoverOverlay = self.interact
 
     window:Create("UIPadding", {
-        PaddingLeft = UDim.new(0, 16),
-        PaddingRight = UDim.new(0, 16),
+        PaddingLeft = UDim.new(0, constants.elementInset),
+        PaddingRight = UDim.new(0, constants.elementInset),
 
         Parent = self.interact,
     })
@@ -425,6 +424,7 @@ function Button:_buildCompact()
         Parent = self.title,
     })
 
+    self.window:_styleButton(self)
     self.window:_wireElementHover(self)
 
     -- press: ghost the stroke around the callback
@@ -434,25 +434,7 @@ function Button:_buildCompact()
         end
         hapticEngine.click()
         soundEngine.click()
-        variables.tweenService
-            :Create(
-                self.stroke,
-                TweenInfo.new(0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out),
-                { Transparency = 1 }
-            )
-            :Play()
-
         self:_runCallback()
-
-        task.wait(0.11)
-
-        variables.tweenService
-            :Create(
-                self.stroke,
-                TweenInfo.new(0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out),
-                { Transparency = self.window.theme.ElementStrokeTransparency }
-            )
-            :Play()
     end)
 end
 
@@ -491,12 +473,15 @@ function Button:_setShown(shown, animate)
     else
         self.window:_hideCommon(self, animate)
     end
+    if self.chevron then
+        self.window:_reveal(self.chevron, { ImageTransparency = if shown then chevronTransparency else 1 }, animate)
+    end
 end
 
 -- Room the compact button needs before its label would clip: side padding + icon
 -- (and its gap) if shown + the title text. A horizontal group uses this to wrap.
 function Button:_minWidth()
-    local w = 32 -- interact padding, 16 each side
+    local w = constants.elementInset * 2 -- interact padding
     if self.icon then
         w += constants.elementIconSize + 6 -- the icon, and the 6px gap to the title
     end
@@ -513,7 +498,7 @@ function Button:SetStatus(text)
     if not self.descriptor then
         self.descriptor = require(script.Parent.descriptor).new(self.tab, { description = text })
         self.descriptor.main.LayoutOrder = self.main.LayoutOrder + 1
-        if not self.window.hidden then
+        if not self.window:_asleep(self) then
             self.window:_reveal(
                 self.descriptor.titleLabel,
                 { TextTransparency = self.window.theme.SecondaryTextTransparency },
@@ -540,7 +525,7 @@ sources["components/changelog"] = [=====[
 -- file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 -- Devlog 6: an inline "Update Log" card - a title + version/date header, a divider, then a list
--- of entries each tagged ADDED/FIXED/CHANGED/REMOVED (or any custom tag) in a semantic colour.
+-- of entries each tagged Added/Fixed/Changed/Removed (or any custom tag) in a semantic colour.
 -- Static once built (no add/remove API) - it's meant to be authored once per release, the same
 -- way the devlog text itself is.
 
@@ -554,15 +539,16 @@ local utility = script.Parent.Parent.utility
 -- Variables
 local moveable = require(utility.moveable)
 local locale = require(utility.locale)
+local constants = require(utility.constants)
 
 -- Semantic tag colours, git-status-log convention: green add, blue fix, amber change, red remove.
 -- Kept soft/pastel on purpose - the original fully-saturated set read as neon against the card.
 -- A custom tag not in this table falls back to the theme's own accent colour.
 local tagColors = {
-    ADDED = Color3.fromRGB(125, 209, 155),
-    FIXED = Color3.fromRGB(130, 179, 235),
-    CHANGED = Color3.fromRGB(230, 178, 110),
-    REMOVED = Color3.fromRGB(224, 130, 128),
+    added = Color3.fromRGB(125, 209, 155),
+    fixed = Color3.fromRGB(130, 179, 235),
+    changed = Color3.fromRGB(230, 178, 110),
+    removed = Color3.fromRGB(224, 130, 128),
 }
 
 local rowGap = 10
@@ -597,8 +583,8 @@ function Changelog.new(tab, properties)
     self.stroke = self.window:StyleElementBody(self.main)
 
     self.window:Create("UIPadding", {
-        PaddingLeft = UDim.new(0, 20),
-        PaddingRight = UDim.new(0, 20),
+        PaddingLeft = UDim.new(0, constants.elementInset),
+        PaddingRight = UDim.new(0, constants.elementInset),
         PaddingTop = UDim.new(0, 16),
         PaddingBottom = UDim.new(0, 16),
 
@@ -648,7 +634,7 @@ function Changelog:_buildHeader()
         AutomaticSize = Enum.AutomaticSize.X,
         BackgroundTransparency = 1,
         BorderSizePixel = 0,
-        TextSize = 18,
+        TextSize = 16,
         TextXAlignment = Enum.TextXAlignment.Left,
 
         TextTransparency = 1, -- In = 0
@@ -665,12 +651,12 @@ function Changelog:_buildHeader()
             table.insert(parts, self.date)
         end
         self.meta = self.window:Create("TextLabel", {
-            Text = locale.t(table.concat(parts, "  \u{00B7}  ")),
+            Text = locale.t(table.concat(parts, ", ")),
             Size = UDim2.fromOffset(0, 16),
             AutomaticSize = Enum.AutomaticSize.X,
             BackgroundTransparency = 1,
             BorderSizePixel = 0,
-            TextSize = 13,
+            TextSize = 14,
             TextXAlignment = Enum.TextXAlignment.Right,
 
             TextTransparency = 1, -- In = 0.5
@@ -696,8 +682,12 @@ end
 -- height if the description needs more than one line.
 function Changelog:_buildEntry(entry, order)
     entry = if typeof(entry) == "table" then entry else { text = tostring(entry) }
-    local tag = string.upper(tostring(entry.tag or entry.Tag or ""))
-    local color = tagColors[tag] or self.window.theme.AccentColor
+    local tag = tostring(entry.tag or entry.Tag or "")
+    local known = tagColors[string.lower(tag)]
+    if known then
+        tag = string.upper(string.sub(tag, 1, 1)) .. string.lower(string.sub(tag, 2))
+    end
+    local color = known or self.window.theme.AccentColor
     local text = entry.text or entry.Text or entry.description or entry.Description or ""
 
     local row = self.window:Create("Frame", {
@@ -746,15 +736,14 @@ function Changelog:_buildEntry(entry, order)
         AutomaticSize = Enum.AutomaticSize.X,
         BackgroundTransparency = 1,
         BorderSizePixel = 0,
-        TextSize = 12,
-        Font = Enum.Font.GothamBold,
+        TextSize = 14,
         TextXAlignment = Enum.TextXAlignment.Left,
         TextColor3 = color,
 
         TextTransparency = 1, -- In = 0
 
         Parent = prefix,
-    })
+    }, { FontFace = "TitleFont" })
 
     local desc = self.window:Create("TextLabel", {
         Text = locale.t(text),
@@ -841,7 +830,7 @@ local moveable = require(utility.moveable)
 local lockable = require(utility.lockable)
 local numberFormat = require(utility.numberFormat)
 
-local sidePadding = 17
+local sidePadding = constants.elementInset
 local headerTop = 13
 local headerHeight = 18
 local plotGap = 13
@@ -2529,6 +2518,7 @@ local functions = require(utility.functions)
 local moveable = require(utility.moveable)
 local lockable = require(utility.lockable)
 local locale = require(utility.locale)
+local colors = require(utility.colors)
 local constants = require(utility.constants)
 -- the height of a one-line card (see constants.elementHeight)
 local elementHeight = constants.elementHeight
@@ -2536,7 +2526,7 @@ local hapticEngine = require(utility.HapticEngine)
 local soundEngine = require(utility.sound)
 
 local checkIcon = constants.icons.tick
-local boxSize = 26 -- the Concept's box
+local boxSize = 22
 local boxLeft = constants.elementInset
 
 function Checkbox.new(tab, properties)
@@ -2582,30 +2572,29 @@ function Checkbox.new(tab, properties)
     return self
 end
 
--- The box + checkmark, the Gen 3 Concept's: a dark rounded square with a faint outline when
--- unchecked, a white one with a dark tick when checked - the tick popping in on a slight overshoot.
--- The same in both layouts; the caller places it (left of the title, or pinned right in a row).
-local checkedFill = Color3.fromRGB(255, 255, 255)
-local tickColour = Color3.fromRGB(26, 26, 26)
+-- The box and its tick. Checked it is filled with the accent, like a switch that is on; unchecked
+-- it is the off switch's own quiet fill with a faint outline. The same in both layouts; the caller
+-- places it (leading the row, or pinned right in a compact one).
 
--- fill, fill transparency, outline transparency for the current state
-function Checkbox:_boxLook(): (Color3, number)
+-- fill, fill transparency, outline transparency, tick colour for the current state
+function Checkbox:_boxLook(): (Color3, number, number, Color3)
+    local theme = self.window.theme
     if self.value then
-        return checkedFill, 1
+        return theme.AccentColor, 0, 1, colors.contrastText(theme.AccentColor)
     end
-    return self.window.theme.ToggleTrack, 0.84
+    return theme.ToggleTrack, theme.ToggleTrackTransparency, 0.8, colors.contrastText(theme.AccentColor)
 end
 
 function Checkbox:_buildBox(parent)
     local window = self.window
-    local fill = self:_boxLook()
+    local fill, _, _, tick = self:_boxLook()
 
     self.box = window:Create("Frame", {
         BorderSizePixel = 0,
         Size = UDim2.fromOffset(boxSize, boxSize),
         BackgroundColor3 = fill,
 
-        BackgroundTransparency = 1, -- In = 0
+        BackgroundTransparency = 1, -- In = see _boxLook
 
         Parent = parent,
     })
@@ -2615,27 +2604,19 @@ function Checkbox:_buildBox(parent)
         Parent = self.box,
     })
 
-    -- a soft top-to-bottom sheen, so the checked box reads as a raised key rather than a flat tile
-    window:Create("UIGradient", {
-        Rotation = 90,
-        Color = ColorSequence.new(Color3.fromRGB(255, 255, 255), Color3.fromRGB(196, 196, 196)),
-        Parent = self.box,
-    })
-
     self.boxStroke = window:Create("UIStroke", {
-        Color = Color3.fromRGB(255, 255, 255),
-        Transparency = 1, -- In = 0.84 unchecked / 1 checked
+        Transparency = 1, -- In = see _boxLook
         Parent = self.box,
-    })
+    }, { Color = "SurfaceStroke" })
 
     self.checkIcon = window:Create("ImageLabel", {
         Image = checkIcon,
-        Size = UDim2.fromOffset(18, 18),
+        Size = UDim2.fromOffset(16, 16),
         Position = UDim2.fromScale(0.5, 0.5),
         AnchorPoint = Vector2.new(0.5, 0.5),
         BorderSizePixel = 0,
         BackgroundTransparency = 1,
-        ImageColor3 = tickColour,
+        ImageColor3 = tick,
 
         -- Animation: scale-pops in with a check, fades out when unchecked
         ImageTransparency = self.value and 0 or 1,
@@ -2741,7 +2722,7 @@ function Checkbox:_buildFull()
         Parent = self.main,
     })
 
-    -- the box leads the row, 16px in; the title runs from after it to the right edge
+    -- the box leads the row; the title runs from after it to the right edge
     self:_buildBox(self.main)
     self.box.Position = UDim2.new(0, boxLeft, 0, elementHeight / 2)
     self.box.AnchorPoint = Vector2.new(0, 0.5)
@@ -2751,25 +2732,7 @@ function Checkbox:_buildFull()
     self.window:_wireElementHover(self)
 
     self.window:ConnectFor(self, self.interact.MouseButton1Click, function()
-        variables.tweenService
-            :Create(
-                self.stroke,
-                TweenInfo.new(0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out),
-                { Transparency = 1 }
-            )
-            :Play()
-
         self:_performCheck()
-
-        task.wait(0.11)
-
-        variables.tweenService
-            :Create(
-                self.stroke,
-                TweenInfo.new(0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out),
-                { Transparency = self.window.theme.ElementStrokeTransparency }
-            )
-            :Play()
     end)
 end
 
@@ -2781,8 +2744,8 @@ function Checkbox:_buildCompact()
     self.hoverOverlay = self.interact
 
     window:Create("UIPadding", {
-        PaddingLeft = UDim.new(0, 15),
-        PaddingRight = UDim.new(0, 15),
+        PaddingLeft = UDim.new(0, constants.elementInset),
+        PaddingRight = UDim.new(0, constants.elementInset),
 
         Parent = self.interact,
     })
@@ -2863,25 +2826,7 @@ function Checkbox:_buildCompact()
     self.window:_wireElementHover(self)
 
     self.window:ConnectFor(self, self.interact.MouseButton1Click, function()
-        variables.tweenService
-            :Create(
-                self.stroke,
-                TweenInfo.new(0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out),
-                { Transparency = 1 }
-            )
-            :Play()
-
         self:_performCheck()
-
-        task.wait(0.11)
-
-        variables.tweenService
-            :Create(
-                self.stroke,
-                TweenInfo.new(0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out),
-                { Transparency = self.window.theme.ElementStrokeTransparency }
-            )
-            :Play()
     end)
 end
 
@@ -2892,10 +2837,14 @@ local boxColorInfo = TweenInfo.new(0.3, Enum.EasingStyle.Quint, Enum.EasingDirec
 
 function Checkbox:_animateBox()
     local ts = variables.tweenService
-    local fill, outline = self:_boxLook()
-    ts:Create(self.box, boxColorInfo, { BackgroundColor3 = fill, BackgroundTransparency = 0 }):Play()
+    local fill, transparency, outline, tick = self:_boxLook()
+    self.checkIcon.ImageColor3 = tick
+    if self._shown == false then
+        transparency, outline = 1, 1
+    end
+    ts:Create(self.box, boxColorInfo, { BackgroundColor3 = fill, BackgroundTransparency = transparency }):Play()
     ts:Create(self.boxStroke, boxColorInfo, { Transparency = outline }):Play()
-    if self.value then
+    if self.value and self._shown ~= false then
         ts:Create(self.checkIcon, checkPopIn, { ImageTransparency = 0 }):Play()
         ts:Create(self.checkIconScale, checkPopIn, { Scale = 1 }):Play()
     else
@@ -2913,10 +2862,18 @@ local checkboxStateReveal = TweenInfo.new(0.6, Enum.EasingStyle.Exponential, Enu
 
 function Checkbox:_setShown(shown, animate)
     local w = self.window
+    self._shown = shown
     if shown then
-        local fill, outline = self:_boxLook()
+        local fill, transparency, outline, tick = self:_boxLook()
+        self.checkIcon.ImageColor3 = tick
+        self.checkIconScale.Scale = if self.value then 1 else 0.4
         w:_revealCommon(self, animate)
-        w:_reveal(self.box, { BackgroundColor3 = fill, BackgroundTransparency = 0 }, animate, checkboxStateReveal)
+        w:_reveal(
+            self.box,
+            { BackgroundColor3 = fill, BackgroundTransparency = transparency },
+            animate,
+            checkboxStateReveal
+        )
         w:_reveal(self.boxStroke, { Transparency = outline }, animate, checkboxStateReveal)
         w:_reveal(self.checkIcon, { ImageTransparency = self.value and 0 or 1 }, animate, checkboxStateReveal)
     else
@@ -2930,20 +2887,13 @@ end
 -- Re-apply the visuals that aren't plain themeProperties, so a runtime ChangeTheme reaches
 -- the box. Called on the visible tab only.
 function Checkbox:_refreshTheme()
-    local fill = self:_boxLook()
-    variables.tweenService
-        :Create(
-            self.box,
-            TweenInfo.new(0.5, Enum.EasingStyle.Quint, Enum.EasingDirection.Out),
-            { BackgroundColor3 = fill }
-        )
-        :Play()
+    self:_animateBox()
 end
 
 -- Room the compact checkbox needs: side padding + icon (and gap) if shown + title text
 -- + the gap to the box + the box itself. Lets a horizontal group wrap sensibly.
 function Checkbox:_minWidth()
-    local w = 30 + 10 + boxSize -- 15+15 padding, 10 gap to box, box itself
+    local w = constants.elementInset * 2 + 10 + boxSize -- padding, the gap to the box, the box
     if self.icon then
         w += 21 -- 16 icon + 5 gap
     end
@@ -2986,215 +2936,14 @@ sources["components/chrome"] = [=====[
 local utility = script.Parent.Parent.utility
 local variables = require(utility.variables)
 local filesystem = require(utility.filesystem)
-local constants = require(utility.constants)
-local locale = require(utility.locale)
-local hapticEngine = require(utility.HapticEngine)
-local soundEngine = require(utility.sound)
 
 local chrome = {}
 
-local collapsedDragThreshold = 6
-
--- Same half-extent clamp _clampedPosition (windowMethods.luau) uses for a real drag, just
--- against the pill's own current AbsoluteSize instead of the full window's self.size - main is
--- tiny while collapsed, so clamping against the expanded window's own half-extents would either
--- refuse to let the pill reach the real screen edges or let it hang off them, depending on which
--- is bigger.
-local function clampCollapsedPosition(window, position: UDim2): UDim2
-    if not (window.settings and window.settings.keepOnScreen) then
-        return position
-    end
-    if position.X.Scale ~= 0 or position.Y.Scale ~= 0 then
-        return position -- on-scale positions recentre on their own; nothing to clamp
-    end
-    local size = window.main.AbsoluteSize
-    local screen = window.screenGui.AbsoluteSize
-    local margin = 8
-    local halfX, halfY = size.X / 2, size.Y / 2
-    local x = math.clamp(position.X.Offset, halfX + margin, math.max(halfX + margin, screen.X - halfX - margin))
-    local y = math.clamp(position.Y.Offset, halfY + margin, math.max(halfY + margin, screen.Y - halfY - margin))
-    return UDim2.fromOffset(x, y)
-end
-
--- Drag the collapsed pill around the screen (e.g. out from under something else on screen it
--- happens to land on) - a plain tap still restores the window; a real drag doesn't also fire
--- that. MouseButton1Click alone can't tell those apart (Roblox fires it on any mouse-up over the
--- button regardless of movement in between), so this tracks the raw input itself and only calls
--- ToggleHide() when the pointer never moved past a small threshold - the same click-vs-drag
--- shape a real drag handle would use, just with the "was this actually a drag" check added on
--- top.
-local function wireCollapsedDrag(window)
-    local uis = variables.userInputService
-    local dragging, dragged = false, false
-    local startMouse, startMainPos = Vector2.zero, UDim2.new()
-
-    window:Connect(window.collapsedInteract.InputBegan, function(input, processed)
-        if processed then
-            return
-        end
-        local t = input.UserInputType
-        if t ~= Enum.UserInputType.MouseButton1 and t ~= Enum.UserInputType.Touch then
-            return
-        end
-        dragging = true
-        dragged = false
-        startMouse = uis:GetMouseLocation()
-        startMainPos = window.main.Position
-    end)
-
-    window:Connect(variables.runService.RenderStepped, function()
-        if not dragging then
-            return
-        end
-        local delta = uis:GetMouseLocation() - startMouse
-        if not dragged and delta.Magnitude > collapsedDragThreshold then
-            dragged = true
-        end
-        if dragged then
-            local target = UDim2.new(
-                startMainPos.X.Scale,
-                startMainPos.X.Offset + delta.X,
-                startMainPos.Y.Scale,
-                startMainPos.Y.Offset + delta.Y
-            )
-            window.main.Position = clampCollapsedPosition(window, target)
-        end
-    end)
-
-    local function release(input)
-        local t = input.UserInputType
-        if t ~= Enum.UserInputType.MouseButton1 and t ~= Enum.UserInputType.Touch then
-            return
-        end
-        if not dragging then
-            return
-        end
-        dragging = false
-        if dragged then
-            -- Remember where the PILL was put, not where the window should reopen. Those are two
-            -- different memories and this used to write both into _restorePosition, so dragging
-            -- the pill moved the window's reopen spot with it, and reopening + dragging the
-            -- window then wiped the pill's spot back to the default corner. Show() still grows
-            -- the window out from wherever the pill happens to be - that leg is just a tween, so
-            -- it reads as the window travelling back to its own place rather than teleporting.
-            window._collapsedPosition = window.main.Position
-            window:_rememberCollapsedPosition(window.main.Position)
-            window:_syncDragBar()
-        else
-            hapticEngine.click()
-            soundEngine.click()
-            window:ToggleHide()
-        end
-    end
-    window:Connect(uis.InputEnded, release)
-    window:Connect(uis.WindowFocusReleased, function()
-        dragging = false
-    end)
-end
-
--- The face main wears once collapsed: an icon + "name"/"Tap to show", drawn straight onto
--- the window frame itself. main already carries the pill's background (its own WindowColor
--- gradient reads the same as the old standalone pill), so shrinking main IS becoming the
--- pill - nothing to hand off to, nothing to swap.
+-- The face main wears once collapsed, and what opens out of it (see pill.luau). main already
+-- carries the pill's background, so shrinking main IS becoming the pill - nothing to hand off to,
+-- nothing to swap.
 function chrome.buildCollapsedFace(window)
-    -- The Gen 3 Concept's pill face: a 30px icon centred 31px in, the name in bold over a quiet
-    -- "Tap to show", both starting 65px in.
-    window.collapsedIcon = window:Create("ImageLabel", {
-        Name = "CollapsedIcon",
-        AnchorPoint = Vector2.new(0.5, 0.5),
-        Position = UDim2.new(0, 31, 0.5, 0),
-        Size = UDim2.fromOffset(30, 30),
-        BackgroundTransparency = 1,
-        -- raw value: Create routes Image through image.resolve (concat would double the prefix)
-        Image = window.showIcon,
-        ZIndex = constants.zIndex.restoreContent,
-
-        ImageTransparency = 1, -- shown = 0, set by chrome.setCollapsedShown
-
-        Parent = window.main,
-    }, { ImageColor3 = "TitlingColor" })
-
-    window:Create("UICorner", {
-        Parent = window.collapsedIcon,
-    }, { CornerRadius = "PillCornerRadius" })
-
-    local textContainer = window:Create("Frame", {
-        Name = "CollapsedText",
-        AnchorPoint = Vector2.new(0, 0.5),
-        Position = UDim2.new(0, 65, 0.5, 0),
-        Size = UDim2.new(1, -91, 0, 34),
-        BackgroundTransparency = 1,
-        ZIndex = constants.zIndex.restoreContent,
-
-        Parent = window.main,
-    })
-
-    window:Create("UIListLayout", {
-        Padding = UDim.new(0, 2),
-        VerticalAlignment = Enum.VerticalAlignment.Center,
-        SortOrder = Enum.SortOrder.LayoutOrder,
-
-        Parent = textContainer,
-    })
-
-    window.collapsedTitle = window:Create("TextLabel", {
-        Name = "Title",
-        Text = window.showName,
-        Size = UDim2.new(1, 0, 0, 17),
-        BackgroundTransparency = 1,
-        FontFace = variables.brandFont(Enum.FontWeight.Bold),
-        RichText = true,
-        TextSize = 16,
-        TextTruncate = Enum.TextTruncate.AtEnd,
-        TextXAlignment = Enum.TextXAlignment.Left,
-        LayoutOrder = 1,
-        ZIndex = constants.zIndex.restoreContent,
-
-        TextTransparency = 1, -- shown = 0, set by chrome.setCollapsedShown
-
-        Parent = textContainer,
-    }, { TextColor3 = "TitlingColor" })
-
-    window.collapsedSubtitle = window:Create("TextLabel", {
-        Name = "Subtitle",
-        Text = locale.t("Tap to show"),
-        Size = UDim2.new(1, 0, 0, 14),
-        BackgroundTransparency = 1,
-        FontFace = variables.brandFont(Enum.FontWeight.Medium),
-        TextSize = 13,
-        TextXAlignment = Enum.TextXAlignment.Left,
-        LayoutOrder = 2,
-        ZIndex = constants.zIndex.restoreContent,
-
-        TextTransparency = 1, -- shown = 0.5, set by chrome.setCollapsedShown
-
-        Parent = textContainer,
-    }, { TextColor3 = "TitlingColor" })
-
-    -- covers the whole window but only takes clicks while collapsed - Window:Hide/Show flip
-    -- Visible as the morph starts/settles so it can never eat a click mid-animation or while
-    -- the window is fully open. Active alone doesn't stop a GuiButton from still receiving
-    -- clicks here, so Visible is what actually keeps it out of hit-testing.
-    window.collapsedInteract = window:Create("TextButton", {
-        Name = "CollapsedInteract",
-        BackgroundTransparency = 1,
-        Size = UDim2.fromScale(1, 1),
-        Text = "",
-        TextTransparency = 1,
-        Visible = false,
-        ZIndex = constants.zIndex.restoreInteract,
-
-        Parent = window.main,
-    })
-
-    -- Drag the collapsed pill around the screen (e.g. out from under something else on screen
-    -- it happens to land on) - a plain tap still restores the window; a real drag doesn't also
-    -- fire that. MouseButton1Click alone can't tell those apart (Roblox fires it on any
-    -- mouse-up over the button regardless of movement in between), so this tracks the raw
-    -- input itself and only calls ToggleHide() when the pointer never moved past a small
-    -- threshold - the same click-vs-drag shape a real drag handle would use, just with the
-    -- "was this actually a drag" check added on top.
-    wireCollapsedDrag(window)
+    window._pill = require(script.Parent.pill).new(window, window._pillOptions)
 end
 
 function chrome.isNewUser()
@@ -3225,24 +2974,10 @@ function chrome.isNewUser()
     return isNew
 end
 
--- Fade the collapsed face (icon + labels) in or out as main morphs into/out of the pill.
--- When tweenInfo is nil the values snap instantly.
+-- Fade the collapsed face in or out as main morphs into/out of the pill. When tweenInfo is nil the
+-- values snap instantly.
 function chrome.setCollapsedShown(window, shown, tweenInfo)
-    local targets = {
-        [window.collapsedIcon] = { ImageTransparency = if shown then 0 else 1 },
-        [window.collapsedTitle] = { TextTransparency = if shown then 0 else 1 },
-        [window.collapsedSubtitle] = { TextTransparency = if shown then 0.5 else 1 },
-    }
-
-    for instance, props in targets do
-        if tweenInfo then
-            variables.tweenService:Create(instance, tweenInfo, props):Play()
-        else
-            for property, value in props do
-                instance[property] = value
-            end
-        end
-    end
+    window._pill:SetShown(shown, tweenInfo)
 end
 
 return chrome
@@ -3317,6 +3052,7 @@ function Collapsible.new(tab, properties)
         direction = nil,
         elements = {}, -- the inner group's own elements list (Group fills this in)
         background = functions.readBool(properties, "background", true),
+        popout = functions.readBool(properties, "popout", true), -- can be pulled out of the window
 
         expanded = if properties.expanded ~= nil
             then properties.expanded
@@ -3559,7 +3295,6 @@ function Collapsible:_buildHeader()
 
             Parent = self.container,
         }, { ImageColor3 = "AccentStroke" })
-        self.window:_iconGlow(self.iconLabel, nil, self)
     end
 
     self.title = self.window:Create("TextLabel", {
@@ -3578,7 +3313,7 @@ function Collapsible:_buildHeader()
         Parent = self.container,
     }, { TextColor3 = "ContentColor", FontFace = "TitleFont" })
 
-    -- open or closed: a minus while open, a plus while closed, in the accent with a glow (the
+    -- open or closed: a minus while open, a plus while closed, in the accent (the
     -- Airflow hub's section headers). Still called chevron: it is the same control.
     self.chevron = self.window:Create("ImageLabel", {
         Size = UDim2.fromOffset(chevronSize, chevronSize),
@@ -3594,7 +3329,6 @@ function Collapsible:_buildHeader()
     }, { ImageColor3 = "AccentStroke" })
     self.chevronGlyph = if self.expanded then "lucide:minus" else "lucide:plus"
     image.assign(self.chevron, "Image", self.chevronGlyph)
-    self.window:_iconGlow(self.chevron, nil, self)
 
     self.interact = self.window:Create("TextButton", {
         BackgroundTransparency = 1,
@@ -3614,11 +3348,36 @@ function Collapsible:_buildHeader()
         hoverOverlay = self.hoverOverlay,
     }, self)
 
+    self.window:_wirePopout(self, self.interact, self.header, function(button)
+        button.AnchorPoint = Vector2.new(1, 0.5)
+        button.Position = UDim2.new(1, -20 - chevronSize - 12, 0.5, 0)
+        button.Parent = self.header
+    end)
+
     self.window:ConnectFor(self, self.interact.MouseButton1Click, function()
+        if os.clock() - (self._pulledAt or 0) < 0.3 then
+            return -- the header was dragged out of the window, not clicked
+        end
         hapticEngine.click()
         soundEngine.click()
         self:Toggle()
     end)
+end
+
+-- Out of the window as a panel of its own, and back (see windowPopouts.luau). PopOut returns whether
+-- it left; `position` is where its corner goes, beside the window by default.
+function Collapsible:PopOut(position: UDim2?): boolean
+    return self.window:PopOut(self, position) ~= nil
+end
+
+function Collapsible:Dock()
+    if self._ownPopout then
+        self._ownPopout:Dock()
+    end
+end
+
+function Collapsible:IsPoppedOut(): boolean
+    return self._ownPopout ~= nil
 end
 
 function Collapsible:Toggle()
@@ -3751,6 +3510,7 @@ function Collapsible:_setShown(shown, animate)
         w:_hideCommon(proxy, animate)
         w:_reveal(self.chevron, { ImageTransparency = 1 }, animate)
     end
+    w:_revealPopButton(self, shown, animate)
     if self.contentCard then
         w:_reveal(self.main, {
             BackgroundTransparency = if shown then cardTransparency(w.theme.ElementTransparency) else 1,
@@ -3780,10 +3540,9 @@ sources["components/colorpicker"] = [=====[
 -- file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 -- Devlog 5 rebuild: a collapsed header row (name + a live colour swatch pill) that taps open
--- into a hex field, RGB number boxes, a big swatch bar and quick-pick presets on the left, and a
--- Saturation/Value square + horizontal Hue rail (hsvEditor.luau, shared with GradientPicker) on
--- the right - same open/close shape as GradientPicker so the two pickers behave identically.
--- Reflows to a single stacked column under narrowWidth.
+-- into a colour map with its hue rail (hsvEditor.luau) on the left and, on the right, the colour next
+-- to the one it was opened on, the hex and RGB fields, and the swatches. GradientPicker opens into
+-- the same two columns (pickerChrome.luau), so the two read and behave alike.
 
 local ColorPicker = {}
 ColorPicker.__index = ColorPicker
@@ -3805,8 +3564,6 @@ local soundEngine = require(utility.sound)
 local hsvEditor = require(utility.hsvEditor)
 local chrome = require(utility.pickerChrome)
 
-local squareSize = chrome.square
-local narrowWidth = 410
 local glowOnTransparency = 0.9
 
 local fadeInfo = TweenInfo.new(0.4, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
@@ -3828,6 +3585,11 @@ local glowRelaxInfo = TweenInfo.new(0.4, Enum.EasingStyle.Quad, Enum.EasingDirec
 -- delay between each staggered reveal group when opening
 local staggerStep = 0.05
 local swatchSize = UDim2.fromOffset(40, 22)
+local chevronSize = 16
+local swatchRight = constants.elementInset + chevronSize + 10
+local hexWidth = 64
+local compareHeight = 36
+local formHeight = compareHeight + 12 + chrome.fieldHeight + 14 + 24
 
 local function clampByte(n)
     return math.clamp(math.round(n), 0, 255)
@@ -3913,16 +3675,6 @@ local function coerceColor(value, fallback)
     return fallback
 end
 
-local defaultPresets = {
-    Color3.fromRGB(255, 255, 255),
-    Color3.fromRGB(255, 59, 48),
-    Color3.fromRGB(255, 149, 0),
-    Color3.fromRGB(255, 214, 10),
-    Color3.fromRGB(52, 199, 89),
-    Color3.fromRGB(10, 132, 255),
-    Color3.fromRGB(175, 82, 222),
-}
-
 function ColorPicker.new(tab, properties)
     local headerHeight = tab.window:GetDensityMetrics().rowHeight
     properties = if typeof(properties) == "table" then properties else {}
@@ -3935,7 +3687,7 @@ function ColorPicker.new(tab, properties)
         description = properties.description or properties.Description,
         tooltip = properties.tooltip or properties.Tooltip,
         forgetState = functions.readBool(properties, "forgetState", tab.forgetState == true),
-        presets = properties.presets or properties.Presets or defaultPresets,
+        presets = properties.presets or properties.Presets or chrome.presets,
 
         _callbackPolicy = properties.callbackPolicy or "live",
         _callbackInterval = math.clamp(tonumber(properties.callbackInterval) or 0.1, 0.016, 10),
@@ -3992,7 +3744,7 @@ function ColorPicker.new(tab, properties)
     end)
 
     self.window:ConnectFor(self, self.main.MouseEnter, function()
-        if self.locked or self._isOpen or not self.window:_interactive() then
+        if self.locked or self._isOpen or not self.window:_interactive(self) then
             return
         end
         local theme = self.window.theme
@@ -4004,7 +3756,9 @@ function ColorPicker.new(tab, properties)
             )
             :Play()
         variables.tweenService:Create(self.title, fadeInfo, { TextColor3 = theme.ElementTextHoverColor }):Play()
-        variables.tweenService:Create(self.hoverOverlay, fadeInfo, { BackgroundTransparency = 0.97 }):Play()
+        variables.tweenService
+            :Create(self.hoverOverlay, fadeInfo, { BackgroundTransparency = theme.HoverOverlayTransparency })
+            :Play()
     end)
 
     self.window:ConnectFor(self, self.main.MouseLeave, function()
@@ -4021,7 +3775,7 @@ function ColorPicker.new(tab, properties)
     end)
 
     self.window:ConnectFor(self, self.main:GetPropertyChangedSignal("AbsoluteSize"), function()
-        if self.window.animating or (self.window.hidden and self.window.hasShownOnce) then
+        if self.window:_sweeping(self) then
             return
         end
         self:_applyLayout()
@@ -4045,7 +3799,7 @@ end
 function ColorPicker:_buildHeader()
     local headerHeight = self.window:GetDensityMetrics().rowHeight
     local container = self.window:Create("Frame", {
-        Size = UDim2.new(1, -90, 0, 16),
+        Size = UDim2.new(1, -(constants.elementInset + swatchRight + swatchSize.X.Offset + 10 + hexWidth + 10), 0, 16),
         Position = UDim2.new(0, constants.elementInset, 0, headerHeight / 2),
         AnchorPoint = Vector2.new(0, 0.5),
         BackgroundTransparency = 1,
@@ -4102,7 +3856,7 @@ function ColorPicker:_buildHeader()
     -- GradientPicker's header swatch so both pickers read the same way at a glance
     self.swatch = self.window:Create("Frame", {
         AnchorPoint = Vector2.new(1, 0.5),
-        Position = UDim2.new(1, -16, 0, headerHeight / 2),
+        Position = UDim2.new(1, -swatchRight, 0, headerHeight / 2),
         Size = swatchSize,
         BackgroundColor3 = self.value,
         BorderSizePixel = 0,
@@ -4113,19 +3867,41 @@ function ColorPicker:_buildHeader()
         Parent = self.main,
     })
     self.window:Create("UICorner", { CornerRadius = UDim.new(0, 8), Parent = self.swatch })
+    -- so a colour as dark as the card still has an edge
+    self.swatchStroke = self.window:Create(
+        "UIStroke",
+        { Transparency = 1, Parent = self.swatch }, -- In = 0.82
+        { Color = "ContentColor" }
+    )
+
+    -- the colour in words, readable without opening the picker
+    self.hexLabel = self.window:Create("TextLabel", {
+        AnchorPoint = Vector2.new(1, 0.5),
+        Position = UDim2.new(1, -(swatchRight + swatchSize.X.Offset + 10), 0, headerHeight / 2),
+        Size = UDim2.fromOffset(hexWidth, 16),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        TextSize = 14,
+        TextXAlignment = Enum.TextXAlignment.Right,
+        ZIndex = 3,
+
+        TextTransparency = 1, -- In = SecondaryTextTransparency
+
+        Parent = self.main,
+    }, { TextColor3 = "ContentColor", FontFace = "Font" })
 
     -- chevron: 180deg = closed (matches dropdown.luau's own convention), tweens to 0 on open
     self.chevron = self.window:Create("ImageLabel", {
         Image = constants.icons.chevron,
-        Size = UDim2.fromOffset(12, 12),
+        Size = UDim2.fromOffset(chevronSize, chevronSize),
         AnchorPoint = Vector2.new(1, 0.5),
-        Position = UDim2.new(1, -64, 0, headerHeight / 2),
+        Position = UDim2.new(1, -constants.elementInset, 0, headerHeight / 2),
         Rotation = 180,
         BorderSizePixel = 0,
         BackgroundTransparency = 1,
         ZIndex = 3,
 
-        ImageTransparency = 1, -- In = 0.4
+        ImageTransparency = 1, -- In = 0.5
 
         Parent = self.main,
     }, { ImageColor3 = "ContentColor" })
@@ -4142,62 +3918,82 @@ function ColorPicker:_buildHeader()
     })
 end
 
--- A small rounded field: an optional single-letter label (R/G/B) left, a TextBox filling the
--- rest. Used for the hex box (no label) and the three RGB channel boxes.
+-- Now and Before: the colour being made next to the one the picker was opened on, which a click
+-- goes back to.
+function ColorPicker:_buildCompare()
+    local window = self.window
+    self.compare = window:Create("Frame", {
+        Name = "Compare",
+        Size = UDim2.new(1, 0, 0, compareHeight),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        Parent = self.form,
+    })
+    local function half(name: string, position: UDim2, left: boolean)
+        local button = window:Create("TextButton", {
+            Name = name,
+            Text = locale.t(name),
+            Size = UDim2.fromScale(0.5, 1),
+            Position = position,
+            BackgroundTransparency = 1,
+            BorderSizePixel = 0,
+            AutoButtonColor = false,
+            TextSize = 12,
+            TextTransparency = 1,
+            ZIndex = 3,
+            Parent = self.compare,
+        }, { FontFace = "TitleFont" })
+        local round, flat = UDim.new(0, 8), UDim.new()
+        window:Create("UICorner", {
+            TopLeftRadius = if left then round else flat,
+            BottomLeftRadius = if left then round else flat,
+            TopRightRadius = if left then flat else round,
+            BottomRightRadius = if left then flat else round,
+            Parent = button,
+        })
+        return button
+    end
+    self.nowSwatch = half("Now", UDim2.fromScale(0, 0), true)
+    self.beforeSwatch = half("Before", UDim2.fromScale(0.5, 0), false)
+    self._before = self.value
+    window:ConnectFor(self, self.beforeSwatch.MouseButton1Click, function()
+        if not self.locked and self._before ~= self.value then
+            hapticEngine.click()
+            soundEngine.click()
+            self:Set(self._before)
+        end
+    end)
+end
+
 function ColorPicker:_buildBody()
     self.form = self.window:Create("Frame", { BackgroundTransparency = 1, BorderSizePixel = 0, Parent = self.main })
-    self.hexField = chrome.field(self.window, self, self.form, "HEX")
+    self:_buildCompare()
+    self.hexField = chrome.field(self.window, self, self.form, "Hex")
+    chrome.copyButton(self.window, self, self.hexField)
     self.hexBox, self.hexInput, self.hexBoxStroke = self.hexField.well, self.hexField.input, self.hexField.stroke
-    self.rgbRow = self.window:Create("Frame", { BackgroundTransparency = 1, BorderSizePixel = 0, Parent = self.form })
     self.rgbFields = {}
-    for i, caption in { "R", "G", "B" } do
-        local field = chrome.field(self.window, self, self.rgbRow, caption)
-        field.root.Position = UDim2.new((i - 1) / 3, (i - 1) * 2, 0, 0)
-        field.root.Size = UDim2.new(1 / 3, -4, 0, chrome.fieldHeight)
-        table.insert(self.rgbFields, field)
+    for _, caption in { "R", "G", "B" } do
+        table.insert(self.rgbFields, chrome.field(self.window, self, self.form, caption))
+    end
+    -- hex, then the three channels, across the column
+    local fieldTop, gap, channel = compareHeight + 12, 6, 0.19
+    self.hexField.root.Position = UDim2.fromOffset(0, fieldTop)
+    self.hexField.root.Size = UDim2.new(1 - channel * 3, 0, 0, chrome.fieldHeight)
+    for i, field in self.rgbFields do
+        field.root.Position = UDim2.new(1 - channel * (4 - i), gap, 0, fieldTop)
+        field.root.Size = UDim2.new(channel, -gap, 0, chrome.fieldHeight)
     end
     self.rBox, self.rInput = self.rgbFields[1].well, self.rgbFields[1].input
     self.gBox, self.gInput = self.rgbFields[2].well, self.rgbFields[2].input
     self.bBox, self.bInput = self.rgbFields[3].well, self.rgbFields[3].input
-    self.swatchBar = self.window:Create(
-        "Frame",
-        { BackgroundColor3 = self.value, BackgroundTransparency = 1, BorderSizePixel = 0, Parent = self.form }
-    )
-    self.window:Create("UICorner", { CornerRadius = UDim.new(0, 5), Parent = self.swatchBar })
-    self.presetsRow =
-        self.window:Create("Frame", { BackgroundTransparency = 1, BorderSizePixel = 0, Parent = self.form })
-    self.presetButtons = {}
-    for i, color in self.presets do
-        local dot = self.window:Create("TextButton", {
-            Size = UDim2.fromOffset(22, 22),
-            Position = UDim2.fromOffset((i - 1) * 28, 0),
-            BackgroundColor3 = color,
-            BackgroundTransparency = 1,
-            BorderSizePixel = 0,
-            Text = "",
-            AutoButtonColor = false,
-            ZIndex = 3,
-            Parent = self.presetsRow,
-        })
-        self.window:Create("UICorner", { CornerRadius = UDim.new(0, 6), Parent = dot })
-        local ring = self.window:Create(
-            "UIStroke",
-            { Thickness = 2, Transparency = 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Parent = dot },
-            { Color = "AccentStroke" }
-        )
-        table.insert(self.presetButtons, { color = color, dot = dot, ring = ring })
-        self.window:ConnectFor(self, dot.MouseButton1Click, function()
-            if self.locked then
-                return
-            end
-            self:Set(color)
-            self.window:_persist(self)
-        end)
-    end
+    self.palette = chrome.palette(self.window, self, self.form, self.presets, function(color)
+        self:Set(color)
+        self.window:_persist(self)
+    end)
+    self.palette.root.Position = UDim2.fromOffset(0, fieldTop + chrome.fieldHeight + 14)
     self.hsv = hsvEditor.build(self.window, self, self.main, {
-        squareSize = squareSize,
-        hueHeight = 10,
-        gap = 12,
+        hueHeight = chrome.hueHeight,
+        gap = chrome.hueGap,
         hue = self.hue,
         sat = self.sat,
         val = self.val,
@@ -4246,7 +4042,11 @@ end
 
 function ColorPicker:_render(mode)
     self.swatch.BackgroundColor3 = self.value
-    self.swatchBar.BackgroundColor3 = self.value
+    self.nowSwatch.BackgroundColor3 = self.value
+    self.nowSwatch.TextColor3 = functions.contrastText(self.value)
+    self.beforeSwatch.BackgroundColor3 = self._before
+    self.beforeSwatch.TextColor3 = functions.contrastText(self._before)
+    self.hexLabel.Text = "#" .. self.value:ToHex():upper()
     self.hsv:SetColor(self.hue, self.sat, self.val, mode ~= "instant")
 
     if not self.hexInput:IsFocused() then
@@ -4263,9 +4063,7 @@ function ColorPicker:_render(mode)
     end
 
     self.previewGlow.Color = self.value
-    for _, entry in self.presetButtons do
-        entry.ring.Transparency = if entry.color == self.value and self._isOpen then 0 else 1
-    end
+    self.palette:Mark(self.value)
 end
 
 function ColorPicker:_fireCallback()
@@ -4291,9 +4089,13 @@ function ColorPicker:_open()
         return
     end
     self._isOpen = true
+    self._before = self.value
     self._openSeq = (self._openSeq or 0) + 1
     local seq = self._openSeq
     self:_setControlsVisible(true)
+    -- the row may have been measured while the window was still opening (or never): the height to
+    -- open to has to come from the width it has now
+    self:_applyLayout()
 
     if self._outsideClickConn then
         self.window:Disconnect(self._outsideClickConn)
@@ -4336,7 +4138,7 @@ function ColorPicker:_open()
         end)
     end
 
-    -- staggered reveal: hex first, then RGB, then swatch+presets, then the HSV editor
+    -- staggered reveal: the fields first, then the swatches, then the HSV editor
     self:_revealHex(true, fadeInfo)
     task.delay(staggerStep, function()
         if self._isOpen and self._openSeq == seq then
@@ -4345,7 +4147,7 @@ function ColorPicker:_open()
     end)
     task.delay(staggerStep * 2, function()
         if self._isOpen and self._openSeq == seq then
-            self:_revealSwatchAndPresets(true, fadeInfo)
+            self:_revealSwatches(true, fadeInfo)
         end
     end)
     task.delay(staggerStep * 3, function()
@@ -4365,6 +4167,9 @@ function ColorPicker:_close()
     end
     self._isOpen = false
     self._openSeq = (self._openSeq or 0) + 1 -- invalidates any staggered/delayed open steps still pending
+    if self.value ~= self._before then
+        chrome.remember(self.window, self.value)
+    end
 
     if self._outsideClickConn then
         self.window:Disconnect(self._outsideClickConn)
@@ -4380,7 +4185,7 @@ function ColorPicker:_close()
     -- is gone before (or right as) the height tween below finishes instead of cutting off mid-fade
     self:_applyBodyVisibility(false, closeFadeInfo)
     self.hsv:SetVisible(false, true)
-    self:_render("animate") -- also drops the preset ring now that _isOpen is false
+    self:_render("animate")
     variables.tweenService:Create(self.main, heightInfo, { Size = UDim2.new(1, -20, 0, headerHeight) }):Play()
     variables.tweenService:Create(self.chevron, chevronInfo, { Rotation = 180 }):Play()
 
@@ -4391,35 +4196,11 @@ function ColorPicker:_close()
     end)
 end
 
--- Wide: hex/RGB/swatch/presets left, square+hue right, side by side.
--- Narrow: same stack, full width, with the editor centred underneath.
+-- Wide: the colour map on the left, everything typed or picked on the right.
+-- Narrow: the same two, one under the other.
 function ColorPicker:_applyLayout()
-    local headerHeight = self.window:GetDensityMetrics().rowHeight
-    local width = self.main.AbsoluteSize.X
-    self._layoutMode = if width > 0 and width < narrowWidth then "narrow" else "wide"
-    local top, pad = headerHeight + 10, chrome.inset
-    local editorHeight = squareSize + 22
-    if self._layoutMode == "wide" then
-        self.hsv.root.Position = UDim2.fromOffset(pad, top)
-        self.form.Position = UDim2.fromOffset(pad + squareSize + 20, top)
-        self.form.Size = UDim2.new(1, -(pad * 2 + squareSize + 20), 0, 158)
-        self._openHeight = top + editorHeight + 14
-    else
-        self.hsv.root.Position = UDim2.new(0.5, -squareSize / 2, 0, top)
-        self.form.Position = UDim2.fromOffset(pad, top + editorHeight + 12)
-        self.form.Size = UDim2.new(1, -pad * 2, 0, 158)
-        self._openHeight = top + editorHeight + 12 + 158 + 14
-    end
-    self.hexField.root.Position = UDim2.fromOffset(0, 0)
-    self.rgbRow.Position, self.rgbRow.Size = UDim2.fromOffset(0, 54), UDim2.new(1, 0, 0, 46)
-    self.swatchBar.Position, self.swatchBar.Size = UDim2.fromOffset(0, 108), UDim2.new(1, 0, 0, 16)
-    self.presetsRow.Position, self.presetsRow.Size = UDim2.fromOffset(0, 136), UDim2.new(1, 0, 0, 22)
-    local presetCount = #self.presetButtons
-    local formWidth = if self._layoutMode == "wide" then width - (pad * 2 + squareSize + 20) else width - pad * 2
-    local step = math.min(28, math.max(1, (formWidth - 22) / math.max(1, presetCount - 1)))
-    for i, entry in self.presetButtons do
-        entry.dot.Position = UDim2.fromOffset((i - 1) * step, 0)
-    end
+    self._openHeight = chrome.arrange(self, 0, formHeight)
+    self.palette:Layout(chrome.formWidth(self))
     if self._isOpen then
         self.main.Size = UDim2.new(1, -20, 0, self._openHeight)
     end
@@ -4494,18 +4275,13 @@ function ColorPicker:_revealRgb(open, _animate)
     end
 end
 
-function ColorPicker:_revealSwatchAndPresets(open, animate)
-    local set = { [self.swatchBar] = { BackgroundTransparency = if open then 0 else 1 } }
-    for _, entry in self.presetButtons do
-        set[entry.dot] = { BackgroundTransparency = if open then 0 else 1 }
-        if not open then
-            set[entry.ring] = { Transparency = 1 }
-        end
-    end
-    applySet(set, animate)
+function ColorPicker:_revealSwatches(open, animate)
+    local goal = { BackgroundTransparency = if open then 0 else 1, TextTransparency = if open then 0.25 else 1 }
+    applySet({ [self.nowSwatch] = goal, [self.beforeSwatch] = goal }, animate)
+    self.palette:SetShown(open, animate or nil)
 end
 
--- Every OPEN-only body part (hex/RGB fields, swatch bar, presets), all pulled from the same
+-- Every OPEN-only body part (hex/RGB fields, Now/Before, the swatches), all pulled from the same
 -- three group methods above so both the initial hidden state at build and a plain (non-
 -- staggered) open/close use exactly the same values the staggered _open() sequence does. The
 -- header swatch pill is NOT in here since it stays visible whether the card is open or closed.
@@ -4513,7 +4289,7 @@ end
 function ColorPicker:_applyBodyVisibility(open, animate)
     self:_revealHex(open, animate)
     self:_revealRgb(open, animate)
-    self:_revealSwatchAndPresets(open, animate)
+    self:_revealSwatches(open, animate)
 end
 
 -- The open-only controls sit below the header even while collapsed (the card doesn't clip), so
@@ -4530,11 +4306,15 @@ function ColorPicker:_setShown(shown, animate)
     if shown then
         w:_revealCommon(self, animate)
         w:_reveal(self.swatch, { BackgroundTransparency = 0 }, animate)
-        w:_reveal(self.chevron, { ImageTransparency = 0.4 }, animate)
+        w:_reveal(self.swatchStroke, { Transparency = 0.82 }, animate)
+        w:_reveal(self.hexLabel, { TextTransparency = w.theme.SecondaryTextTransparency }, animate)
+        w:_reveal(self.chevron, { ImageTransparency = 0.5 }, animate)
         w:_reveal(self.previewGlow, { Transparency = if self.showGlow then glowOnTransparency else 1 }, animate)
     else
         w:_hideCommon(self, animate)
         w:_reveal(self.swatch, { BackgroundTransparency = 1 }, animate)
+        w:_reveal(self.swatchStroke, { Transparency = 1 }, animate)
+        w:_reveal(self.hexLabel, { TextTransparency = 1 }, animate)
         w:_reveal(self.chevron, { ImageTransparency = 1 }, animate)
         w:_reveal(self.previewGlow, { Transparency = 1 }, animate)
         if self._isOpen then
@@ -5452,8 +5232,8 @@ local hapticEngine = require(utility.HapticEngine)
 local soundEngine = require(utility.sound)
 local log = require(utility.log)
 
-local wellSize = 30 -- the Concept's key
-local wellRight = 12
+local wellSize = 20
+local wellRight = constants.elementInset
 local revertDelay = 2 -- seconds the checkmark holds before reverting
 
 function CopyButton.new(tab, properties)
@@ -5490,10 +5270,10 @@ function CopyButton.new(tab, properties)
     return self
 end
 
--- The well, the Gen 3 Concept's: a small white key with a copy glyph on it, which turns into a tick
--- on a successful copy. The dev's own icon sits in front of the title like every other element's.
--- The same in both layouts; the caller places it (pinned right / flex item).
-local glyphColour = Color3.fromRGB(26, 26, 26)
+-- The glyph at the row's right end, which turns into a tick in the accent colour once the text is
+-- on the clipboard. The dev's own icon sits in front of the title like every other element's. The
+-- same in both layouts; the caller places it (pinned right / flex item).
+local glyphTransparency = 0.35
 
 function CopyButton:_buildWell(parent)
     local window = self.window
@@ -5501,28 +5281,9 @@ function CopyButton:_buildWell(parent)
     self.well = window:Create("Frame", {
         BorderSizePixel = 0,
         Size = UDim2.fromOffset(wellSize, wellSize),
-        BackgroundColor3 = Color3.fromRGB(255, 255, 255),
-
-        BackgroundTransparency = 1, -- In = 0
+        BackgroundTransparency = 1,
         Parent = parent,
     })
-
-    window:Create("UICorner", {
-        CornerRadius = UDim.new(0, 9),
-        Parent = self.well,
-    })
-
-    window:Create("UIGradient", {
-        Rotation = 90,
-        Color = ColorSequence.new(Color3.fromRGB(255, 255, 255), Color3.fromRGB(196, 196, 196)),
-        Parent = self.well,
-    })
-
-    -- kept for anything that reaches for it; the key itself has no outline
-    self.wellStroke = window:Create("UIStroke", {
-        Transparency = 1,
-        Parent = self.well,
-    }, { Color = "SurfaceStroke" })
 
     self.wellScale = window:Create("UIScale", {
         Scale = 1,
@@ -5536,11 +5297,10 @@ function CopyButton:_buildWell(parent)
         AnchorPoint = Vector2.new(0.5, 0.5),
         BorderSizePixel = 0,
         BackgroundTransparency = 1,
-        ImageColor3 = glyphColour,
 
-        ImageTransparency = 1, -- In = 0
+        ImageTransparency = 1, -- In = glyphTransparency
         Parent = self.well,
-    })
+    }, { ImageColor3 = "ContentColor" })
 
     self.checkIcon = window:Create("ImageLabel", {
         Image = constants.icons.tick,
@@ -5549,11 +5309,10 @@ function CopyButton:_buildWell(parent)
         AnchorPoint = Vector2.new(0.5, 0.5),
         BorderSizePixel = 0,
         BackgroundTransparency = 1,
-        ImageColor3 = glyphColour,
 
         ImageTransparency = 1, -- swapped in on a successful copy
         Parent = self.well,
-    })
+    }, { ImageColor3 = "AccentColor" })
 
     return self.well
 end
@@ -5592,7 +5351,7 @@ function CopyButton:_playSuccess()
                 if self._copyToken ~= token then
                     return -- a newer press already owns the well
                 end
-                ts:Create(self.copyGlyph, revertInfo, { ImageTransparency = 0 }):Play()
+                ts:Create(self.copyGlyph, revertInfo, { ImageTransparency = glyphTransparency }):Play()
                 ts:Create(self.checkIcon, revertInfo, { ImageTransparency = 1 }):Play()
             end)
         end)
@@ -5665,7 +5424,7 @@ function CopyButton:_buildFull()
         self.iconLabel = window:Create("ImageLabel", {
             Image = self.icon,
             Size = UDim2.fromOffset(constants.elementIconSize, constants.elementIconSize),
-            Position = UDim2.new(0, 16, 0.5, 0),
+            Position = UDim2.new(0, constants.elementInset, 0.5, 0),
             AnchorPoint = Vector2.new(0, 0.5),
             BorderSizePixel = 0,
             BackgroundTransparency = 1,
@@ -5691,7 +5450,7 @@ function CopyButton:_buildFull()
         TextTransparency = 1, -- In = 0
 
         Parent = self.main,
-    }, { TextColor3 = "ContentColor", FontFace = "Font" })
+    }, { TextColor3 = "ContentColor", FontFace = "TitleFont" })
 
     self.interact = window:Create("TextButton", {
         BackgroundTransparency = 1,
@@ -5712,25 +5471,7 @@ function CopyButton:_buildFull()
     self.window:_wireElementHover(self)
 
     self.window:ConnectFor(self, self.interact.MouseButton1Click, function()
-        variables.tweenService
-            :Create(
-                self.stroke,
-                TweenInfo.new(0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out),
-                { Transparency = 1 }
-            )
-            :Play()
-
         self:_performCopy()
-
-        task.wait(0.11)
-
-        variables.tweenService
-            :Create(
-                self.stroke,
-                TweenInfo.new(0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out),
-                { Transparency = self.window.theme.ElementStrokeTransparency }
-            )
-            :Play()
     end)
 end
 
@@ -5742,8 +5483,8 @@ function CopyButton:_buildCompact()
     self.hoverOverlay = self.interact
 
     window:Create("UIPadding", {
-        PaddingLeft = UDim.new(0, 15),
-        PaddingRight = UDim.new(0, 15),
+        PaddingLeft = UDim.new(0, constants.elementInset),
+        PaddingRight = UDim.new(0, constants.elementInset),
 
         Parent = self.interact,
     })
@@ -5772,7 +5513,7 @@ function CopyButton:_buildCompact()
         TextTransparency = 1, -- In = 0
 
         Parent = self.interact,
-    }, { TextColor3 = "ContentColor", FontFace = "Font" })
+    }, { TextColor3 = "ContentColor", FontFace = "TitleFont" })
 
     window:Create("UIFlexItem", {
         FlexMode = Enum.UIFlexMode.Shrink,
@@ -5785,25 +5526,7 @@ function CopyButton:_buildCompact()
     self.window:_wireElementHover(self)
 
     self.window:ConnectFor(self, self.interact.MouseButton1Click, function()
-        variables.tweenService
-            :Create(
-                self.stroke,
-                TweenInfo.new(0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out),
-                { Transparency = 1 }
-            )
-            :Play()
-
         self:_performCopy()
-
-        task.wait(0.11)
-
-        variables.tweenService
-            :Create(
-                self.stroke,
-                TweenInfo.new(0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out),
-                { Transparency = self.window.theme.ElementStrokeTransparency }
-            )
-            :Play()
     end)
 end
 
@@ -5812,18 +5535,13 @@ function CopyButton:_setShown(shown, animate)
     local w = self.window
     if shown then
         w:_revealCommon(self, animate)
-        w:_reveal(self.well, { BackgroundTransparency = 0 }, animate)
-        w:_reveal(self.copyGlyph, { ImageTransparency = 0 }, animate)
+        w:_reveal(self.copyGlyph, { ImageTransparency = glyphTransparency }, animate)
     else
         w:_hideCommon(self, animate)
-        w:_reveal(self.well, { BackgroundTransparency = 1 }, animate)
         w:_reveal(self.copyGlyph, { ImageTransparency = 1 }, animate)
         w:_reveal(self.checkIcon, { ImageTransparency = 1 }, animate)
     end
 end
-
--- The key is white on every theme, so a theme change has nothing to repaint on it.
-function CopyButton:_refreshTheme() end
 
 -- Update the string this button copies without rebuilding it.
 function CopyButton:Set(text)
@@ -5832,8 +5550,8 @@ end
 
 -- Room the compact copy button needs: side padding + title text + gap to the well + the well.
 function CopyButton:_minWidth()
-    local w = 30 + 10 + wellSize -- 15+15 padding, 10 gap to well, well itself
-    w += functions.textWidth(self.window.theme.Font, 16, self.name)
+    local w = constants.elementInset * 2 + 10 + wellSize -- padding, the gap to the glyph, the glyph
+    w += functions.textWidth(self.window.theme.TitleFont, 16, self.name)
     return w
 end
 
@@ -5881,7 +5599,7 @@ local odometer = require(utility.odometer)
 local moveable = require(utility.moveable)
 local lockable = require(utility.lockable)
 
-local sidePadding = 15
+local sidePadding = constants.elementInset
 local rowHeight = elementHeight
 local trackHeight = 4
 local trackBottom = 12
@@ -6300,8 +6018,8 @@ sources["components/dashboard"] = [=====[
 -- say) and two switches that hide the name and the picture behind the hub's own, here and on the
 -- sidebar's chip, for a player recording or streaming. Then six numbers kept live: players in the
 -- server, friends in it, how many times the hub has been run, the session's length, FPS and ping.
--- Then the game - its icon, name and creator, the server's ids - with Rejoin, Server Hop, the two
--- ids to copy and Join Lowest Server. Then the executor, and the dev's links, each with a button
+-- Then the game - its icon, name and creator, the server's ids - with Rejoin, Server hop and
+-- Emptiest server, and the three ids, each copied by a click on it. Then the executor, and the dev's links, each with a button
 -- that copies it.
 
 local Dashboard = {}
@@ -6324,14 +6042,14 @@ local soundEngine = require(utility.sound)
 local gap = 8
 local profileHeight = 120
 local statHeight = 70
-local gameHeight = 128
+local gameHeight = 170
 local executorHeight = 62
 local linkHeight = 64
 local avatarSize = 64
--- a soft round light behind an accent icon, in the icon's own colour
-local glowImage = "rbxassetid://8992230677"
-local buttonWidth = 118
-local buttonHeight = 28
+local gameIconSize = 48
+local idHeight = 42
+local cardInset = 14
+local buttonHeight = 32
 
 local switchInfo = TweenInfo.new(0.2, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
 local hoverInfo = TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
@@ -6458,7 +6176,7 @@ function Dashboard:_text(parent, properties, shown: number?)
         Position = properties.Position,
         AnchorPoint = properties.AnchorPoint,
         BackgroundTransparency = 1,
-        TextSize = properties.TextSize or 13,
+        TextSize = properties.TextSize or 14,
         TextXAlignment = properties.TextXAlignment or Enum.TextXAlignment.Left,
         TextTruncate = Enum.TextTruncate.AtEnd,
         TextTransparency = 1,
@@ -6475,8 +6193,7 @@ function Dashboard:_text(parent, properties, shown: number?)
     return label
 end
 
--- An icon. An accent one wears the theme's colour, shaded a little towards its foot, over a soft
--- glow of the same colour twice its size.
+-- An icon. An accent one wears the theme's colour.
 function Dashboard:_icon(
     parent,
     source,
@@ -6498,29 +6215,10 @@ function Dashboard:_icon(
     }, { ImageColor3 = if accent then "AccentStroke" else "ContentColor" })
     image.assign(icon, "Image", source)
     self:_fade(icon, "ImageTransparency", shown or (if accent then 0 else 0.45))
-    if accent then
-        window:Create("UIGradient", {
-            Rotation = 90,
-            Color = ColorSequence.new(Color3.new(1, 1, 1), Color3.fromRGB(200, 200, 205)),
-            Parent = icon,
-        })
-        local glow = window:Create("ImageLabel", {
-            Name = "Glow",
-            Image = glowImage,
-            Size = UDim2.fromScale(2.2, 2.2),
-            Position = UDim2.fromScale(0.5, 0.5),
-            AnchorPoint = Vector2.new(0.5, 0.5),
-            BackgroundTransparency = 1,
-            ImageTransparency = 1,
-            ZIndex = 1,
-            Parent = icon,
-        }, { ImageColor3 = "AccentStroke" })
-        self:_fade(glow, "ImageTransparency", 0.86)
-    end
     return icon
 end
 
--- A soft button with a hairline, brighter under the pointer.
+-- A button in the theme's quiet button fill, brighter under the pointer.
 function Dashboard:_button(parent, text: string, size: UDim2, position: UDim2, onClick)
     local window = self.window
     local button = window:Create("TextButton", {
@@ -6532,58 +6230,24 @@ function Dashboard:_button(parent, text: string, size: UDim2, position: UDim2, o
         AutoButtonColor = false,
         BackgroundTransparency = 1,
         TextTransparency = 1,
-        TextSize = 13,
+        TextSize = 14,
         Parent = parent,
-    }, { BackgroundColor3 = "ContentColor", TextColor3 = "ContentColor", FontFace = "TitleFont" })
-    window:Create("UICorner", { CornerRadius = UDim.new(0, 7), Parent = button })
-    local stroke = window:Create("UIStroke", {
-        Transparency = 1,
-        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
-        Parent = button,
-    }, { Color = "ContentColor" })
-    self:_fade(button, "BackgroundTransparency", 0.93)
+    }, { BackgroundColor3 = "NeutralButton", TextColor3 = "ContentColor", FontFace = "TitleFont" })
+    window:Create("UICorner", { CornerRadius = UDim.new(0, 8), Parent = button })
+    self:_fade(button, "BackgroundTransparency", 0)
     self:_fade(button, "TextTransparency", 0)
-    self:_fade(stroke, "Transparency", 0.92)
-    window:ConnectFor(self, button.MouseEnter, function()
-        if self._shown then
-            variables.tweenService:Create(button, hoverInfo, { BackgroundTransparency = 0.87 }):Play()
-        end
-    end)
-    window:ConnectFor(self, button.MouseLeave, function()
-        if self._shown then
-            variables.tweenService:Create(button, hoverInfo, { BackgroundTransparency = 0.93 }):Play()
-        end
-    end)
+    self:_hoverFill(button)
 
-    local copying = text == "Copy Job ID" or text == "Copy Place ID" or text == "Copy Universe"
-    local server = text == "Rejoin" or text == "Server Hop" or text == "Join Lowest Server"
+    local server = text == "Rejoin" or text == "Server hop" or text == "Emptiest server"
     local icon = if server
         then self:_icon(button, "lucide:loader-circle", 13, UDim2.new(1, -9, 0.5, 0), Vector2.new(1, 0.5), 0)
         else nil
-    if not self._buttonActions then
-        self._buttonActions = {}
-        function self:_disposeActions()
-            for _, action in table.clone(self._buttonActions) do
-                action:Destroy()
-            end
-            if self._disconnectUnload then
-                self._disconnectUnload()
-                self._disconnectUnload = nil
-            end
-        end
-        self._disconnectUnload = window:OnUnload(function()
-            self:_disposeActions()
-        end)
-        window:ConnectFor(self, self.main.Destroying, function()
-            self:_disposeActions()
-        end)
-    end
+    self:_trackActions()
     local state = actionFeedback.new(window, self, button, {
         callback = onClick,
-        feedback = copying or server,
-        compact = copying,
-        busyText = if copying then "Copying..." elseif text == "Rejoin" then "Rejoining..." else "Finding...",
-        successText = if copying then "Copied!" else "Joining...",
+        feedback = server,
+        busyText = if text == "Rejoin" then "Rejoining..." else "Finding...",
+        successText = "Joining...",
         errorText = "Try again",
         icon = icon,
         spin = server,
@@ -6630,6 +6294,121 @@ function Dashboard:_button(parent, text: string, size: UDim2, position: UDim2, o
     return button
 end
 
+function Dashboard:_hoverFill(button)
+    local window = self.window
+    local function paint(hovered: boolean)
+        if self._shown then
+            local theme = window.theme
+            variables.tweenService
+                :Create(button, hoverInfo, {
+                    BackgroundColor3 = if hovered then theme.NeutralButtonHover else theme.NeutralButton,
+                })
+                :Play()
+        end
+    end
+    window:ConnectFor(self, button.MouseEnter, function()
+        paint(true)
+    end)
+    window:ConnectFor(self, button.MouseLeave, function()
+        paint(false)
+    end)
+end
+
+-- The actions in flight, dropped with the dashboard or the window.
+function Dashboard:_trackActions()
+    if self._buttonActions then
+        return
+    end
+    local window = self.window
+    self._buttonActions = {}
+    function self:_disposeActions()
+        for _, action in table.clone(self._buttonActions) do
+            action:Destroy()
+        end
+        if self._disconnectUnload then
+            self._disconnectUnload()
+            self._disconnectUnload = nil
+        end
+    end
+    self._disconnectUnload = window:OnUnload(function()
+        self:_disposeActions()
+    end)
+    window:ConnectFor(self, self.main.Destroying, function()
+        self:_disposeActions()
+    end)
+end
+
+-- One of the server's ids: what it is, the id, and a glyph that says a click copies it and then
+-- that it did.
+function Dashboard:_idButton(parent, name: string, caption: string, id: string, shown: string, column: number)
+    local window = self.window
+    local button = window:Create("TextButton", {
+        Name = name,
+        Text = "",
+        Size = UDim2.new(1 / 3, -(cardInset * 2 + gap * 2) / 3, 0, idHeight),
+        Position = UDim2.new((column - 1) / 3, cardInset + (column - 1) * (gap - cardInset * 2) / 3, 1, -cardInset),
+        AnchorPoint = Vector2.new(0, 1),
+        AutoButtonColor = false,
+        BackgroundTransparency = 1,
+        Parent = parent,
+    }, { BackgroundColor3 = "ContentColor" })
+    window:Create("UICorner", { CornerRadius = UDim.new(0, 8), Parent = button })
+    self:_fade(button, "BackgroundTransparency", 0.95)
+    self:_text(button, {
+        Text = locale.resolve(caption),
+        Size = UDim2.new(1, -40, 0, 14),
+        Position = UDim2.fromOffset(12, 6),
+        TextSize = 12,
+    }, 0.45)
+    self:_text(button, {
+        Text = shown,
+        Size = UDim2.new(1, -40, 0, 16),
+        Position = UDim2.fromOffset(12, 21),
+        TextSize = 14,
+    })
+    local glyph = self:_icon(button, "lucide:copy", 14, UDim2.new(1, -12, 0.5, 0), Vector2.new(1, 0.5), 0.5)
+    local function hover(on: boolean)
+        if self._shown then
+            window:_reveal(button, { BackgroundTransparency = if on then 0.9 else 0.95 }, true, hoverInfo)
+            window:_reveal(glyph, { ImageTransparency = if on then 0 else 0.5 }, true, hoverInfo)
+        end
+    end
+    window:ConnectFor(self, button.MouseEnter, function()
+        hover(true)
+    end)
+    window:ConnectFor(self, button.MouseLeave, function()
+        hover(false)
+    end)
+
+    self:_trackActions()
+    local turn = 0
+    local state = actionFeedback.new(window, self, button, {
+        callback = function()
+            return self:_copy(id, caption .. " ID copied")
+        end,
+        onPress = function()
+            hapticEngine.click()
+            soundEngine.click()
+        end,
+        onResult = function(ok)
+            turn += 1
+            local this = turn
+            image.assign(glyph, "Image", if ok then "lucide:check" else "lucide:x")
+            task.delay(1.8, function()
+                if this == turn and glyph.Parent and not window.unloaded then
+                    image.assign(glyph, "Image", "lucide:copy")
+                end
+            end)
+        end,
+        onDispose = function()
+            self._buttonActions[button] = nil
+        end,
+    })
+    self._buttonActions[button] = state
+    window:ConnectFor(self, button.MouseButton1Click, state.Activate)
+    return button
+end
+
 -- A small on/off switch, the Settings toggle's shape at a third of its size.
 function Dashboard:_switch(parent, position: UDim2, on: boolean, onChange, icon, label)
     local window = self.window
@@ -6656,14 +6435,16 @@ function Dashboard:_switch(parent, position: UDim2, on: boolean, onChange, icon,
     local switch = { track = track, knob = knob, on = on }
     function switch.paint(animate)
         local theme = window.theme
+        local fill, fillFade, mark, markFade = colors.switchLook(theme, switch.on)
         local goals = {
             track = {
-                BackgroundColor3 = if switch.on then theme.AccentColor else theme.ContentColor,
-                BackgroundTransparency = if not self._shown then 1 elseif switch.on then 0 else 0.85,
+                BackgroundColor3 = fill,
+                BackgroundTransparency = if self._shown then fillFade else 1,
             },
             knob = {
                 Position = UDim2.new(0, if switch.on then 19 else 3, 0.5, 0),
-                BackgroundTransparency = if self._shown then 0 else 1,
+                BackgroundColor3 = mark,
+                BackgroundTransparency = if self._shown then markFade else 1,
             },
         }
         if icon then
@@ -6741,7 +6522,7 @@ function Dashboard:_buildProfile()
         BackgroundTransparency = 1,
         Parent = card,
     }, { BackgroundColor3 = "AccentColor" })
-    window:Create("UICorner", { CornerRadius = UDim.new(0, 14), Parent = glow })
+    window:Create("UICorner", { CornerRadius = UDim.new(0, 12), Parent = glow })
     window:Create("UIGradient", {
         Transparency = NumberSequence.new({
             NumberSequenceKeypoint.new(0, 0.82),
@@ -6801,18 +6582,18 @@ function Dashboard:_buildProfile()
         Text = locale.resolve("Welcome back,"),
         Size = UDim2.new(0.5, 0, 0, 16),
         Position = UDim2.fromOffset(left, 17),
-        TextSize = 13,
+        TextSize = 14,
     }, 0.45)
     self.nameLabel = self:_text(card, {
         Size = UDim2.new(0.5, 0, 0, 26),
         Position = UDim2.fromOffset(left, 33),
-        TextSize = 22,
+        TextSize = 20,
         bold = true,
     })
     self.userLabel = self:_text(card, {
         Size = UDim2.new(0.5, 0, 0, 16),
         Position = UDim2.fromOffset(left, 60),
-        TextSize = 13,
+        TextSize = 14,
     }, 0.45)
 
     -- the badge: the hub's mark and a word (the key's tier), a line under it
@@ -6862,7 +6643,7 @@ function Dashboard:_buildProfile()
             Size = UDim2.fromOffset(0, 32),
             AutomaticSize = Enum.AutomaticSize.X,
             BackgroundTransparency = 1,
-            TextSize = 15,
+            TextSize = 14,
             TextTransparency = 1,
             LayoutOrder = 2,
             Parent = pill,
@@ -6896,7 +6677,7 @@ function Dashboard:_buildProfile()
         BackgroundTransparency = 1,
         Parent = card,
     }, { BackgroundColor3 = "ContentColor" })
-    window:Create("UICorner", { CornerRadius = UDim.new(0, 9), Parent = bar })
+    window:Create("UICorner", { CornerRadius = UDim.new(0, 8), Parent = bar })
     local barStroke = window:Create("UIStroke", {
         Transparency = 1,
         ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
@@ -6914,7 +6695,7 @@ function Dashboard:_buildProfile()
             Text = locale.resolve(word),
             Size = UDim2.fromOffset(wordWidth, 32),
             Position = UDim2.fromOffset(iconX + 21, 0),
-            TextSize = 13,
+            TextSize = 14,
         }, 0.35)
         table.remove(self.fades)
         return icon, label
@@ -6942,45 +6723,50 @@ end
 local statDefinitions = {
     { key = "players", label = "Players", icon = "lucide:users" },
     { key = "friends", label = "Friends", icon = "lucide:user-check" },
-    { key = "execs", label = "Execs", icon = "lucide:zap" },
+    { key = "execs", label = "Runs", icon = "lucide:zap" },
     { key = "session", label = "Session", icon = "lucide:timer" },
     { key = "fps", label = "FPS", icon = "lucide:gauge" },
     { key = "ping", label = "Ping", icon = "lucide:wifi" },
 }
 
+-- One card, six columns: they are one reading of the session, not six things.
 function Dashboard:_buildStats()
     local window = self.window
-    local row = window:Create("Frame", {
-        Name = "Stats",
-        Size = UDim2.new(1, 0, 0, statHeight),
-        BackgroundTransparency = 1,
-        LayoutOrder = 2,
-        Parent = self.main,
-    })
-    window:Create("UIListLayout", {
-        FillDirection = Enum.FillDirection.Horizontal,
-        SortOrder = Enum.SortOrder.LayoutOrder,
-        Padding = UDim.new(0, gap),
-        Parent = row,
-    })
+    local card = self:_card(statHeight, 2)
+    card.Name = "Stats"
     local count = #statDefinitions
     for index, definition in statDefinitions do
-        local tile = self:_card(statHeight, index, row)
-        tile.Size = UDim2.new(1 / count, -gap * (count - 1) / count, 1, 0)
-        self:_icon(tile, definition.icon, 15, UDim2.fromOffset(13, 15), nil, nil, true)
-        self:_text(tile, {
-            Text = locale.resolve(definition.label),
-            Size = UDim2.new(1, -40, 0, 16),
-            Position = UDim2.fromOffset(34, 14),
-            TextSize = 13,
-        }, 0.45)
-        self.stats[definition.key] = self:_text(tile, {
+        local column = window:Create("Frame", {
+            Size = UDim2.fromScale(1 / count, 1),
+            Position = UDim2.fromScale((index - 1) / count, 0),
+            BackgroundTransparency = 1,
+            Parent = card,
+        })
+        if index > 1 then
+            local divider = window:Create("Frame", {
+                Size = UDim2.new(0, 1, 1, -28),
+                Position = UDim2.fromScale(0, 0.5),
+                AnchorPoint = Vector2.new(0, 0.5),
+                BorderSizePixel = 0,
+                BackgroundTransparency = 1,
+                Parent = column,
+            }, { BackgroundColor3 = "ContentColor" })
+            self:_fade(divider, "BackgroundTransparency", 0.9)
+        end
+        self.stats[definition.key] = self:_text(column, {
             Text = "-",
-            Size = UDim2.new(1, -24, 0, 22),
-            Position = UDim2.fromOffset(13, 36),
-            TextSize = 18,
+            Size = UDim2.new(1, -(cardInset + 4), 0, 24),
+            Position = UDim2.fromOffset(cardInset, 12),
+            TextSize = 20,
             bold = true,
         })
+        self:_icon(column, definition.icon, 13, UDim2.fromOffset(cardInset, 42), nil, nil, true)
+        self:_text(column, {
+            Text = locale.resolve(definition.label),
+            Size = UDim2.new(1, -(cardInset + 22), 0, 16),
+            Position = UDim2.fromOffset(cardInset + 18, 40),
+            TextSize = 12,
+        }, 0.45)
     end
 end
 
@@ -6994,44 +6780,29 @@ function Dashboard:_buildGame()
     self.placeId, self.universeId, self.jobId = placeId, universeId, jobId
 
     local icon = window:Create("ImageLabel", {
-        Size = UDim2.fromOffset(62, 62),
-        Position = UDim2.fromOffset(16, 16),
+        Size = UDim2.fromOffset(gameIconSize, gameIconSize),
+        Position = UDim2.fromOffset(cardInset, cardInset),
         BackgroundTransparency = 1,
         ImageTransparency = 1,
         ScaleType = Enum.ScaleType.Crop,
         Parent = card,
     }, { BackgroundColor3 = "StatBackground" })
-    window:Create("UICorner", { CornerRadius = UDim.new(0, 12), Parent = icon })
+    window:Create("UICorner", { CornerRadius = UDim.new(0, 8), Parent = icon })
     image.assign(icon, "Image", "rbxthumb://type=GameIcon&id=" .. universeId .. "&w=150&h=150")
     self:_fade(icon, "ImageTransparency", 0)
     self:_fade(icon, "BackgroundTransparency", 0)
 
-    local left = 16 + 62 + 14
-    local textWidth = UDim2.new(1, -(left + buttonWidth * 2 + 8 + 28), 0, 20)
+    local left = cardInset + gameIconSize + 12
+    local textWidth = UDim2.new(1, -(left + cardInset), 0, 20)
     self.gameName = self:_text(
         card,
-        { Text = "", Size = textWidth, Position = UDim2.fromOffset(left, 18), TextSize = 17, bold = true }
+        { Text = "", Size = textWidth, Position = UDim2.fromOffset(left, 18), TextSize = 16, bold = true }
     )
     self.gameCreator =
-        self:_text(card, { Text = "", Size = textWidth, Position = UDim2.fromOffset(left, 40), TextSize = 13 }, 0.45)
-    self:_text(card, {
-        Text = "Job  " .. (if jobId ~= "" then shortId(jobId) else "-"),
-        Size = textWidth,
-        Position = UDim2.fromOffset(left, 59),
-        TextSize = 13,
-    }, 0.45)
-    self:_text(card, {
-        Text = "Place  " .. placeId,
-        Size = UDim2.fromOffset(170, 16),
-        Position = UDim2.fromOffset(16, 96),
-        TextSize = 13,
-    }, 0.45)
-    self:_text(card, {
-        Text = "Universe  " .. universeId,
-        Size = UDim2.fromOffset(170, 16),
-        Position = UDim2.fromOffset(190, 96),
-        TextSize = 13,
-    }, 0.45)
+        self:_text(card, { Text = "", Size = textWidth, Position = UDim2.fromOffset(left, 39), TextSize = 14 }, 0.45)
+    self:_idButton(card, "Copy Place ID", "Place", tostring(placeId), tostring(placeId), 1)
+    self:_idButton(card, "Copy Universe", "Universe", tostring(universeId), tostring(universeId), 2)
+    self:_idButton(card, "Copy Job ID", "Server", jobId, if jobId ~= "" then shortId(jobId) else "-", 3)
 
     -- the name and the creator come from the marketplace, which answers in its own time
     task.spawn(function()
@@ -7071,35 +6842,27 @@ function Dashboard:_buildGame()
         end
     end)
 
-    local second = -16
-    local first = second - buttonWidth - 8
-    local size = UDim2.fromOffset(buttonWidth, buttonHeight)
-    self.rejoinButton = self:_button(card, "Rejoin", size, UDim2.new(1, first, 0, 16), function()
+    local top = cardInset + gameIconSize + 12
+    local function server(name: string, column: number, action)
+        local button = self:_button(
+            card,
+            name,
+            UDim2.new(1 / 3, -(cardInset * 2 + gap * 2) / 3, 0, buttonHeight),
+            UDim2.new((column - 1) / 3, cardInset + (column - 1) * (gap - cardInset * 2) / 3, 0, top),
+            action
+        )
+        button.AnchorPoint = Vector2.zero
+        return button
+    end
+    self.rejoinButton = server("Rejoin", 1, function()
         return self:Rejoin()
     end)
-    self.hopButton = self:_button(card, "Server Hop", size, UDim2.new(1, second, 0, 16), function()
+    self.hopButton = server("Server hop", 2, function()
         return self:ServerHop(false)
     end)
-    self:_button(card, "Copy Job ID", size, UDim2.new(1, first, 0, 16 + buttonHeight + 8), function()
-        return self:_copy(jobId, "Job ID copied")
+    server("Emptiest server", 3, function()
+        return self:ServerHop(true)
     end)
-
-    self:_button(card, "Copy Place ID", size, UDim2.new(1, second, 0, 16 + buttonHeight + 8), function()
-        return self:_copy(tostring(placeId), "Place ID copied")
-    end)
-    self:_button(card, "Copy Universe", size, UDim2.new(1, first, 0, 16 + (buttonHeight + 8) * 2), function()
-        return self:_copy(tostring(universeId), "Universe ID copied")
-    end)
-    local lowest = self:_button(
-        card,
-        "Join Lowest Server",
-        size,
-        UDim2.new(1, second, 0, 16 + (buttonHeight + 8) * 2),
-        function()
-            return self:ServerHop(true)
-        end
-    )
-    lowest.TextSize = 11
 end
 
 function Dashboard:_buildExecutor()
@@ -7111,14 +6874,14 @@ function Dashboard:_buildExecutor()
         Text = if name ~= "unknown" then name else locale.resolve("Your executor"),
         Size = UDim2.new(1, -70, 0, 18),
         Position = UDim2.fromOffset(54, 13),
-        TextSize = 15,
+        TextSize = 14,
         bold = true,
     })
     self:_text(card, {
         Text = locale.resolve(self.executorText),
         Size = UDim2.new(1, -70, 0, 16),
         Position = UDim2.fromOffset(54, 33),
-        TextSize = 13,
+        TextSize = 14,
     }, 0.45)
 end
 
@@ -7148,14 +6911,14 @@ function Dashboard:_buildLinks()
             Text = locale.resolve(tostring(link.title or "")),
             Size = UDim2.new(1, -room, 0, 18),
             Position = UDim2.fromOffset(48, 13),
-            TextSize = 15,
+            TextSize = 14,
             bold = true,
         })
         self:_text(card, {
             Text = tostring(link.text or link.copy or ""),
             Size = UDim2.new(1, -room, 0, 16),
             Position = UDim2.fromOffset(48, 34),
-            TextSize = 13,
+            TextSize = 14,
         }, 0.45)
         local target = tostring(link.copy or link.text or "")
         local button = self:_button(
@@ -7441,7 +7204,7 @@ end
 -- The element contract ----------------------------------------------------------------------------------
 
 function Dashboard:_searchText(): string
-    return "Dashboard Players Friends Session FPS Ping Rejoin Server Hop"
+    return "Dashboard Players Friends Session FPS Ping Rejoin Server hop Emptiest server"
 end
 
 function Dashboard:_setShown(shown, animate)
@@ -7532,7 +7295,7 @@ local moveable = require(utility.moveable)
 local lockable = require(utility.lockable)
 local copy = require(utility.controlContract).copy
 
-local sidePadding = 15
+local sidePadding = constants.elementInset
 local headerTop = 14
 local titleHeight = 18
 local titleGap = 10
@@ -7735,7 +7498,7 @@ function Table:_build()
             AnchorPoint = Vector2.new(1, 0),
             BackgroundTransparency = 1,
             BorderSizePixel = 0,
-            TextSize = 13,
+            TextSize = 14,
             TextXAlignment = Enum.TextXAlignment.Right,
 
             TextTransparency = 1, -- In = 0.5
@@ -7869,7 +7632,7 @@ function Table:_rowFrame(index: number)
 
         Parent = self.body,
     }, { BackgroundColor3 = "ContentColor" })
-    window:Create("UICorner", { CornerRadius = UDim.new(0, 6), Parent = row.frame })
+    window:Create("UICorner", { CornerRadius = UDim.new(0, 8), Parent = row.frame })
 
     for _, column in self.columns do
         row.cells[column.key] = window:Create("TextLabel", {
@@ -7878,7 +7641,7 @@ function Table:_rowFrame(index: number)
             Position = UDim2.new(column.x, cellPadding / 2, 0, 0),
             BackgroundTransparency = 1,
             BorderSizePixel = 0,
-            TextSize = 13,
+            TextSize = 14,
             TextXAlignment = column.align,
             TextTruncate = Enum.TextTruncate.AtEnd,
 
@@ -8408,6 +8171,14 @@ Descriptor.__type = "Descriptor"
 
 local locale = require(script.Parent.Parent.utility.locale)
 local constants = require(script.Parent.Parent.utility.constants)
+local core = require(script.Parent.windowCore)
+
+-- How far a description climbs into the row above it, to sit right under the name: a one-line
+-- card has that much empty space under its text. A row whose foot is taken (a slider's track, an
+-- open dropdown) sets descriptionPull or is open, and the text stays below it.
+local pull = 11
+-- the room under the text when it is the foot of its row's card
+local attachedFoot = 12
 
 function Descriptor.new(tab, properties)
     properties = if typeof(properties) == "table" then properties else {}
@@ -8428,16 +8199,23 @@ function Descriptor.new(tab, properties)
         Parent = self.tab.tabPage,
     })
 
-    self.window:Create("UIPadding", {
-        PaddingLeft = UDim.new(0, constants.elementInset),
-        PaddingRight = UDim.new(0, constants.elementInset),
+    -- What the description says, moved up into the row above by _attach. The frame around it is
+    -- measured from its own top, so what climbs out of it takes no room on the page.
+    self.content = self.window:Create("Frame", {
+        Name = "Content",
+        AutomaticSize = Enum.AutomaticSize.Y,
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        Position = UDim2.fromOffset(constants.elementInset, 0),
+        Size = UDim2.new(1, -constants.elementInset * 2, 0, 0),
+        ZIndex = 2, -- over the row's card, which it climbs into
 
         Parent = self.main,
     })
 
     self.window:Create("UIListLayout", {
         SortOrder = Enum.SortOrder.LayoutOrder,
-        Parent = self.main,
+        Parent = self.content,
     })
 
     self.titleLabel = self.window:Create("TextLabel", {
@@ -8449,11 +8227,12 @@ function Descriptor.new(tab, properties)
         TextSize = constants.descriptionTextSize,
         TextWrapped = true,
         TextXAlignment = Enum.TextXAlignment.Left,
+        ZIndex = 2,
 
         -- Animation
-        TextTransparency = 1, -- In = 0.7
+        TextTransparency = 1, -- In = SecondaryTextTransparency
 
-        Parent = self.main,
+        Parent = self.content,
     }, {
         TextColor3 = "ContentColor",
         FontFace = "Font",
@@ -8471,15 +8250,57 @@ function Descriptor.new(tab, properties)
         BorderSizePixel = 0,
         LayoutOrder = 1,
         Size = UDim2.fromOffset(0, if self.window._compactTouch then 2 else 8),
-        Parent = self.main,
+        Parent = self.content,
     })
+
+    -- an element given a description after it was built joins its block like any other
+    self.window:_queueBlocks(self.tab)
 
     return self
 end
 
+-- Make the description the lower part of its row's card, or let it go again. `bottom` is the
+-- shape of the card's foot (see Window:_shapeCard).
+function Descriptor:_attach(element, attached: boolean, bottom: string)
+    local window = self.window
+    if attached and not self.card then
+        self.cardHolder, self.card, self.cardOverlay = window:_buildDescriptionCard(element, self)
+    end
+    if not self.card then
+        return
+    end
+    local climb = if not attached then 0 elseif element._isOpen then 0 else element.descriptionPull or pull
+    if attached then
+        window:_shapeCard(self.card, "flat", bottom)
+        if self.cardOverlay then
+            window:_shapeCard(self.cardOverlay, "flat", bottom)
+        end
+    end
+    self.card.Visible = attached
+    if self.cardOverlay then
+        self.cardOverlay.Visible = attached
+    end
+    if self._attached == attached and self._climb == climb then
+        return
+    end
+    local animate = self._climb ~= nil and self._attached == attached and window:_interactive(self)
+    self._attached, self._climb = attached, climb
+    self:_layoutTouchPage()
+
+    core.blockTween(self.content, { Position = UDim2.fromOffset(constants.elementInset, -climb) }, animate)
+end
+
+-- The room under the text.
+function Descriptor:_footHeight(): number
+    if self._attached then
+        return attachedFoot
+    end
+    return if self.window._compactTouch then 2 else 8
+end
+
 function Descriptor:_layoutTouchPage()
     local compact = self.window._compactTouch
-    self.spacer.Size = UDim2.fromOffset(0, if compact then 2 else 8)
+    self.spacer.Size = UDim2.fromOffset(0, self:_footHeight())
     if not self.helpButton then
         return
     end
@@ -8487,7 +8308,7 @@ function Descriptor:_layoutTouchPage()
     -- The label grows for long copy. Keep its help target beside it, out of the control row.
     self.titleLabel.Size = UDim2.new(1, 0, 0, if compact then 32 else 0)
     self.helpPadding.PaddingRight = UDim.new(0, if compact then 60 else 0)
-    self.helpButton.Parent = if compact then self.titleLabel else self.main
+    self.helpButton.Parent = if compact then self.titleLabel else self.content
     self.helpButton.Size = if compact then UDim2.fromOffset(54, 32) else UDim2.new(1, 0, 0, 44)
     self.helpButton.AnchorPoint = if compact then Vector2.new(1, 0) else Vector2.zero
     -- Roblox positions children inside the label's padding. Extend into the reserved right inset.
@@ -8681,7 +8502,7 @@ function Divider:Set(text)
 
     if not self.title then
         self:_buildTitle(text)
-        if not self.window.hidden then
+        if not self.window:_asleep(self) then
             self.window:_reveal(self.title, { TextTransparency = 0.5 }, false)
         end
     else
@@ -9001,6 +8822,7 @@ local locale = require(utility.locale)
 local hapticEngine = require(utility.HapticEngine)
 local soundEngine = require(utility.sound)
 local moveable = require(utility.moveable)
+local core = require(script.Parent.windowCore)
 
 local chevronIcon = constants.icons.chevron
 local checkIcon = constants.icons.check
@@ -9188,9 +9010,11 @@ function Dropdown.new(tab, properties)
     -- sheen read as an inconsistent/"improper" outline next to them - see StyleElementPanel's
     -- own doc comment; Popup still uses it deliberately for its changelog cards)
     self.stroke = self.window:StyleElementBody(self.top)
+    core.strokeInside(self.stroke)
     self.hoverOverlay = self.window:CreateHoverOverlay(self.top)
     self.flashTarget = self.top -- main is a transparent wrapper, so the error-flash tints the pill
     self.tooltipTarget = self.top -- same reason: hover on the actual pill, not the wrapper
+    self.blockCard = self.top -- and the card its block shapes and its description continues
 
     self.container = self.window:Create("Frame", {
         BorderSizePixel = 0,
@@ -9250,11 +9074,11 @@ function Dropdown.new(tab, properties)
 
     self.selectedLabel = self.window:Create("TextLabel", {
         AnchorPoint = Vector2.new(1, 0.5),
-        Position = UDim2.new(1, -41, 0.5, 0),
+        Position = UDim2.new(1, -(constants.elementInset + 24), 0.5, 0),
         Size = UDim2.fromOffset(168, 15),
         BorderSizePixel = 0,
         BackgroundTransparency = 1,
-        TextSize = 15,
+        TextSize = 14,
         TextXAlignment = Enum.TextXAlignment.Right,
         TextWrapped = true,
 
@@ -9276,7 +9100,7 @@ function Dropdown.new(tab, properties)
 
     self.chevron = self.window:Create("ImageLabel", {
         AnchorPoint = Vector2.new(1, 0.5),
-        Position = UDim2.new(1, -18, 0.5, 0),
+        Position = UDim2.new(1, -constants.elementInset, 0.5, 0),
         Size = UDim2.fromOffset(16, 16),
         BorderSizePixel = 0,
         BackgroundTransparency = 1,
@@ -9305,12 +9129,12 @@ function Dropdown.new(tab, properties)
     })
 
     -- Options card: a second (full-width) pill below the header, revealed as the wrapper
-    -- grows. Anchored to the wrapper's bottom (top edge sits 6px under the header) so the
-    -- clip hides it while collapsed.
+    -- grows. Anchored to the wrapper's bottom (its top edge sits a block gap under the header, so
+    -- an open dropdown is two more rows of its block) and the clip hides it while collapsed.
     self.panel = self.window:Create("Frame", {
         AnchorPoint = Vector2.new(1, 1),
         Position = UDim2.new(1, 0, 1, 0),
-        Size = UDim2.new(1, 0, 1, -(elementHeight + 6)), -- the header, then a 6px gap
+        Size = UDim2.new(1, 0, 1, -(elementHeight + core.blockGap)),
         BorderSizePixel = 0,
         BackgroundColor3 = Color3.fromRGB(255, 255, 255),
         ZIndex = 1,
@@ -9321,6 +9145,7 @@ function Dropdown.new(tab, properties)
     })
 
     self.panelStroke = self.window:StyleElementBody(self.panel)
+    core.strokeInside(self.panelStroke)
 
     -- The card stacks the search bar over the list. The search bar is always present in
     -- the layout (it just grows/shrinks), so the gap under it is stable; the list is a
@@ -9523,7 +9348,7 @@ function Dropdown.new(tab, properties)
             Size = UDim2.new(1, -24, 0, 16),
             BorderSizePixel = 0,
             BackgroundTransparency = 1,
-            TextSize = 15,
+            TextSize = 14,
             TextXAlignment = Enum.TextXAlignment.Left,
             TextWrapped = false,
             TextTruncate = Enum.TextTruncate.AtEnd,
@@ -9552,7 +9377,7 @@ function Dropdown.new(tab, properties)
         table.insert(
             data.connections,
             self.window:ConnectFor(self, frame.MouseEnter, function()
-                if not self._isOpen or not self.window:_interactive() then
+                if not self._isOpen or not self.window:_interactive(self) then
                     return
                 end
                 if isOptionSelected(data.name) then
@@ -9680,12 +9505,11 @@ function Dropdown.new(tab, properties)
             BackgroundTransparency = 1,
             BorderSizePixel = 0,
             TextSize = 12,
-            Font = Enum.Font.GothamBold,
             TextXAlignment = Enum.TextXAlignment.Left,
-            TextTransparency = 0.55,
+            TextTransparency = 0.25,
 
             Parent = frame,
-        }, { TextColor3 = "PlaceholderColor" })
+        }, { TextColor3 = "PlaceholderColor", FontFace = "TitleFont" })
         return { name = sectionName, frame = frame, label = label }
     end
 
@@ -9749,10 +9573,10 @@ function Dropdown.new(tab, properties)
     -- elements, the header's stroke transparency also has to track open/close, so leaving hover
     -- out of it keeps those two animations from fighting over the same property).
     self.window:ConnectFor(self, self.main.MouseEnter, function()
-        if self.locked or not self.window:_interactive() then
+        if self.locked or not self.window:_interactive(self) then
             return
         end
-        if self.locked or self._isOpen or not self.window:_interactive() then
+        if self.locked or self._isOpen or not self.window:_interactive(self) then
             return
         end
         variables.tweenService
@@ -9792,8 +9616,8 @@ function Dropdown.new(tab, properties)
 
     -- pinned to the header's right edge, same spot the chevron sits - _applyLocked hides the
     -- chevron/selected-value text in favour of this + the padlock, there isn't room for both
-    self.lockIcon = self.window:_buildLockIcon(self.top, UDim2.new(1, -18, 0.5, 0), Vector2.new(1, 0.5))
-    self.prohibitedIcon = self.window:_buildProhibitedIcon(self.container)
+    self.lockIcon =
+        self.window:_buildLockIcon(self.top, UDim2.new(1, -constants.elementInset, 0.5, 0), Vector2.new(1, 0.5))
     self:_applyLocked(false)
 
     if self.description then
@@ -10124,18 +9948,17 @@ function Dropdown:_buildQuickActions()
             Size = UDim2.fromOffset(0, 16),
             AutomaticSize = Enum.AutomaticSize.X,
             BackgroundTransparency = 1,
-            TextSize = 13,
-            Font = Enum.Font.GothamBold,
+            TextSize = 14,
             AutoButtonColor = false,
             LayoutOrder = order,
 
             TextTransparency = 1, -- In = 0.35 (see _open/_close)
 
             Parent = self.quickActionsRow,
-        }, { TextColor3 = "PlaceholderColor" })
+        }, { TextColor3 = "PlaceholderColor", FontFace = "TitleFont" })
 
         self.window:ConnectFor(self, button.MouseEnter, function()
-            if not self._isOpen or not self.window:_interactive() then
+            if not self._isOpen or not self.window:_interactive(self) then
                 return
             end
             variables.tweenService
@@ -10357,8 +10180,14 @@ function Dropdown:_openHeight()
         then self._virtualContentHeight
         else n * optionRowHeight + h * 24 + math.max(0, n + h - 1) * rowGap + 2
     -- the header, the gap under it and the search row; the Clear row is always built now
-    local base = elementHeight + 54 + quickActionsRowHeight + quickActionsRowGap
+    local base = elementHeight + 48 + core.blockGap + quickActionsRowHeight + quickActionsRowGap
     return math.min(base + capRowsHeight, base + rows)
+end
+
+-- Open, the header and the options under it are two rows of the block this dropdown is in.
+function Dropdown:_shapeBlock(top: string, bottom: string)
+    self.window:_shapeCard(self.top, top, if self._isOpen then "inner" else bottom)
+    self.window:_shapeCard(self.panel, "inner", bottom)
 end
 
 function Dropdown:_open()
@@ -10777,7 +10606,7 @@ function Dropdown:_setShown(shown, animate)
     w:_reveal(self.selectedLabel, { TextTransparency = if shown then sideTransparency else 1 }, animate)
     w:_reveal(self.chevron, { ImageTransparency = if shown then sideTransparency else 1 }, animate)
 
-    -- lockIcon/prohibitedIcon.Visible aren't touched by any of the above, so they don't need
+    -- lockIcon.Visible isn't touched by any of the above, so they don't need
     -- re-asserting here - only _applyLocked/SetLocked ever change them
 
     -- if the window hides while we're open, collapse so we dont reopen mid-air
@@ -10805,11 +10634,11 @@ function Dropdown:_fitTitle()
     end
     local cardWidth = self.main.AbsoluteSize.X
     local maximum = if cardWidth > 0 then math.max(24, math.min(168, cardWidth * 0.4)) else 168
-    local valueWidth = math.min(functions.textWidth(self.window.theme.Font, 15, self.selectedLabel.Text), maximum)
+    local valueWidth = math.min(functions.textWidth(self.window.theme.Font, 14, self.selectedLabel.Text), maximum)
     self.selectedLabel.Size = UDim2.fromOffset(valueWidth, 18)
     self.selectedLabel.TextWrapped = false
     self.selectedLabel.TextTruncate = Enum.TextTruncate.AtEnd
-    self.window:_fitRowTitle(self, 41 + valueWidth + 10)
+    self.window:_fitRowTitle(self, constants.elementInset + 24 + valueWidth + 10)
 end
 
 -- What saves: the full intent, options that have not loaded yet included. Refresh already re-selects
@@ -12035,7 +11864,7 @@ function ESPPreview:_syncStudio()
     self:_syncPartFeedback()
     local active = self.skinIndex and self.skins[self.skinIndex]
     self.skinStrip.Visible = active ~= nil
-    self.skinLabel.Text = if active then ("%s  ·  %d / %d"):format(active.name, self.skinIndex, #self.skins) else ""
+    self.skinLabel.Text = if active then ("%s, %d of %d"):format(active.name, self.skinIndex, #self.skins) else ""
     self.main.Size = UDim2.new(1, -20, 0, self.height + studioHeader + (if active then studioFooter else 30))
 end
 
@@ -12050,7 +11879,7 @@ function ESPPreview:_syncPartFeedback()
     local selected = self.selectedPart
     local text = if selected
         then "Selected: " .. partLabel(selected)
-        elseif self.partSelection then "Select a body part · Drag to rotate"
+        elseif self.partSelection then "Select a body part, or drag to rotate"
         else "Drag to rotate"
     if self.partLabel.Text ~= text then
         self.partLabel.Text = text
@@ -12412,7 +12241,7 @@ end
 
 function ESPPreview:_isVisible()
     local window = self.window
-    if not self._shown or window.hidden or window.minimised or window.unloaded then
+    if not self._shown or window.unloaded or ((window.hidden or window.minimised) and not window:_isFloating(self)) then
         return false
     end
     local node = self.main
@@ -13071,15 +12900,16 @@ local locale = require(utility.locale)
 local functions = require(utility.functions)
 local image = require(utility.image)
 local constants = require(utility.constants)
+local core = require(script.Parent.windowCore)
 
-local questionHeight = 54 -- a closed card: one line of question, the Concept's height
-local sidePadding = 17
+local questionHeight = constants.elementHeight -- a closed card: one line of question, like any other row
+local sidePadding = constants.elementInset
 local iconSize = 16
 local answerSize = 14
 local answerGap = 2 -- between the question row and the answer
 local answerBottom = 14 -- below the answer, inside an open card
 local answerRise = 8 -- how far the answer slides up as it fades in
-local cardGap = 6
+local cardGap = core.blockGap -- the questions sit together as one block
 
 -- the card grows on the same curve the collapsible uses, so the two read as one family
 local morphInfo = TweenInfo.new(0.42, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
@@ -13186,14 +13016,14 @@ function FAQ:_buildCard(index: number, item)
         Position = UDim2.fromOffset(sidePadding, 0),
         BackgroundTransparency = 1,
         BorderSizePixel = 0,
-        TextSize = 15,
+        TextSize = 16,
         TextXAlignment = Enum.TextXAlignment.Left,
         TextTruncate = Enum.TextTruncate.AtEnd,
 
         TextTransparency = 1, -- In = 0
 
         Parent = card.main,
-    }, { TextColor3 = "ContentColor", FontFace = "Font" })
+    }, { TextColor3 = "ContentColor", FontFace = "TitleFont" })
 
     -- A plus that turns 135 degrees into a close mark as the question opens.
     card.plus = window:Create("ImageLabel", {
@@ -13238,7 +13068,7 @@ function FAQ:_buildCard(index: number, item)
 
     window:_wireElementHover(card)
     window:ConnectFor(self, card.interact.MouseButton1Click, function()
-        if not window:_interactive() then
+        if not window:_interactive(self) then
             return
         end
         self:Toggle(index)
@@ -13322,6 +13152,11 @@ function FAQ:SetItems(items)
     for index, item in self.items do
         local card = self:_buildCard(index, item)
         self.cards[index] = card
+        self.window:_shapeCard(
+            card.main,
+            if index == 1 then "outer" else "inner",
+            if index == #self.items then "outer" else "inner"
+        )
         self:_paint(card, false)
     end
 
@@ -13529,7 +13364,7 @@ end
 -- squish/reopen never reflows anything next to it.
 function FlipButton:_buildFlipContainer(parent, layoutOrder)
     local window = self.window
-    local font = window.theme.Font
+    local font = window.theme.TitleFont
 
     self._frontWidth = functions.textWidth(font, 16, self.name)
     self._backWidth = functions.textWidth(font, 16, self.secondaryName or "")
@@ -13557,7 +13392,7 @@ function FlipButton:_buildFlipContainer(parent, layoutOrder)
         TextTransparency = 1, -- In = 0
 
         Parent = self.flipContainer,
-    }, { TextColor3 = "ContentColor", FontFace = "Font" })
+    }, { TextColor3 = "ContentColor", FontFace = "TitleFont" })
 
     return self.flipContainer
 end
@@ -13578,9 +13413,12 @@ function FlipButton:_buildSlideFaces(host)
 
         Parent = host,
     }, { BackgroundColor3 = "ContentColor" })
-    window:Create("UICorner", {
-        Parent = self.fill,
-    }, { CornerRadius = "ElementCornerRadius" })
+    window:_trackCorner(
+        self.main,
+        window:Create("UICorner", {
+            Parent = self.fill,
+        }, { CornerRadius = "ElementCornerRadius" })
+    )
 
     self.frontLayer = window:Create("Frame", {
         Name = "Front",
@@ -13629,7 +13467,7 @@ function FlipButton:_buildSlideFaces(host)
         TextTransparency = 1, -- In = 0
 
         Parent = self.frontLayer,
-    }, { TextColor3 = "ContentColor", FontFace = "Font" })
+    }, { TextColor3 = "ContentColor", FontFace = "TitleFont" })
 
     self.backLayer = window:Create("Frame", {
         Name = "Back",
@@ -13655,7 +13493,7 @@ function FlipButton:_buildSlideFaces(host)
         TextTransparency = 1, -- In = 0
 
         Parent = self.backLayer,
-    }, { FontFace = "Font" })
+    }, { FontFace = "TitleFont" })
 end
 
 -- A theme change repaints the back face's label for the new fill (the fill itself is theme-bound).
@@ -13742,7 +13580,7 @@ end
 -- different trigger. Shared by both layouts so the two builds can't drift out of sync on this.
 function FlipButton:_wireFlipTrigger()
     self.window:ConnectFor(self, self.interact.MouseEnter, function()
-        if not self.window:_interactive() then
+        if not self.window:_interactive(self) then
             return
         end
         self:_flip(true)
@@ -13751,7 +13589,7 @@ function FlipButton:_wireFlipTrigger()
         self:_flip(false)
     end)
     self.window:ConnectFor(self, self.interact.InputBegan, function(input)
-        if input.UserInputType ~= Enum.UserInputType.Touch or not self.window:_interactive() then
+        if input.UserInputType ~= Enum.UserInputType.Touch or not self.window:_interactive(self) then
             return
         end
         self:_flip(not self._showingBack)
@@ -13803,31 +13641,14 @@ function FlipButton:_buildFull()
             self:_clampFace()
         end)
     end
+    self.window:_styleButton(self)
     self.window:_wireElementHover(self)
     self:_wireFlipTrigger()
 
     self.window:ConnectFor(self, self.interact.MouseButton1Click, function()
         hapticEngine.click()
         soundEngine.click()
-        variables.tweenService
-            :Create(
-                self.stroke,
-                TweenInfo.new(0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out),
-                { Transparency = 1 }
-            )
-            :Play()
-
         self:_runCallback()
-
-        task.wait(0.11)
-
-        variables.tweenService
-            :Create(
-                self.stroke,
-                TweenInfo.new(0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out),
-                { Transparency = self.window.theme.ElementStrokeTransparency }
-            )
-            :Play()
     end)
 end
 
@@ -13886,31 +13707,14 @@ function FlipButton:_buildCompact()
         self:_buildSquishCompact()
     end
 
+    self.window:_styleButton(self)
     self.window:_wireElementHover(self)
     self:_wireFlipTrigger()
 
     self.window:ConnectFor(self, self.interact.MouseButton1Click, function()
         hapticEngine.click()
         soundEngine.click()
-        variables.tweenService
-            :Create(
-                self.stroke,
-                TweenInfo.new(0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out),
-                { Transparency = 1 }
-            )
-            :Play()
-
         self:_runCallback()
-
-        task.wait(0.11)
-
-        variables.tweenService
-            :Create(
-                self.stroke,
-                TweenInfo.new(0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out),
-                { Transparency = self.window.theme.ElementStrokeTransparency }
-            )
-            :Play()
     end)
 end
 
@@ -13919,8 +13723,8 @@ function FlipButton:_buildSquishCompact()
     local window = self.window
 
     window:Create("UIPadding", {
-        PaddingLeft = UDim.new(0, 16),
-        PaddingRight = UDim.new(0, 16),
+        PaddingLeft = UDim.new(0, constants.elementInset),
+        PaddingRight = UDim.new(0, constants.elementInset),
 
         Parent = self.interact,
     })
@@ -13980,7 +13784,7 @@ function FlipButton:Set(front, back)
         self.secondaryName = tostring(back)
     end
 
-    local font = self.window.theme.Font
+    local font = self.window.theme.TitleFont
     self._frontWidth = functions.textWidth(font, 16, self.name)
     self._backWidth = functions.textWidth(font, 16, self.secondaryName or "")
     local faceWidth = math.max(self._frontWidth, self._backWidth, 1)
@@ -14008,9 +13812,9 @@ end
 -- Room the compact flip button needs before its label would clip: side padding + icon
 -- (and its gap) if shown + the wider of the two faces.
 function FlipButton:_minWidth()
-    local w = 32 -- interact padding, 16 each side
+    local w = constants.elementInset * 2 -- interact padding
     if self.style == "slide" then
-        local font = self.window.theme.Font
+        local font = self.window.theme.TitleFont
         local front = functions.textWidth(font, 16, self.name)
         if self.icon then
             front += constants.elementIconSize + constants.elementIconGap
@@ -14020,7 +13824,7 @@ function FlipButton:_minWidth()
     if self.icon then
         w += constants.elementIconSize + 6 -- the icon, and the 6px gap to the title
     end
-    w += self._faceWidth or functions.textWidth(self.window.theme.Font, 16, self.name)
+    w += self._faceWidth or functions.textWidth(self.window.theme.TitleFont, 16, self.name)
     return w
 end
 
@@ -14063,12 +13867,16 @@ local soundEngine = require(utility.sound)
 local hsvEditor = require(utility.hsvEditor)
 local chrome = require(utility.pickerChrome)
 
-local squareSize = chrome.square
-local narrowWidth = 410
 local glowOnTransparency = 0.93
 local minStops = 2
 local maxStops = 8
-local swatchSize = UDim2.fromOffset(44, 22)
+local swatchSize = UDim2.fromOffset(72, 22)
+local chevronSize = 16
+local swatchRight = constants.elementInset + chevronSize + 10
+local barHeight = 24
+local handleSize = 20
+local buttonHeight = 30
+local formHeight = chrome.fieldHeight + 10 + buttonHeight + 14 + 24
 
 local fadeInfo = TweenInfo.new(0.4, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
 -- closing fades faster than it opens, and faster than the card shrinks, so the content is
@@ -14090,8 +13898,6 @@ local popBackInfo = TweenInfo.new(0.28, Enum.EasingStyle.Back, Enum.EasingDirect
 -- glow pulse on open: flashes brighter than the steady-state glow, then relaxes back down to it
 local glowPulseInfo = TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
 local glowRelaxInfo = TweenInfo.new(0.4, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
--- preview bar wipe-reveal cover
-local wipeInfo = TweenInfo.new(0.35, Enum.EasingStyle.Quart, Enum.EasingDirection.Out)
 -- stop handles popping in with a spring, staggered per handle
 local handleSpringInfo = TweenInfo.new(0.35, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
 -- delay between each staggered reveal group/handle when opening
@@ -14259,7 +14065,7 @@ function GradientPicker.new(tab, properties)
     end)
 
     self.window:ConnectFor(self, self.main.MouseEnter, function()
-        if self.locked or self._isOpen or not self.window:_interactive() then
+        if self.locked or self._isOpen or not self.window:_interactive(self) then
             return
         end
         local theme = self.window.theme
@@ -14271,7 +14077,9 @@ function GradientPicker.new(tab, properties)
             )
             :Play()
         variables.tweenService:Create(self.title, fadeInfo, { TextColor3 = theme.ElementTextHoverColor }):Play()
-        variables.tweenService:Create(self.hoverOverlay, fadeInfo, { BackgroundTransparency = 0.97 }):Play()
+        variables.tweenService
+            :Create(self.hoverOverlay, fadeInfo, { BackgroundTransparency = theme.HoverOverlayTransparency })
+            :Play()
     end)
 
     self.window:ConnectFor(self, self.main.MouseLeave, function()
@@ -14297,7 +14105,7 @@ function GradientPicker.new(tab, properties)
     self:_setControlsVisible(false)
 
     self.window:ConnectFor(self, self.main:GetPropertyChangedSignal("AbsoluteSize"), function()
-        if self.window.animating or (self.window.hidden and self.window.hasShownOnce) then
+        if self.window:_sweeping(self) then
             return
         end
         self:_applyLayout()
@@ -14312,7 +14120,7 @@ end
 function GradientPicker:_buildHeader()
     local headerHeight = self.window:GetDensityMetrics().rowHeight
     local container = self.window:Create("Frame", {
-        Size = UDim2.new(1, -90, 0, 16),
+        Size = UDim2.new(1, -(constants.elementInset + swatchRight + swatchSize.X.Offset + 10), 0, 16),
         Position = UDim2.new(0, constants.elementInset, 0, headerHeight / 2),
         AnchorPoint = Vector2.new(0, 0.5),
         BackgroundTransparency = 1,
@@ -14369,7 +14177,7 @@ function GradientPicker:_buildHeader()
     -- the collapsed row already reads as "this is a gradient", not just a flat colour
     self.swatch = self.window:Create("Frame", {
         AnchorPoint = Vector2.new(1, 0.5),
-        Position = UDim2.new(1, -16, 0, headerHeight / 2),
+        Position = UDim2.new(1, -swatchRight, 0, headerHeight / 2),
         Size = swatchSize,
         BackgroundColor3 = Color3.fromRGB(255, 255, 255),
         BorderSizePixel = 0,
@@ -14380,20 +14188,25 @@ function GradientPicker:_buildHeader()
         Parent = self.main,
     })
     self.window:Create("UICorner", { CornerRadius = UDim.new(0, 8), Parent = self.swatch })
+    self.swatchStroke = self.window:Create(
+        "UIStroke",
+        { Transparency = 1, Parent = self.swatch }, -- In = 0.82
+        { Color = "ContentColor" }
+    )
     self.swatchGradient = self.window:Create("UIGradient", { Color = self.value, Parent = self.swatch })
 
     -- chevron: 180deg = closed (matches dropdown.luau's own convention), tweens to 0 on open
     self.chevron = self.window:Create("ImageLabel", {
         Image = constants.icons.chevron,
-        Size = UDim2.fromOffset(12, 12),
+        Size = UDim2.fromOffset(chevronSize, chevronSize),
         AnchorPoint = Vector2.new(1, 0.5),
-        Position = UDim2.new(1, -68, 0, headerHeight / 2),
+        Position = UDim2.new(1, -constants.elementInset, 0, headerHeight / 2),
         Rotation = 180,
         BorderSizePixel = 0,
         BackgroundTransparency = 1,
         ZIndex = 3,
 
-        ImageTransparency = 1, -- In = 0.4
+        ImageTransparency = 1, -- In = 0.5
 
         Parent = self.main,
     }, { ImageColor3 = "ContentColor" })
@@ -14412,47 +14225,60 @@ end
 
 function GradientPicker:_buildBody()
     self.form = self.window:Create("Frame", { BackgroundTransparency = 1, BorderSizePixel = 0, Parent = self.main })
+    -- the gradient itself, across the whole card, with its stops on it
     self.preview = self.window:Create("Frame", {
-        Size = UDim2.new(1, 0, 0, 28),
+        Name = "Gradient",
+        Size = UDim2.new(1, -chrome.inset * 2, 0, barHeight),
         BackgroundColor3 = Color3.new(1, 1, 1),
         BackgroundTransparency = 1,
         BorderSizePixel = 0,
-        Parent = self.form,
+        Parent = self.main,
     })
-    self.window:Create("UICorner", { CornerRadius = UDim.new(0, 7), Parent = self.preview })
+    self.window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = self.preview })
     self.previewStroke = self.window:Create(
         "UIStroke",
         { Transparency = 1, Parent = self.preview },
         { Color = "SurfaceStroke" }
     )
     self.previewGradient = self.window:Create("UIGradient", { Color = self.value, Parent = self.preview })
-    self.previewCover =
-        self.window:Create("Frame", { BackgroundTransparency = 1, Size = UDim2.fromScale(0, 1), Parent = self.preview })
+    -- where the stops sit: held in from the bar's ends so the outer two stay inside it
     self.rail = self.window:Create("Frame", {
-        Position = UDim2.new(0, 10, 0, 41),
-        Size = UDim2.new(1, -20, 0, 4),
-        BackgroundColor3 = Color3.new(1, 1, 1),
+        Name = "Stops",
+        Position = UDim2.fromOffset(barHeight / 2, 0),
+        Size = UDim2.new(1, -barHeight, 1, 0),
         BackgroundTransparency = 1,
         BorderSizePixel = 0,
-        Parent = self.form,
+        Parent = self.preview,
     })
-    self.window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = self.rail })
     self.railInteract = self.window:Create("TextButton", {
         BackgroundTransparency = 1,
         Text = "",
         AutoButtonColor = false,
         Position = UDim2.fromScale(0.5, 0.5),
         AnchorPoint = Vector2.new(0.5, 0.5),
-        Size = UDim2.new(1, 0, 0, 28),
+        Size = UDim2.new(1, 0, 1, 6),
         ZIndex = 2,
         Parent = self.rail,
     })
     self.stopHandles = {}
-    self.hexField = chrome.field(self.window, self, self.form, "STOP COLOR")
-    self.positionField = chrome.field(self.window, self, self.form, "POSITION %")
-    self.addButton = self:_buildStopButton("+  Add stop", 0)
-    self.removeButton = self:_buildStopButton("−  Remove", 1)
+    self.hexField = chrome.field(self.window, self, self.form, "Stop color")
+    chrome.copyButton(self.window, self, self.hexField)
+    self.positionField = chrome.field(self.window, self, self.form, "Position")
+    self.addButton = self:_buildStopButton("Add stop", 0)
+    self.removeButton = self:_buildStopButton("Remove stop", 1)
     self.addButton.Parent, self.removeButton.Parent = self.form, self.form
+    self.hexField.root.Position = UDim2.fromOffset(0, 0)
+    self.hexField.root.Size = UDim2.new(0.6, -3, 0, chrome.fieldHeight)
+    self.positionField.root.Position = UDim2.new(0.6, 3, 0, 0)
+    self.positionField.root.Size = UDim2.new(0.4, -3, 0, chrome.fieldHeight)
+    self.addButton.Position = UDim2.fromOffset(0, chrome.fieldHeight + 10)
+    self.addButton.Size = UDim2.new(0.5, -3, 0, buttonHeight)
+    self.removeButton.Position = UDim2.new(0.5, 3, 0, chrome.fieldHeight + 10)
+    self.removeButton.Size = UDim2.new(0.5, -3, 0, buttonHeight)
+    self.palette = chrome.palette(self.window, self, self.form, chrome.presets, function(color)
+        self:_colorStop(color)
+    end)
+    self.palette.root.Position = UDim2.fromOffset(0, chrome.fieldHeight + 10 + buttonHeight + 14)
     self.window:ConnectFor(self, self.addButton.MouseButton1Click, function()
         if not self.locked then
             self:_addStop()
@@ -14468,9 +14294,8 @@ function GradientPicker:_buildBody()
     end
     local h, s, v = self.selected.color:ToHSV()
     self.hsv = hsvEditor.build(self.window, self, self.main, {
-        squareSize = squareSize,
-        hueHeight = 10,
-        gap = 12,
+        hueHeight = chrome.hueHeight,
+        gap = chrome.hueGap,
         hue = h,
         sat = s,
         val = v,
@@ -14499,13 +14324,7 @@ function GradientPicker:_buildBody()
         if not valid then
             return
         end
-        self.selected.color = Color3.fromHex(text)
-        local hue, sat, val = self.selected.color:ToHSV()
-        self.hsv:SetColor(hue, sat, val, false)
-        self.value = buildSequence(self.stops)
-        self:_render("instant")
-        self:_fireCallback()
-        self.window:_persist(self)
+        self:_colorStop(Color3.fromHex(text))
     end)
     self.window:ConnectFor(self, self.positionField.input.FocusLost, function()
         if self.locked then
@@ -14539,23 +14358,34 @@ function GradientPicker:_buildBody()
     end)
 end
 
+-- Give the chosen stop a colour that was typed or picked from the swatches.
+function GradientPicker:_colorStop(color: Color3)
+    self.hexField:SetInvalid(false)
+    self.selected.color = color
+    local hue, sat, val = color:ToHSV()
+    self.hsv:SetColor(hue, sat, val, true)
+    self.value = buildSequence(self.stops)
+    self:_render("animate")
+    self:_fireCallback()
+    self.window:_persist(self)
+end
+
 function GradientPicker:_buildStopButton(text, order)
     local button = self.window:Create("TextButton", {
         Size = UDim2.fromOffset(0, 32),
-        BackgroundColor3 = Color3.fromRGB(255, 255, 255),
         BorderSizePixel = 0,
-        Text = text,
+        Text = locale.t(text),
         TextSize = 14,
         AutoButtonColor = false,
         LayoutOrder = order,
         ZIndex = 2,
 
-        BackgroundTransparency = 1, -- Open = 0.9
-        TextTransparency = 1, -- Open = 0.15
+        BackgroundTransparency = 1, -- Open = 0
+        TextTransparency = 1, -- Open = 0, or 0.6 when it can do nothing
 
         Parent = self.main,
-    }, { TextColor3 = "ContentColor", FontFace = "Font" })
-    self.window:Create("UICorner", { CornerRadius = UDim.new(0, 8), Parent = button })
+    }, { BackgroundColor3 = "NeutralButton", TextColor3 = "ContentColor", FontFace = "TitleFont" })
+    self.window:Create("UICorner", { Parent = button }, { CornerRadius = "FieldCornerRadius" })
     return button
 end
 
@@ -14572,7 +14402,7 @@ function GradientPicker:_createStopHandle(stop)
     local handle = self.window:Create("Frame", {
         AnchorPoint = Vector2.new(0.5, 0.5),
         Position = UDim2.new(stop.time, 0, 0.5, 0),
-        Size = UDim2.fromOffset(20, 20),
+        Size = UDim2.fromOffset(handleSize, handleSize),
         BackgroundColor3 = stop.color,
         BorderSizePixel = 0,
         ZIndex = 3,
@@ -14589,7 +14419,7 @@ function GradientPicker:_createStopHandle(stop)
         Color = Color3.fromRGB(255, 255, 255),
         Thickness = 2,
 
-        Transparency = 1, -- managed by _render (selection ring)
+        Transparency = 1, -- managed by _render (thicker on the chosen one)
 
         Parent = handle,
     })
@@ -14704,7 +14534,9 @@ function GradientPicker:_endDrag()
     if stop then
         local handle = self.stopHandles[stop]
         if handle then
-            variables.tweenService:Create(handle.frame, heldInfo, { Size = UDim2.fromOffset(20, 20) }):Play()
+            variables.tweenService
+                :Create(handle.frame, heldInfo, { Size = UDim2.fromOffset(handleSize, handleSize) })
+                :Play()
         end
     end
     if self._dragConnection then
@@ -14714,7 +14546,21 @@ function GradientPicker:_endDrag()
     self.window:_persist(self)
 end
 
+-- A stop left in another colour than it was chosen in: offer that colour from now on.
+function GradientPicker:_rememberStop()
+    local stop = self.selected
+    if stop and self._stopBefore and stop.color ~= self._stopBefore then
+        chrome.remember(self.window, stop.color)
+        self.palette:Layout(self.palette.width)
+    end
+    self._stopBefore = stop and stop.color
+end
+
 function GradientPicker:_selectStop(stop)
+    if stop ~= self.selected then
+        self:_rememberStop()
+        self._stopBefore = stop.color
+    end
     self.selected = stop
     self.hexField:SetInvalid(false)
     self.positionField:SetInvalid(false)
@@ -14797,9 +14643,9 @@ function GradientPicker:_render(mode)
             return a.time < b.time
         end)
         local index = table.find(sorted, self.selected) or 1
-        self.hexField.caption = string.format("COLOR · %d / %d", index, #sorted)
+        self.hexField.caption = string.format("Stop %d of %d", index, #sorted)
         local anchored = index == 1 or index == #sorted
-        self.positionField.caption = if anchored then "POSITION % · FIXED" else "POSITION %"
+        self.positionField.caption = if anchored then "Position (fixed)" else "Position"
         self.positionField.input.TextEditable = not anchored
         self.hexField:Refresh()
         self.positionField:Refresh()
@@ -14807,8 +14653,10 @@ function GradientPicker:_render(mode)
             self.hexField.input.Text = "#" .. self.selected.color:ToHex():upper()
         end
         if not self.positionField.input:IsFocused() and not self.positionField.invalid then
-            self.positionField.input.Text = string.format("%.1f%%", self.selected.time * 100)
+            local percent = math.round(self.selected.time * 1000) / 10
+            self.positionField.input.Text = tostring(percent) .. "%"
         end
+        self.palette:Mark(self.selected.color)
     end
     self.previewGradient.Color = self.value
 
@@ -14832,15 +14680,19 @@ function GradientPicker:_render(mode)
             handle.frame.Position = pos
             handle.frame.BackgroundColor3 = stop.color
         end
-        handle.ring.Transparency = if stop == self.selected and self._isOpen then 0 else 1
+        local chosen = stop == self.selected
+        handle.ring.Transparency = if not self._isOpen then 1 elseif chosen then 0 else 0.25
+        handle.ring.Thickness = if chosen then 3 else 1.5
+        handle.frame.ZIndex = if chosen then 5 else 3
     end
 
     -- _removeSelectedStop already refuses to drop below minStops; this is just the visual cue
-    variables.tweenService
-        :Create(self.removeButton, fadeInfo, { TextTransparency = if #self.stops > minStops then 0.15 else 0.6 })
-        :Play()
-    self.addButton.TextTransparency = if not self._isOpen then 1 elseif #self.stops < maxStops then 0.15 else 0.6
-    self.removeButton.TextTransparency = if not self._isOpen then 1 elseif #self.stops > minStops then 0.15 else 0.6
+    self.addButton.TextTransparency = if not self._isOpen then 1 else self:_buttonFade(#self.stops < maxStops)
+    self.removeButton.TextTransparency = if not self._isOpen then 1 else self:_buttonFade(#self.stops > minStops)
+end
+
+function GradientPicker:_buttonFade(usable: boolean): number
+    return if usable then 0 else 0.6
 end
 
 function GradientPicker:_fireCallback()
@@ -14868,7 +14720,7 @@ function GradientPicker:_revealStopHandles(open, animate)
     if not animate then
         for _, handle in self.stopHandles do
             handle.frame.BackgroundTransparency = if open then 0 else 1
-            handle.frame.Size = UDim2.fromOffset(20, 20)
+            handle.frame.Size = UDim2.fromOffset(handleSize, handleSize)
             if not open then
                 handle.ring.Transparency = 1
             end
@@ -14896,7 +14748,7 @@ function GradientPicker:_revealStopHandles(open, animate)
             task.delay((i - 1) * 0.04, function()
                 if self._isOpen then
                     variables.tweenService
-                        :Create(handle.frame, handleSpringInfo, { Size = UDim2.fromOffset(20, 20) })
+                        :Create(handle.frame, handleSpringInfo, { Size = UDim2.fromOffset(handleSize, handleSize) })
                         :Play()
                 end
             end)
@@ -14909,9 +14761,13 @@ function GradientPicker:_open()
         return
     end
     self._isOpen = true
+    self._stopBefore = self.selected and self.selected.color
     self._openSeq = (self._openSeq or 0) + 1
     local seq = self._openSeq
     self:_setControlsVisible(true)
+    -- the row may have been measured while the window was still opening (or never): the height to
+    -- open to has to come from the width it has now
+    self:_applyLayout()
 
     if self._outsideClickConn then
         self.window:Disconnect(self._outsideClickConn)
@@ -14958,23 +14814,17 @@ function GradientPicker:_open()
         end)
     end
 
-    -- 2) + 5) staggered reveal: preview bar (wiping its cover away) first, then the rail +
-    -- buttons + stop handles (spring-popping in, see _revealStopHandles), then the HSV editor
+    -- 2) + 5) staggered reveal: the gradient bar first, then the buttons, swatches + stop handles (spring-popping in, see _revealStopHandles), then the HSV editor
     variables.tweenService:Create(self.preview, fadeInfo, { BackgroundTransparency = 0 }):Play()
     variables.tweenService:Create(self.previewStroke, fadeInfo, { Transparency = 0.9 }):Play()
-    variables.tweenService:Create(self.previewCover, wipeInfo, { Size = UDim2.fromScale(0, 1) }):Play()
 
     task.delay(staggerStep, function()
         if not self._isOpen or self._openSeq ~= seq then
             return
         end
-        variables.tweenService:Create(self.rail, fadeInfo, { BackgroundTransparency = 0.85 }):Play()
-        variables.tweenService
-            :Create(self.addButton, fadeInfo, { BackgroundTransparency = 0.9, TextTransparency = 0.15 })
-            :Play()
-        variables.tweenService
-            :Create(self.removeButton, fadeInfo, { BackgroundTransparency = 0.9, TextTransparency = 0.15 })
-            :Play()
+        variables.tweenService:Create(self.addButton, fadeInfo, { BackgroundTransparency = 0 }):Play()
+        variables.tweenService:Create(self.removeButton, fadeInfo, { BackgroundTransparency = 0 }):Play()
+        self.palette:SetShown(true, fadeInfo)
         self:_revealStopHandles(true, fadeInfo)
         self:_render("instant")
     end)
@@ -15013,12 +14863,13 @@ function GradientPicker:_close()
     if self._drag then
         self:_endDrag()
     end
+    self:_rememberStop()
 
     -- everything fades out together (no stagger) on the quicker closeFadeInfo, so the content
     -- is gone before (or right as) the height tween below finishes instead of cutting off mid-fade
     variables.tweenService:Create(self.preview, closeFadeInfo, { BackgroundTransparency = 1 }):Play()
     variables.tweenService:Create(self.previewStroke, closeFadeInfo, { Transparency = 1 }):Play()
-    variables.tweenService:Create(self.rail, closeFadeInfo, { BackgroundTransparency = 1 }):Play()
+    self.palette:SetShown(false, closeFadeInfo)
     variables.tweenService
         :Create(self.addButton, closeFadeInfo, { BackgroundTransparency = 1, TextTransparency = 1 })
         :Play()
@@ -15026,7 +14877,6 @@ function GradientPicker:_close()
         :Create(self.removeButton, closeFadeInfo, { BackgroundTransparency = 1, TextTransparency = 1 })
         :Play()
     self:_revealStopHandles(false, closeFadeInfo)
-    self.previewCover.Size = UDim2.fromScale(1, 1) -- reset instantly, ready to wipe again next open
     self.hsv:SetVisible(false, true)
     self:_render("animate") -- also drops the selection ring now that _isOpen is false
     variables.tweenService:Create(self.main, heightInfo, { Size = UDim2.new(1, -20, 0, headerHeight) }):Play()
@@ -15049,14 +14899,13 @@ function GradientPicker:_applyBodyVisibility(open, animate)
     local set = {
         [self.preview] = { BackgroundTransparency = if open then 0 else 1 },
         [self.previewStroke] = { Transparency = if open then 0.9 else 1 },
-        [self.rail] = { BackgroundTransparency = if open then 0.85 else 1 },
         [self.addButton] = {
-            BackgroundTransparency = if open then 0.9 else 1,
-            TextTransparency = if open then 0.15 else 1,
+            BackgroundTransparency = if open then 0 else 1,
+            TextTransparency = if open then 0 else 1,
         },
         [self.removeButton] = {
-            BackgroundTransparency = if open then 0.9 else 1,
-            TextTransparency = if open then 0.15 else 1,
+            BackgroundTransparency = if open then 0 else 1,
+            TextTransparency = if open then 0 else 1,
         },
     }
 
@@ -15070,40 +14919,20 @@ function GradientPicker:_applyBodyVisibility(open, animate)
         end
     end
     self:_revealStopHandles(open, animate)
-    if not open then
-        self.previewCover.Size = UDim2.fromScale(1, 1)
-    end
+    self.palette:SetShown(open, animate or nil)
 end
 
 function GradientPicker:_setControlsVisible(visible)
-    for _, frame in { self.form, self.hsv.root } do
+    for _, frame in { self.form, self.hsv.root, self.preview } do
         frame.Visible = visible
     end
 end
 
--- Wide: rail + buttons left, square+hue right, side by side under the preview bar.
--- Narrow: stacked, editor centred underneath.
+-- The gradient across the top, then ColorPicker's two columns for the chosen stop.
 function GradientPicker:_applyLayout()
-    local headerHeight = self.window:GetDensityMetrics().rowHeight
-    local width = self.main.AbsoluteSize.X
-    self._layoutMode = if width > 0 and width < narrowWidth then "narrow" else "wide"
-    local top, pad = headerHeight + 10, chrome.inset
-    local editorHeight = squareSize + 22
-    if self._layoutMode == "wide" then
-        self.hsv.root.Position = UDim2.fromOffset(pad, top)
-        self.form.Position = UDim2.fromOffset(pad + squareSize + 20, top)
-        self.form.Size = UDim2.new(1, -(pad * 2 + squareSize + 20), 0, 158)
-        self._openHeight = top + editorHeight + 14
-    else
-        self.hsv.root.Position = UDim2.new(0.5, -squareSize / 2, 0, top)
-        self.form.Position = UDim2.fromOffset(pad, top + editorHeight + 12)
-        self.form.Size = UDim2.new(1, -pad * 2, 0, 158)
-        self._openHeight = top + editorHeight + 12 + 158 + 14
-    end
-    self.hexField.root.Position, self.hexField.root.Size = UDim2.fromOffset(0, 58), UDim2.new(0.6, -4, 0, 46)
-    self.positionField.root.Position, self.positionField.root.Size = UDim2.new(0.6, 4, 0, 58), UDim2.new(0.4, -4, 0, 46)
-    self.addButton.Position, self.addButton.Size = UDim2.fromOffset(0, 120), UDim2.new(0.5, -4, 0, 32)
-    self.removeButton.Position, self.removeButton.Size = UDim2.new(0.5, 4, 0, 120), UDim2.new(0.5, -4, 0, 32)
+    self._openHeight = chrome.arrange(self, barHeight + 14, formHeight)
+    self.preview.Position = UDim2.fromOffset(chrome.inset, self.window:GetDensityMetrics().rowHeight + 6)
+    self.palette:Layout(chrome.formWidth(self))
     if self._isOpen then
         self.main.Size = UDim2.new(1, -20, 0, self._openHeight)
     end
@@ -15170,13 +14999,15 @@ function GradientPicker:_setShown(shown, animate)
     if shown then
         w:_revealCommon(self, animate)
         w:_reveal(self.swatch, { BackgroundTransparency = 0 }, animate)
-        w:_reveal(self.chevron, { ImageTransparency = 0.4 }, animate)
+        w:_reveal(self.swatchStroke, { Transparency = 0.82 }, animate)
+        w:_reveal(self.chevron, { ImageTransparency = 0.5 }, animate)
         for _, glow in self.previewGlows do
             w:_reveal(glow, { Transparency = if self.showGlow then glowOnTransparency else 1 }, animate)
         end
     else
         w:_hideCommon(self, animate)
         w:_reveal(self.swatch, { BackgroundTransparency = 1 }, animate)
+        w:_reveal(self.swatchStroke, { Transparency = 1 }, animate)
         w:_reveal(self.chevron, { ImageTransparency = 1 }, animate)
         for _, glow in self.previewGlows do
             w:_reveal(glow, { Transparency = 1 }, animate)
@@ -15225,8 +15056,7 @@ local moveable = require(script.Parent.Parent.utility.moveable)
 local functions = require(script.Parent.Parent.utility.functions)
 local log = require(script.Parent.Parent.utility.log)
 local assignOrder = require(script.Parent.Parent.utility.ordering)
-
-local elementPadding = 6
+local core = require(script.Parent.windowCore)
 
 -- these render fine side by side in a row: the compact builds (button/toggle/stat), the
 -- newer compact builds (checkbox/copybutton/flipbutton/ripplebutton/holdbutton), and the slider
@@ -15342,7 +15172,7 @@ function Group.new(tab, properties)
     self.layout = self.window:Create("UIListLayout", {
         FillDirection = direction,
         SortOrder = Enum.SortOrder.LayoutOrder,
-        Padding = UDim.new(0, elementPadding),
+        Padding = UDim.new(0, if horizontal then self.window:GetDensityMetrics().spacing else core.blockGap),
         -- Top, not Center, for a row: every original compact type (Button/Toggle/Stat/Slider/...)
         -- shares roughly the same height, so this looked identical either way until StatusCard
         -- (a taller, resizable card) could sit in a row too - Center meant a StatusCard
@@ -15505,10 +15335,11 @@ function Group:_add(componentName, properties)
         self:_wrapChild(element)
     end
     self:_reflowRow() -- a leaf landing in a row of columns has to widen the gap back out
+    self.window:_queueBlocks(self)
 
     -- same as Tab:_register: elements added after Window:Show must be revealed here
     -- or they stay fully transparent
-    if not self.window.hidden then
+    if not self.window:_asleep(self) then
         element:_setShown(self:_actualShown(true), true)
     end
 
@@ -15562,7 +15393,8 @@ function Group:_applyRowPadding()
     end
 
     -- stacked columns sit one above the other, so the side-margin overlap does not apply
-    self.layout.Padding = if onlyGroups and not self._stacked then UDim.new(0, -10) else UDim.new(0, elementPadding)
+    self.layout.Padding =
+        UDim.new(0, if onlyGroups and not self._stacked then -10 else self.window:GetDensityMetrics().spacing)
 end
 
 -- A row wraps instead of shrinking forever. Each child is frozen to the width it actually
@@ -15775,6 +15607,7 @@ function Group:_addGroup(properties)
     end
     self.window:_bindVisibleWhen(group, properties)
     self:_reflowRow()
+    self.window:_queueBlocks(self)
     return group
 end
 
@@ -15822,6 +15655,7 @@ function Group:_moveElement(element, targetIndex)
     for i, el in self.elements do
         assignOrder(el, i * 10)
     end
+    self.window:_queueBlocks(self)
 end
 
 -- children live in group.elements, not tab.elements, so forward the reveal down.
@@ -15880,6 +15714,7 @@ local moveable = require(utility.moveable)
 local locale = require(utility.locale)
 local hapticEngine = require(utility.HapticEngine)
 local soundEngine = require(utility.sound)
+local core = require(script.Parent.windowCore)
 
 local cancelInfo = TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
 
@@ -15897,7 +15732,8 @@ function HoldButton.new(tab, properties)
 
         -- seconds the bar takes to fill; danger = tint the fill red instead of the accent colour
         holdDuration = properties.holdDuration or properties.HoldDuration or 1,
-        danger = properties.danger or properties.Danger or false,
+        style = core.buttonStyle(properties),
+        danger = core.buttonStyle(properties) == "danger",
         locked = properties.locked or properties.Locked or false,
 
         callback = properties.callback or properties.Callback or function() end,
@@ -15937,9 +15773,12 @@ function HoldButton:_buildFillLayer(parent)
 
         Parent = parent,
     })
-    self.window:Create("UICorner", {
-        Parent = self.fillClip,
-    }, { CornerRadius = "ElementCornerRadius" })
+    self.window:_trackCorner(
+        self.main,
+        self.window:Create("UICorner", {
+            Parent = self.fillClip,
+        }, { CornerRadius = "ElementCornerRadius" })
+    )
 
     self.fill = self.window:Create("Frame", {
         Size = UDim2.new(0, 0, 1, 0),
@@ -15948,15 +15787,23 @@ function HoldButton:_buildFillLayer(parent)
         BorderSizePixel = 0,
 
         Parent = self.fillClip,
-    }, { BackgroundColor3 = if self.danger then "ErrorColor" else "AccentColor" })
+    }, {
+        BackgroundColor3 = if self.danger
+            then "ErrorStrokeColor"
+            elseif self.style == "primary" then "ContentColor"
+            else "AccentColor",
+    })
 
     -- ClipsDescendants clips to fillClip's plain rectangular bounds regardless of its own
     -- UICorner - a UICorner only shapes how a frame draws ITSELF, not the clip region it casts
     -- on children - so without a matching UICorner here too, the fill's own square corners still
     -- render past the card's rounded edge whenever it isn't fully empty or full.
-    self.window:Create("UICorner", {
-        Parent = self.fill,
-    }, { CornerRadius = "ElementCornerRadius" })
+    self.window:_trackCorner(
+        self.main,
+        self.window:Create("UICorner", {
+            Parent = self.fill,
+        }, { CornerRadius = "ElementCornerRadius" })
+    )
 
     return self.fillClip
 end
@@ -16096,10 +15943,9 @@ function HoldButton:_buildFull()
         TextTransparency = 1, -- In = 0
 
         Parent = self.container,
-    }, { TextColor3 = "ContentColor", FontFace = "Font" })
+    }, { TextColor3 = "ContentColor", FontFace = "TitleFont" })
 
     self.lockIcon = self.window:_buildLockIcon(self.main)
-    self.prohibitedIcon = self.window:_buildProhibitedIcon(self.container or self.interact)
 
     self.interact = self.window:Create("TextButton", {
         BackgroundTransparency = 1,
@@ -16113,6 +15959,7 @@ function HoldButton:_buildFull()
     })
 
     self.window:_fitRowTitle(self, constants.elementInset) -- nothing on the right but the row's own padding
+    self.window:_styleButton(self)
     self.window:_wireElementHover(self)
     self:_wireHold()
 end
@@ -16126,8 +15973,8 @@ function HoldButton:_buildCompact()
     self:_buildFillLayer(self.interact)
 
     window:Create("UIPadding", {
-        PaddingLeft = UDim.new(0, 16),
-        PaddingRight = UDim.new(0, 16),
+        PaddingLeft = UDim.new(0, constants.elementInset),
+        PaddingRight = UDim.new(0, constants.elementInset),
 
         Parent = self.interact,
     })
@@ -16170,7 +16017,7 @@ function HoldButton:_buildCompact()
         TextTransparency = 1, -- In = 0
 
         Parent = self.interact,
-    }, { TextColor3 = "ContentColor", FontFace = "Font" })
+    }, { TextColor3 = "ContentColor", FontFace = "TitleFont" })
 
     window:Create("UIFlexItem", {
         FlexMode = Enum.UIFlexMode.Shrink,
@@ -16178,8 +16025,8 @@ function HoldButton:_buildCompact()
     })
 
     self.lockIcon = self.window:_buildLockIcon(self.main)
-    self.prohibitedIcon = self.window:_buildProhibitedIcon(self.container or self.interact)
 
+    self.window:_styleButton(self)
     self.window:_wireElementHover(self)
     self:_wireHold()
 end
@@ -16230,11 +16077,11 @@ end
 
 -- Room the compact hold button needs before its label would clip.
 function HoldButton:_minWidth()
-    local w = 32
+    local w = constants.elementInset * 2 -- interact padding
     if self.icon then
         w += 22
     end
-    w += functions.textWidth(self.window.theme.Font, 16, self.name)
+    w += functions.textWidth(self.window.theme.TitleFont, 16, self.name)
     return w
 end
 
@@ -17048,7 +16895,7 @@ function Inbox:_ensurePanel()
         Rotation = 90,
         Parent = panel,
     }, { Color = { "WindowColor", functions.toColorSequence } })
-    window:Create("UICorner", { CornerRadius = UDim.new(0, 14), Parent = panel })
+    window:Create("UICorner", { CornerRadius = UDim.new(0, 12), Parent = panel })
     window:Create("UIStroke", {
         Transparency = 0.86,
         ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
@@ -17064,7 +16911,7 @@ function Inbox:_ensurePanel()
         ZIndex = panelZ,
         Parent = panel,
     }, { BackgroundColor3 = "AccentColor" })
-    window:Create("UICorner", { CornerRadius = UDim.new(0, 14), Parent = tint })
+    window:Create("UICorner", { CornerRadius = UDim.new(0, 12), Parent = tint })
     window:Create("UIGradient", {
         Rotation = 90,
         Transparency = NumberSequence.new({
@@ -17316,7 +17163,7 @@ function Inbox:_empty()
         Size = UDim2.new(1, 0, 0, 16),
         Position = UDim2.fromOffset(0, 50),
         BackgroundTransparency = 1,
-        TextSize = 13,
+        TextSize = 14,
         TextTransparency = 0.2,
         ZIndex = panelZ + 2,
         Parent = holder,
@@ -17326,7 +17173,7 @@ function Inbox:_empty()
         Size = UDim2.new(1, 0, 0, 14),
         Position = UDim2.fromOffset(0, 69),
         BackgroundTransparency = 1,
-        TextSize = 11,
+        TextSize = 12,
         TextTransparency = 0.55,
         ZIndex = panelZ + 2,
         Parent = holder,
@@ -17350,7 +17197,7 @@ function Inbox:_row(entry, order: number)
         Parent = self.list,
     }, { BackgroundColor3 = if fresh then "AccentColor" else "ContentColor" })
     table.insert(self._rows, row)
-    window:Create("UICorner", { CornerRadius = UDim.new(0, 10), Parent = row })
+    window:Create("UICorner", { CornerRadius = UDim.new(0, 8), Parent = row })
     window:Create("UIPadding", {
         PaddingTop = UDim.new(0, 10),
         PaddingBottom = UDim.new(0, 10),
@@ -17373,7 +17220,7 @@ function Inbox:_row(entry, order: number)
     elseif entry.kind == "general" then
         tile.BackgroundColor3 = Color3.new(1, 1, 1)
     end
-    window:Create("UICorner", { CornerRadius = UDim.new(0, 9), Parent = tile })
+    window:Create("UICorner", { CornerRadius = UDim.new(0, 8), Parent = tile })
     if entry.image then
         local picture = window:Create("ImageLabel", {
             Name = "Image",
@@ -17427,7 +17274,7 @@ function Inbox:_row(entry, order: number)
         Text = entry.title,
         Size = UDim2.new(1, -(if fresh then 60 else 44), 1, 0),
         BackgroundTransparency = 1,
-        TextSize = 13,
+        TextSize = 14,
         TextXAlignment = Enum.TextXAlignment.Left,
         TextTruncate = Enum.TextTruncate.AtEnd,
         ZIndex = panelZ + 4,
@@ -17439,7 +17286,7 @@ function Inbox:_row(entry, order: number)
         Position = UDim2.new(1, if fresh then -14 else 0, 0, 0),
         AnchorPoint = Vector2.new(1, 0),
         BackgroundTransparency = 1,
-        TextSize = 11,
+        TextSize = 12,
         TextTransparency = 0.55,
         TextXAlignment = Enum.TextXAlignment.Right,
         ZIndex = panelZ + 4,
@@ -17493,7 +17340,7 @@ function Inbox:_row(entry, order: number)
             ZIndex = panelZ + 4,
             Parent = body,
         }, { BackgroundColor3 = "AccentColor" })
-        window:Create("UICorner", { CornerRadius = UDim.new(0, 7), Parent = button })
+        window:Create("UICorner", { CornerRadius = UDim.new(0, 8), Parent = button })
         local label = window:Create("TextLabel", {
             Text = locale.resolve("Rejoin now"),
             Size = UDim2.fromScale(1, 1),
@@ -17704,17 +17551,18 @@ function InfoPanel:_buildRow(row, index)
             TextWrapped = false,
             TextTruncate = Enum.TextTruncate.AtEnd,
         })
-        self:_label(frame, row.value, row.style, {
+        local value = self:_label(frame, row.value, row.style, {
             Size = UDim2.new(0.55, -4, 0, 0),
             Position = UDim2.new(0.45, 4, 0, 0),
             AutomaticSize = Enum.AutomaticSize.Y,
             TextXAlignment = Enum.TextXAlignment.Right,
         })
+        return frame, value
     else
         self:_label(frame, row.text, row.style, {
             Size = UDim2.new(1, 0, 0, 0),
             AutomaticSize = Enum.AutomaticSize.Y,
-            TextSize = 13,
+            TextSize = 14,
         })
     end
     return frame
@@ -17737,13 +17585,22 @@ function InfoPanel:Update(rows)
     for index, row in normalized do
         local sig = signature(row)
         local existing = self._rowFrames[index]
-        if not existing or existing.signature ~= sig then
-            if existing then
-                self.window:DestroySubtree(existing.frame)
-            end
-            self._rowFrames[index] = { frame = self:_buildRow(row, index), signature = sig }
-            changed = true
+        if existing and existing.signature == sig then
+            continue
         end
+        changed = true
+        local was = existing and existing.row
+        if was and existing.valueLabel and was.kind == row.kind and was.style == row.style and was.key == row.key then
+            -- only the number moved, which is every tick of a live panel: write it where it is
+            existing.valueLabel.Text = row.value
+            existing.row, existing.signature = row, sig
+            continue
+        end
+        if existing then
+            self.window:DestroySubtree(existing.frame)
+        end
+        local frame, valueLabel = self:_buildRow(row, index)
+        self._rowFrames[index] = { frame = frame, valueLabel = valueLabel, row = row, signature = sig }
     end
     for index = #self._rowFrames, #normalized + 1, -1 do
         self.window:DestroySubtree(self._rowFrames[index].frame)
@@ -17955,7 +17812,7 @@ function Input.new(tab, properties)
     -- Right: the field. A faint white pill pinned to the right that hugs its text.
     self.box = self.window:Create("Frame", {
         AnchorPoint = Vector2.new(1, 0.5),
-        Position = UDim2.new(1, -7, 0, elementHeight / 2),
+        Position = UDim2.new(1, -constants.elementInset, 0, elementHeight / 2),
         Size = UDim2.fromOffset(85, 30),
         BorderSizePixel = 0,
 
@@ -17965,9 +17822,8 @@ function Input.new(tab, properties)
     }, { BackgroundColor3 = "FieldBackground" })
 
     self.window:Create("UICorner", {
-        CornerRadius = UDim.new(1, 0),
         Parent = self.box,
-    })
+    }, { CornerRadius = "FieldCornerRadius" })
 
     self.boxStroke = self.window:Create("UIStroke", {
         Transparency = 1, -- In = 0.85
@@ -17994,7 +17850,7 @@ function Input.new(tab, properties)
         AnchorPoint = Vector2.new(0.5, 0.5),
         BackgroundTransparency = 1,
         BorderSizePixel = 0,
-        TextSize = 15,
+        TextSize = 14,
         TextXAlignment = Enum.TextXAlignment.Center,
         TextTruncate = Enum.TextTruncate.AtEnd,
         ClearTextOnFocus = self.clearOnFocus,
@@ -18078,15 +17934,15 @@ function Input:_sizeBox(animate)
     local shown = self.input.Text ~= "" and self.input.Text or self.placeholder
     local cardWidth = self.main.AbsoluteSize.X
     local maximum = if cardWidth > 0 then math.max(70, math.min(220, cardWidth * 0.48)) else 220
-    local width = math.clamp(functions.textWidth(self.window.theme.Font, 15, shown) + 30, 70, maximum)
+    local width = math.clamp(functions.textWidth(self.window.theme.Font, 14, shown) + 30, 70, maximum)
     if animate then
         variables.tweenService:Create(self.box, resizeInfo, { Size = UDim2.fromOffset(width, 30) }):Play()
     else
         self.box.Size = UDim2.fromOffset(width, 30)
     end
     -- the field hugs its text, so the title's room follows the field's TARGET width, not a frame of
-    -- the tween: 7px margin, the field, and a gap
-    self.window:_fitRowTitle(self, 7 + width + 10)
+    -- the tween: the margin, the field, and a gap
+    self.window:_fitRowTitle(self, constants.elementInset + width + 10)
 end
 
 -- store + fire the callback + autosave, shared by typing and :Set. silent skips the
@@ -18433,7 +18289,10 @@ function ItemDetails:_buildEditor(editor)
         end
         seen[field.key] = true
     end
-    local group = Group.new({ window = self.window, tabPage = self.main, forgetState = true }, { direction = "column" })
+    local group = Group.new(
+        { window = self.window, tabPage = self.main, forgetState = true, host = self },
+        { direction = "column" }
+    )
     group.main.LayoutOrder = 6
     self._editor = { group = group, fields = fields, controls = {}, drafts = {}, onApply = editor.onApply }
     for _, field in fields do
@@ -18639,7 +18498,10 @@ function ItemDetails:_newActions()
         self.window:DestroySubtree(self._group.main)
     end
     self._actionRecords = {}
-    self._group = Group.new({ window = self.window, tabPage = self.main, forgetState = true }, { direction = "column" })
+    self._group = Group.new(
+        { window = self.window, tabPage = self.main, forgetState = true, host = self },
+        { direction = "column" }
+    )
     self._group.main.LayoutOrder = 5
 end
 function ItemDetails:_render()
@@ -18775,7 +18637,7 @@ function ItemDetails:_render()
                     TextWrapped = true,
                     AutomaticSize = Enum.AutomaticSize.Y,
                     BackgroundTransparency = 1,
-                    TextSize = if order == 1 then 12 else 13,
+                    TextSize = if order == 1 then 12 else 14,
                     TextXAlignment = Enum.TextXAlignment.Left,
                     TextYAlignment = Enum.TextYAlignment.Top,
                     Size = UDim2.new(1, if order == 1 and prop.icon then -17 else 0, 0, 0),
@@ -18907,7 +18769,7 @@ function ItemDetails:_render()
     self._group.main.Visible = #self.actions > 0
     self.actionDivider.Visible = #self.actions > 0 and (self.propertyHost.Visible or self.badgeHost.Visible)
     self:_syncEditor(data)
-    self:_setShown(self._shown ~= false and not w.hidden, false)
+    self:_setShown(self._shown ~= false and not w:_asleep(self), false)
     w:_notifyControlChanged(self)
 end
 function ItemDetails:Select(ids)
@@ -18916,7 +18778,7 @@ function ItemDetails:Select(ids)
     self.selected = nextSelection
     self.loading = false
     self:_render()
-    if changed and self._shown ~= false and not self.window.hidden then
+    if changed and self._shown ~= false and not self.window:_asleep(self) then
         for _, text in { self.title, self.body } do
             text.TextTransparency = 0.65
         end
@@ -19113,7 +18975,7 @@ local constants = require(utility.constants)
 local hapticEngine = require(utility.HapticEngine)
 local soundEngine = require(utility.sound)
 
-local sidePadding = 15
+local sidePadding = constants.elementInset
 local headerTop = 15
 local headerHeight = 16
 local headerGap = 12
@@ -19147,7 +19009,7 @@ local cellGap = 10
 -- card wears. Inset the canvas by more than the thickness and every edge has room to draw.
 local strokeInset = 3
 local boxSize = 18
-local dotSize = 7
+local dotSize = 8
 local defaultColumns = 4
 local defaultHeight = constants.listMaxHeight -- shared with ListPicker
 local emptyRoom = 62 -- the panel a grid keeps when it has nothing to show, for the empty state
@@ -19457,7 +19319,7 @@ function ItemGrid:_build()
         TextTransparency = 1, -- In = 0
 
         Parent = self.main,
-    }, { TextColor3 = "ContentColor", FontFace = "Font" })
+    }, { TextColor3 = "ContentColor", FontFace = "TitleFont" })
 
     -- "3 / 48" - the one number a picker this size is always asked for
     self.counter = window:Create("TextLabel", {
@@ -19568,14 +19430,14 @@ function ItemGrid:_buildSearch(top)
 
         Parent = self.main,
     }, { BackgroundColor3 = "FieldBackground" })
-    window:Create("UICorner", { CornerRadius = UDim.new(0, 8), Parent = self.searchBox })
+    window:Create("UICorner", { Parent = self.searchBox }, { CornerRadius = "FieldCornerRadius" })
     self.searchStroke = window:Create("UIStroke", {
         Thickness = 1,
         ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
-        Transparency = 1, -- In = 0
+        Transparency = 1, -- In = FieldStrokeTransparency
 
         Parent = self.searchBox,
-    }, { Color = "ElementStroke" })
+    }, { Color = "SurfaceStroke" })
 
     self.searchIcon = window:Create("ImageLabel", {
         Size = UDim2.fromOffset(14, 14),
@@ -19607,7 +19469,6 @@ function ItemGrid:_buildSearch(top)
         Parent = self.searchBox,
     }, { TextColor3 = "ContentColor", FontFace = "Font", PlaceholderColor3 = "PlaceholderColor" })
     image.assign(self.searchIcon, "Image", "lucide:search")
-    window:_iconGlow(self.searchIcon, nil, self)
     window:_wireFieldFocus(self.searchInput, self.searchStroke, self.searchIcon, 0.5, self)
 
     self.window:ConnectFor(self, self.searchInput:GetPropertyChangedSignal("Text"), function()
@@ -19776,16 +19637,19 @@ end
 
 function ItemGrid:_pointerOverChips(): boolean
     local row = self.chipRow
-    if not row or self.window.hidden then
+    if not row or self.window:_asleep(self) then
         return false
     end
     -- a row on a tab that is not showing still has a position; it must not catch the wheel
     local node = row
-    while node ~= self.window.screenGui do
-        if node == nil or node.Visible == false then
+    while node and not node:IsA("ScreenGui") do
+        if node.Visible == false then
             return false
         end
         node = node.Parent
+    end
+    if not node then
+        return false
     end
     local pointer = self:_pointer()
     local position, size = row.AbsolutePosition, row.AbsoluteSize
@@ -19895,45 +19759,49 @@ function ItemGrid:_buildChip(descriptor, order)
     local window = self.window
     local chip = { descriptor = descriptor }
 
-    local width = functions.textWidth(window.theme.Font, 13, descriptor.name) + chipPadding * 2
+    -- the category's colour is a dot beside its name; the chip itself lights in the accent
+    local lead = if descriptor.color then dotSize + 6 else 0
+    local width = functions.textWidth(window.theme.Font, 14, descriptor.name) + chipPadding * 2 + lead
 
     chip.frame = window:Create("Frame", {
         Name = descriptor.tag,
         LayoutOrder = order,
         Size = UDim2.fromOffset(math.ceil(width), chipHeight),
-        BackgroundColor3 = descriptor.color or Color3.fromRGB(255, 255, 255),
         BorderSizePixel = 0,
 
         BackgroundTransparency = 1, -- In = inactive
 
         Parent = self.chipRow,
     })
-    -- offset, not UDim.new(1, 0): a scale radius on a pill leaves the Border-mode stroke with
-    -- visible seams where it wraps the fully-rounded ends
-    window:Create("UICorner", { CornerRadius = UDim.new(0, math.floor(chipHeight / 2)), Parent = chip.frame })
-
-    chip.stroke = window:Create("UIStroke", {
-        Thickness = 1,
-        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
-        Color = descriptor.color or Color3.fromRGB(255, 255, 255),
-
-        Transparency = 1, -- In = inactive
-
-        Parent = chip.frame,
-    })
+    window:Create("UICorner", { Parent = chip.frame }, { CornerRadius = "FieldCornerRadius" })
 
     chip.title = window:Create("TextLabel", {
         Text = locale.t(descriptor.name),
-        Size = UDim2.fromScale(1, 1),
+        Size = UDim2.new(1, -lead, 1, 0),
+        Position = UDim2.fromOffset(lead, 0),
         BackgroundTransparency = 1,
         BorderSizePixel = 0,
-        TextSize = 13,
+        TextSize = 14,
 
         TextTransparency = 1, -- In = inactive
 
         Parent = chip.frame,
     }, { FontFace = "Font" })
-    chip.title.TextColor3 = descriptor.color or window.theme.ContentColor
+    if descriptor.color then
+        chip.dot = window:Create("Frame", {
+            Name = "Colour",
+            Size = UDim2.fromOffset(dotSize, dotSize),
+            Position = UDim2.new(0, chipPadding, 0.5, 0),
+            AnchorPoint = Vector2.new(0, 0.5),
+            BackgroundColor3 = descriptor.color,
+            BorderSizePixel = 0,
+
+            BackgroundTransparency = 1, -- In = 0
+
+            Parent = chip.frame,
+        })
+        window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = chip.dot })
+    end
 
     chip.interact = window:Create("TextButton", {
         Text = "",
@@ -20021,19 +19889,33 @@ local function faded(base: number, alpha: number): number
     return 1 - (1 - base) * alpha
 end
 
-function ItemGrid:_applyChip(chip, animate)
+-- What a chip looks like, shown or not.
+function ItemGrid:_chipGoals(chip, shown: boolean)
+    local theme = self.window.theme
     local active = self.activeTags[chip.descriptor.tag] == true
-    local color = chip.descriptor.color or self.window.theme.ContentColor
-    local alpha = self:_chipAlpha(chip)
-
-    local goals = {
-        frame = { BackgroundTransparency = faded(if active then 0.75 else 1, alpha) },
-        stroke = { Transparency = faded(if active then 0.15 else 0.65, alpha) },
-        title = { TextColor3 = color, TextTransparency = faded(if active then 0 else 0.35, alpha) },
+    local alpha = if shown then self:_chipAlpha(chip) else 0
+    return {
+        frame = {
+            BackgroundColor3 = if active then theme.AccentColor else theme.NeutralButton,
+            BackgroundTransparency = faded(if active then 0 else 0.3, alpha),
+        },
+        title = {
+            TextColor3 = if active then colors.contrastText(theme.AccentColor) else theme.ContentColor,
+            TextTransparency = faded(if active then 0 else theme.SecondaryTextTransparency, alpha),
+        },
+        dot = {
+            -- on the accent its own colour may not be told from the fill
+            BackgroundColor3 = if active then colors.contrastText(theme.AccentColor) else chip.descriptor.color,
+            BackgroundTransparency = faded(0, alpha),
+        },
     }
+end
 
-    for part, properties in goals do
-        if animate then
+function ItemGrid:_applyChip(chip, animate)
+    for part, properties in self:_chipGoals(chip, true) do
+        if not chip[part] then
+            continue
+        elseif animate then
             variables.tweenService:Create(chip[part], stateInfo, properties):Play()
         else
             for property, value in properties do
@@ -20043,7 +19925,6 @@ function ItemGrid:_applyChip(chip, animate)
     end
 end
 
--- Fit `columns` cells across the real width, dropping columns while they'd come out too narrow.
 function ItemGrid:_applyColumns()
     -- AbsoluteWindowSize, not AbsoluteSize: the latter counts the vertical scrollbar's strip, so
     -- sizing cells off it pushes the last column past the card's rounded edge by exactly
@@ -20121,19 +20002,18 @@ function ItemGrid:_buildQuickActions(top)
             Size = UDim2.fromOffset(0, quickTouchHeight),
             AutomaticSize = Enum.AutomaticSize.X,
             BackgroundTransparency = 1,
-            TextSize = 13,
-            Font = Enum.Font.GothamBold,
+            TextSize = 14,
             AutoButtonColor = false,
             LayoutOrder = order,
 
-            TextTransparency = 1, -- In = 0.35
+            TextTransparency = 1, -- In = 0.15
 
             Parent = self.quickRow,
-        }, { TextColor3 = "PlaceholderColor" })
+        }, { TextColor3 = "PlaceholderColor", FontFace = "TitleFont" })
 
         local hover = TweenInfo.new(0.2, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
         window:ConnectFor(self, button.MouseEnter, function()
-            if self.locked or not window:_interactive() then
+            if self.locked or not window:_interactive(self) then
                 return
             end
             variables.tweenService:Create(button, hover, { TextColor3 = window.theme.ElementTextHoverColor }):Play()
@@ -20179,31 +20059,51 @@ function ItemGrid:_buildCell(entry, order)
 
         Parent = self.scroll,
     })
-    window:Create("UICorner", { CornerRadius = UDim.new(0, 10), Parent = cell.frame })
+    window:Create("UICorner", { Parent = cell.frame }, { CornerRadius = "FieldCornerRadius" })
 
-    -- Neutral, like every other card in the library. The rarity is NOT this stroke: a coloured
+    -- The outline says a card is picked, and nothing else. The rarity is NOT this stroke: a coloured
     -- outline around every card is loud at a glance and, on ApplyStrokeMode.Border, is drawn
     -- OUTSIDE the frame's bounds - so it bled over the neighbouring cell, past the panel's own
-    -- rounded edge, and broke visibly at the corners. The colour lives on a dot instead, which
-    -- has no geometry to fight. Leaving ApplyStrokeMode at its default keeps this identical to
-    -- StyleElementBody's own stroke.
+    -- rounded edge, and broke visibly at the corners. The colour is what the picture stands on, or
+    -- a dot beside the name of an item without one.
     cell.stroke = window:Create("UIStroke", {
         Thickness = 1,
 
         Transparency = 1, -- In = the unselected edge
 
         Parent = cell.frame,
-    }, { Color = "ElementStroke" })
+    })
 
-    -- The rarity/category, as a dot rather than an outline.
+    if not cell.list and (entry.image or self._virtual) then
+        cell.well = window:Create("Frame", {
+            Name = "Well",
+            BorderSizePixel = 0,
+
+            BackgroundTransparency = 1, -- In = 0
+
+            Parent = cell.frame,
+        })
+        cell.wellCorner = window:Create("UICorner", { Parent = cell.well })
+        cell.wellShade = window:Create("UIGradient", {
+            Rotation = 90,
+            Transparency = NumberSequence.new({
+                NumberSequenceKeypoint.new(0, 0.94),
+                NumberSequenceKeypoint.new(0.35, 0.9),
+                NumberSequenceKeypoint.new(1, 0.66),
+            }),
+            Parent = cell.well,
+        })
+    end
+
+    -- The rarity/category of an item without a picture.
     cell.dot = window:Create("Frame", {
         Name = "Rarity",
         Size = UDim2.fromOffset(dotSize, dotSize),
         BackgroundColor3 = entry.color or Color3.fromRGB(255, 255, 255),
         BorderSizePixel = 0,
-        Visible = entry.color ~= nil,
+        Visible = entry.color ~= nil and entry.image == nil,
 
-        BackgroundTransparency = 1, -- In = 0.05
+        BackgroundTransparency = 1, -- In = 0
 
         Parent = cell.frame,
     })
@@ -20237,20 +20137,19 @@ function ItemGrid:_buildCell(entry, order)
 
         Parent = cell.frame,
     })
-    window:Create("UICorner", { CornerRadius = UDim.new(0, 5), Parent = cell.box })
+    cell.boxCorner = window:Create("UICorner", { CornerRadius = UDim.new(0, 4), Parent = cell.box })
 
     cell.boxStroke = window:Create("UIStroke", {
         Thickness = 1,
         ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
-        Color = Color3.fromRGB(255, 255, 255),
 
-        Transparency = 1, -- In = 0.7
+        Transparency = 1, -- In = 0.8 while not picked
 
         Parent = cell.box,
-    })
+    }, { Color = "SurfaceStroke" })
 
     cell.check = window:Create("ImageLabel", {
-        Image = constants.icons.check,
+        Image = "rbxassetid://" .. tostring(constants.icons.tick),
         Size = UDim2.fromOffset(12, 12),
         Position = UDim2.fromScale(0.5, 0.5),
         AnchorPoint = Vector2.new(0.5, 0.5),
@@ -20266,12 +20165,12 @@ function ItemGrid:_buildCell(entry, order)
         Text = locale.t(entry.name),
         BackgroundTransparency = 1,
         BorderSizePixel = 0,
-        TextSize = 13,
+        TextSize = 14,
         TextWrapped = true,
         TextTruncate = Enum.TextTruncate.AtEnd,
         TextXAlignment = Enum.TextXAlignment.Left,
 
-        TextTransparency = 1, -- In = 0.1
+        TextTransparency = 1, -- In = 0
 
         Parent = cell.frame,
     }, { TextColor3 = "ContentColor", FontFace = "Font" })
@@ -20294,7 +20193,7 @@ function ItemGrid:_buildCell(entry, order)
             Text = entry.value or "",
             BackgroundTransparency = 1,
             BorderSizePixel = 0,
-            TextSize = 13,
+            TextSize = 14,
             TextXAlignment = Enum.TextXAlignment.Right,
             Visible = entry.value ~= nil,
 
@@ -20393,6 +20292,11 @@ end
 -- Places the parts inside one card. Two shapes: a row (tick, optional thumbnail, name) and a
 -- stacked card (thumbnail filling the top, tick floating in its corner, name underneath).
 function ItemGrid:_layoutCell(cell)
+    local pictured = not cell.list and cell.image ~= nil and cell.image.Visible
+    cell.boxCorner.CornerRadius = if pictured then UDim.new(1, 0) else UDim.new(0, 5)
+    if cell.well then
+        cell.well.Visible = pictured
+    end
     if cell.list then
         local left = 6
         if cell.image and cell.image.Visible then
@@ -20426,9 +20330,10 @@ function ItemGrid:_layoutCell(cell)
         return
     end
     if cell.stacked then
-        local nameHeight = 28
-        cell.image.Size = UDim2.new(1, -20, 1, -(nameHeight + 20))
-        cell.image.Position = UDim2.new(0.5, 0, 0, 10)
+        local nameHeight = 30
+        self:_shapeWell(cell, true, UDim2.new(1, 0, 1, -(nameHeight + 12)))
+        cell.image.Size = UDim2.new(1, -20, 1, -(nameHeight + 28))
+        cell.image.Position = UDim2.new(0.5, 0, 0, 8)
         cell.image.AnchorPoint = Vector2.new(0.5, 0)
 
         -- floats over the thumbnail's corner, so it needs to outrank it explicitly: this
@@ -20440,31 +20345,33 @@ function ItemGrid:_layoutCell(cell)
         cell.check.ZIndex = 5
         cell.interact.ZIndex = 6
 
-        local nameLeft = 10
-        if cell.dot.Visible then
-            cell.dot.Position = UDim2.new(0, nameLeft, 1, -(nameHeight / 2) - 8)
-            cell.dot.AnchorPoint = Vector2.new(0, 0.5)
-            cell.dot.ZIndex = 4
-            nameLeft += dotSize + 7
-        end
-
-        cell.title.Size = UDim2.new(1, -(nameLeft + 10), 0, nameHeight)
-        cell.title.Position = UDim2.new(0, nameLeft, 1, -8)
+        cell.title.Size = UDim2.new(1, -20, 0, nameHeight)
+        cell.title.Position = UDim2.new(0, 10, 1, -6)
         cell.title.AnchorPoint = Vector2.new(0, 1)
         return
     end
 
-    cell.box.Position = UDim2.new(0, 11, 0.5, 0)
-    cell.box.AnchorPoint = Vector2.new(0, 0.5)
-
-    local left = 11 + boxSize + 9
+    -- a picture fills the card's left end and wears the tick on its corner; without one there is a
+    -- box to tick
+    local left
+    if cell.image and cell.image.Visible then
+        local well = self.cellHeight
+        local thumb = math.max(well - 14, 16)
+        self:_shapeWell(cell, false, UDim2.new(0, well, 1, 0))
+        cell.image.Size = UDim2.fromOffset(thumb, thumb)
+        cell.image.Position = UDim2.new(0, well / 2, 0.5, 0)
+        cell.image.AnchorPoint = Vector2.new(0.5, 0.5)
+        cell.box.Position = UDim2.fromOffset(well - 4, 4)
+        cell.box.AnchorPoint = Vector2.new(1, 0)
+        left = well + 10
+    else
+        cell.box.Position = UDim2.new(0, 11, 0.5, 0)
+        cell.box.AnchorPoint = Vector2.new(0, 0.5)
+        left = 11 + boxSize + 9
+    end
 
     if cell.image and cell.image.Visible then
-        local thumb = math.max(self.cellHeight - 18, 16)
-        cell.image.Size = UDim2.fromOffset(thumb, thumb)
-        cell.image.Position = UDim2.new(0, left, 0.5, 0)
-        cell.image.AnchorPoint = Vector2.new(0, 0.5)
-        left += thumb + 10
+        cell.dot.Visible = false
     elseif cell.iconLabel and cell.iconLabel.Visible then
         cell.iconLabel.Position = UDim2.new(0, left, 0.5, 0)
         left += 22
@@ -20481,7 +20388,17 @@ function ItemGrid:_layoutCell(cell)
     cell.title.AnchorPoint = Vector2.new(0, 0.5)
 end
 
--- One place that decides what a cell looks like, so hover/selection/theme can't disagree.
+-- The ground a picture stands on: across the card's top, or square at its left end. Only the
+-- corners it shares with the card are round.
+function ItemGrid:_shapeWell(cell, above: boolean, size: UDim2)
+    local round, flat = self.window.theme.FieldCornerRadius or UDim.new(0, 8), UDim.new()
+    cell.well.Size = size
+    cell.wellCorner.TopLeftRadius = round
+    cell.wellCorner.TopRightRadius = if above then round else flat
+    cell.wellCorner.BottomLeftRadius = if above then flat else round
+    cell.wellCorner.BottomRightRadius = flat
+end
+
 function ItemGrid:_revealCellPart(cell, part, properties, animate)
     cell._stateTweens = cell._stateTweens or {}
     if cell._stateTweens[part] then
@@ -20508,40 +20425,57 @@ function ItemGrid:_applyCell(cell, animate)
         return
     end
 
+    for part, properties in self:_cellGoals(cell, self._revealed == true) do
+        self:_revealCellPart(cell, part, properties, animate)
+    end
+end
+
+-- The one place that decides what a cell looks like, so hover, selection, theme and being shown at
+-- all cannot disagree.
+function ItemGrid:_cellGoals(cell, shown: boolean)
     local theme = self.window.theme
     local isSelected = self.selected[cell.entry.id] == true
+    local pictured = cell.image ~= nil and cell.image.Visible
+    local outlined = (theme.ElementStrokeTransparency or 1) < 0.5
+    local function visible(transparency: number): number
+        return if shown then transparency else 1
+    end
 
+    cell.check.ImageColor3 = colors.markOn(theme.AccentColor)
+    -- pressed sits one step deeper than hovered; see Window:_wireElementHover for why this is a
+    -- deepening rather than a scale-down
+    local fill = if cell.pressed then cellPress elseif cell.hovered then cellHover else cellRest
     local goals = {
-        -- pressed sits one step deeper than hovered; see Window:_wireElementHover for why this is a
-        -- deepening rather than a scale-down
         frame = {
-            BackgroundTransparency = if cell.pressed then cellPress elseif cell.hovered then cellHover else cellRest,
+            BackgroundColor3 = if isSelected then theme.AccentColor else theme.ContentColor,
+            BackgroundTransparency = visible(if isSelected then fill - 0.1 else fill),
         },
         stroke = {
             Color = if isSelected then theme.AccentStroke else theme.ElementStroke,
-            Transparency = if isSelected then 0.15 else 0.85,
+            Transparency = visible(if isSelected then 0 elseif outlined then theme.ElementStrokeTransparency else 1),
         },
-        dot = { BackgroundTransparency = if isSelected then 0 else 0.15 },
+        dot = { BackgroundTransparency = visible(0) },
         box = {
-            BackgroundColor3 = if isSelected then theme.AccentColor else theme.ToggleKnobOff,
-            BackgroundTransparency = if isSelected then 0 else theme.ToggleKnobOffTransparency,
+            BackgroundColor3 = if isSelected then theme.AccentColor else theme.ToggleTrack,
+            BackgroundTransparency = visible(
+                if isSelected then 0 elseif pictured then 1 else theme.ToggleTrackTransparency
+            ),
         },
-        boxStroke = {
-            Color = if isSelected then theme.AccentStroke else Color3.fromRGB(255, 255, 255),
-            Transparency = if isSelected then 0 else 0.7,
-        },
-        check = { ImageTransparency = if isSelected then 0 else 1 },
-        title = {
-            TextColor3 = if isSelected
-                then colors.readableText(theme.AccentStroke, colors.flatten(theme.WindowColor))
-                else theme.ContentColor,
-            TextTransparency = if isSelected then 0 else 0.1,
-        },
+        boxStroke = { Transparency = visible(if isSelected or pictured then 1 else 0.8) },
+        check = { ImageTransparency = visible(if isSelected then 0 else 1) },
+        title = { TextTransparency = visible(0) },
     }
-
-    for part, properties in goals do
-        self:_revealCellPart(cell, part, properties, animate)
+    if cell.well then
+        cell.well.BackgroundColor3 = cell.entry.color or theme.ContentColor
+        goals.well = { BackgroundTransparency = visible(0) }
     end
+    if cell.image then
+        goals.image = { ImageTransparency = visible(0) }
+    end
+    if cell.iconLabel then
+        goals.iconLabel = { ImageTransparency = visible(0.2) }
+    end
+    return goals
 end
 
 -- A list row: no fill until pointed at, the name in its rarity colour, the value in the accent.
@@ -20770,7 +20704,7 @@ function ItemGrid:_refreshEmptyState()
             BackgroundTransparency = 1,
             Size = UDim2.new(1, -16, 0, 24),
             Position = UDim2.new(0, 8, 1, -24),
-            TextSize = 13,
+            TextSize = 14,
             Parent = self.empty.frame,
         }, { TextColor3 = "AccentStroke", FontFace = "Font" })
         self.window:ConnectFor(self, self.emptyAction.MouseButton1Click, function()
@@ -20820,17 +20754,15 @@ function ItemGrid:_bindCell(cell, entry, order)
     cell.hovered, cell.pressed = false, false
     cell.frame.Name, cell.frame.LayoutOrder = entry.name, order
     self.window:_bindLocale(cell.title, "Text", entry.name)
-    cell.dot.Visible = not self.listLayout and entry.color ~= nil
+    cell.dot.Visible = not self.listLayout and entry.color ~= nil and entry.image == nil
     cell.dot.BackgroundColor3 = entry.color or Color3.new(1, 1, 1)
     if cell.image then
         image.assign(cell.image, "Image", entry.image or "")
         cell.image.Visible = entry.image ~= nil
-        cell.image.ImageTransparency = if self._revealed then 0 else 1
     end
     if cell.iconLabel then
         image.assign(cell.iconLabel, "Image", entry.icon or "")
         cell.iconLabel.Visible = entry.icon ~= nil and entry.image == nil
-        cell.iconLabel.ImageTransparency = if self._revealed then 0.2 else 1
     end
     if cell.subtitle then
         cell.subtitle.Text = if entry.subtitle ~= nil then tostring(entry.subtitle) else ""
@@ -20843,11 +20775,6 @@ function ItemGrid:_bindCell(cell, entry, order)
     cell.box.ZIndex, cell.check.ZIndex, cell.interact.ZIndex = 1, 1, 1
     self:_layoutCell(cell)
     self:_applyCell(cell, false)
-    if not self.listLayout and not self._revealed then
-        cell.frame.BackgroundTransparency, cell.stroke.Transparency = 1, 1
-        cell.dot.BackgroundTransparency, cell.box.BackgroundTransparency = 1, 1
-        cell.boxStroke.Transparency, cell.check.ImageTransparency, cell.title.TextTransparency = 1, 1, 1
-    end
 end
 
 function ItemGrid:_renderCells()
@@ -20946,7 +20873,7 @@ function ItemGrid:_rebuildCells()
     self:_applyColumns()
     self._filtered = nil
     self:_applyFilter()
-    if self._built and not self.window.hidden then
+    if self._built and not self.window:_asleep(self) then
         self:_setShown(true, true)
     end
     self._built = true
@@ -21337,7 +21264,7 @@ function ItemGrid:_buildSkeleton(index: number)
 
         Parent = self.scroll,
     })
-    window:Create("UICorner", { CornerRadius = UDim.new(0, 10), Parent = skeleton.frame })
+    window:Create("UICorner", { CornerRadius = UDim.new(0, 8), Parent = skeleton.frame })
 
     local function shape(properties, radius)
         properties.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
@@ -21526,14 +21453,14 @@ function ItemGrid:_setShown(shown, animate)
         if self.searchBox then
             w:_reveal(self.searchBox, { BackgroundTransparency = w.theme.FieldTransparency }, animate)
             w:_reveal(self.searchIcon, { ImageTransparency = 0.5 }, animate)
-            w:_reveal(self.searchStroke, { Transparency = 0 }, animate)
+            w:_reveal(self.searchStroke, { Transparency = w.theme.FieldStrokeTransparency }, animate)
             w:_reveal(self.searchInput, { TextTransparency = 0.15 }, animate)
         end
         if self.selectAllButton then
-            w:_reveal(self.selectAllButton, { TextTransparency = 0.35 }, animate)
+            w:_reveal(self.selectAllButton, { TextTransparency = 0.15 }, animate)
         end
         if self.clearButton then
-            w:_reveal(self.clearButton, { TextTransparency = 0.35 }, animate)
+            w:_reveal(self.clearButton, { TextTransparency = 0.15 }, animate)
         end
         if self.chipTrack then
             w:_reveal(self.chipTrack, { BackgroundTransparency = 0.92 }, animate)
@@ -21545,34 +21472,15 @@ function ItemGrid:_setShown(shown, animate)
             skeleton.frame.Visible = true
         end
         for _, chip in self.chips do
-            local active = self.activeTags[chip.descriptor.tag] == true
-            local alpha = self:_chipAlpha(chip)
-            w:_reveal(chip.frame, { BackgroundTransparency = faded(if active then 0.75 else 1, alpha) }, animate)
-            w:_reveal(chip.stroke, { Transparency = faded(if active then 0.15 else 0.65, alpha) }, animate)
-            w:_reveal(chip.title, { TextTransparency = faded(if active then 0 else 0.35, alpha) }, animate)
+            for part, properties in self:_chipGoals(chip, true) do
+                if chip[part] then
+                    w:_reveal(chip[part], properties, animate)
+                end
+            end
         end
 
         for _, cell in self.cells do
-            if cell.list then
-                self:_paintListCell(cell, true, animate)
-                continue
-            end
-            local isSelected = self.selected[cell.entry.id] == true
-            self:_revealCellPart(cell, "frame", { BackgroundTransparency = cellRest }, animate)
-            self:_revealCellPart(cell, "stroke", { Transparency = if isSelected then 0.15 else 0.85 }, animate)
-            self:_revealCellPart(cell, "dot", { BackgroundTransparency = if isSelected then 0 else 0.15 }, animate)
-            self:_revealCellPart(cell, "box", {
-                BackgroundTransparency = if isSelected then 0 else w.theme.ToggleKnobOffTransparency,
-            }, animate)
-            self:_revealCellPart(cell, "boxStroke", { Transparency = if isSelected then 0 else 0.7 }, animate)
-            self:_revealCellPart(cell, "check", { ImageTransparency = if isSelected then 0 else 1 }, animate)
-            self:_revealCellPart(cell, "title", { TextTransparency = if isSelected then 0 else 0.1 }, animate)
-            if cell.image then
-                self:_revealCellPart(cell, "image", { ImageTransparency = 0 }, animate)
-            end
-            if cell.iconLabel then
-                self:_revealCellPart(cell, "iconLabel", { ImageTransparency = 0.2 }, animate)
-            end
+            self:_applyCell(cell, animate)
         end
     else
         w:_hideCommon(self, animate)
@@ -21605,29 +21513,15 @@ function ItemGrid:_setShown(shown, animate)
             skeleton.frame.Visible = false
         end
         for _, chip in self.chips do
-            w:_reveal(chip.frame, { BackgroundTransparency = 1 }, animate)
-            w:_reveal(chip.stroke, { Transparency = 1 }, animate)
-            w:_reveal(chip.title, { TextTransparency = 1 }, animate)
+            for part, properties in self:_chipGoals(chip, false) do
+                if chip[part] then
+                    w:_reveal(chip[part], properties, animate)
+                end
+            end
         end
 
         for _, cell in self.cells do
-            if cell.list then
-                self:_paintListCell(cell, false, animate)
-                continue
-            end
-            self:_revealCellPart(cell, "frame", { BackgroundTransparency = 1 }, animate)
-            self:_revealCellPart(cell, "stroke", { Transparency = 1 }, animate)
-            self:_revealCellPart(cell, "dot", { BackgroundTransparency = 1 }, animate)
-            self:_revealCellPart(cell, "box", { BackgroundTransparency = 1 }, animate)
-            self:_revealCellPart(cell, "boxStroke", { Transparency = 1 }, animate)
-            self:_revealCellPart(cell, "check", { ImageTransparency = 1 }, animate)
-            self:_revealCellPart(cell, "title", { TextTransparency = 1 }, animate)
-            if cell.image then
-                self:_revealCellPart(cell, "image", { ImageTransparency = 1 }, animate)
-            end
-            if cell.iconLabel then
-                self:_revealCellPart(cell, "iconLabel", { ImageTransparency = 1 }, animate)
-            end
+            self:_applyCell(cell, animate)
         end
     end
 end
@@ -21911,9 +21805,10 @@ sources["components/itempicker"] = [=====[
 --
 -- For a long list of things with pictures - materials, pets, cosmetics - where a dropdown shows
 -- too little of each and an inline grid takes a whole column. The row reads "None", the one item
--- picked or "3 selected"; clicking it lays the picker over the page: a title with the count, Done,
--- a search box, Select all and Clear, a chip per filter with "All" first, and the cards - picture,
--- name, a dot and label for the rarity, a value and a line of small print, ticked when picked.
+-- picked or "3 selected" beside the first few pictures; clicking it lays the picker over the page: a
+-- title with the count, Done, a search box, Select all and Clear, a chip per filter with "All" first,
+-- and the cards - the picture standing on its rarity's colour, then the name, the rarity, a value and
+-- a line of small print, outlined and ticked when picked.
 
 local ItemPicker = {}
 ItemPicker.__index = ItemPicker
@@ -21925,6 +21820,7 @@ local variables = require(utility.variables)
 local functions = require(utility.functions)
 local locale = require(utility.locale)
 local image = require(utility.image)
+local colors = require(utility.colors)
 local moveable = require(utility.moveable)
 local hapticEngine = require(utility.HapticEngine)
 local soundEngine = require(utility.sound)
@@ -21941,17 +21837,20 @@ local toolsTop = headerTop + headerHeight + 12
 local toolsHeight = 34
 local chipsTop = toolsTop + toolsHeight + 10
 local chipHeight = 28
-local chipRoom = 3 -- around the chips, for the outline the active one wears
 local gridTop = chipsTop + chipHeight + 14
 local buttonWidth = 100
 local doneWidth = 84
 
-local minCardWidth = 118
-local cardHeight = 152
-local cardGap = 8
-local wellHeight = 74
-local thumbSize = 58
+local minCardWidth = 122
+local cardGap = 10
+local cardInset = 10
+local wellHeight = 84
+local thumbSize = 62
 local badgeSize = 20
+-- the pictures of what is picked, on the row itself
+local maxPreviews = 3
+local previewSize = 26
+local previewGap = 4
 local popInfo = TweenInfo.new(0.28, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
 
 local openInfo = TweenInfo.new(0.2, Enum.EasingStyle.Quart, Enum.EasingDirection.Out)
@@ -22108,33 +22007,68 @@ function ItemPicker:_buildRow()
         TextTransparency = 1,
 
         Parent = self.main,
-    }, { TextColor3 = "ContentColor", FontFace = "Font" })
+    }, { TextColor3 = "ContentColor", FontFace = "TitleFont" })
 
-    -- what is picked, and the glyph that says a bigger picker opens from here
+    -- what is picked, and the chevron that says there is more behind the row
     self.summaryIcon = window:Create("ImageLabel", {
-        Size = UDim2.fromOffset(16, 16),
-        Position = UDim2.new(1, -15, 0.5, 0),
+        Size = UDim2.fromOffset(14, 14),
+        Position = UDim2.new(1, -constants.elementInset, 0.5, 0),
         AnchorPoint = Vector2.new(1, 0.5),
+        Rotation = 90,
         BackgroundTransparency = 1,
         ImageTransparency = 1,
 
         Parent = self.main,
     }, { ImageColor3 = "ContentColor" })
-    image.assign(self.summaryIcon, "Image", "lucide:list-filter")
+    image.assign(self.summaryIcon, "Image", constants.icons.chevron)
+
+    local picks = window:Create("Frame", {
+        Name = "Picked",
+        Size = UDim2.new(0.5, -(constants.elementInset + 14 + 10), 1, 0),
+        Position = UDim2.new(1, -(constants.elementInset + 14 + 10), 0, 0),
+        AnchorPoint = Vector2.new(1, 0),
+        BackgroundTransparency = 1,
+
+        Parent = self.main,
+    })
+    window:Create("UIListLayout", {
+        FillDirection = Enum.FillDirection.Horizontal,
+        HorizontalAlignment = Enum.HorizontalAlignment.Right,
+        VerticalAlignment = Enum.VerticalAlignment.Center,
+        SortOrder = Enum.SortOrder.LayoutOrder,
+        Padding = UDim.new(0, previewGap),
+        Parent = picks,
+    })
+    self.previews = {}
+    for index = 1, maxPreviews do
+        local slot = window:Create("ImageLabel", {
+            Name = "Preview",
+            Size = UDim2.fromOffset(previewSize, previewSize),
+            BackgroundTransparency = 1,
+            ImageTransparency = 1,
+            ScaleType = Enum.ScaleType.Fit,
+            LayoutOrder = index,
+            Visible = false,
+            Parent = picks,
+        }, { BackgroundColor3 = "ContentColor" })
+        window:Create("UICorner", { CornerRadius = UDim.new(0, 8), Parent = slot })
+        self.previews[index] = slot
+    end
 
     self.summary = window:Create("TextLabel", {
         Text = "",
-        Size = UDim2.new(0.5, -48, 0, 18),
-        Position = UDim2.new(1, -40, 0.5, 0),
-        AnchorPoint = Vector2.new(1, 0.5),
+        AutomaticSize = Enum.AutomaticSize.X,
+        Size = UDim2.fromOffset(0, 18),
         BackgroundTransparency = 1,
+        LayoutOrder = maxPreviews + 1,
         TextSize = 14,
         TextXAlignment = Enum.TextXAlignment.Right,
         TextTruncate = Enum.TextTruncate.AtEnd,
         TextTransparency = 1,
 
-        Parent = self.main,
+        Parent = picks,
     }, { TextColor3 = "ContentColor", FontFace = "Font" })
+    window:Create("UIFlexItem", { FlexMode = Enum.UIFlexMode.Shrink, Parent = self.summary })
 
     self.interact = window:Create("TextButton", {
         Name = "Interact",
@@ -22224,7 +22158,7 @@ function ItemPicker:_buildPage()
     })
     self.body = body
 
-    -- header: the title and a pill with the count; Done on the right
+    -- header: the title and how many; Done on the right
     local header = window:Create("Frame", {
         Size = UDim2.new(1, -(pad * 2 + doneWidth + 12), 0, headerHeight),
         Position = UDim2.fromOffset(pad, headerTop),
@@ -22236,7 +22170,7 @@ function ItemPicker:_buildPage()
         FillDirection = Enum.FillDirection.Horizontal,
         VerticalAlignment = Enum.VerticalAlignment.Center,
         SortOrder = Enum.SortOrder.LayoutOrder,
-        Padding = UDim.new(0, 10),
+        Padding = UDim.new(0, 12),
         Parent = header,
     })
     window:Create("TextLabel", {
@@ -22245,42 +22179,25 @@ function ItemPicker:_buildPage()
         AutomaticSize = Enum.AutomaticSize.X,
         Size = UDim2.fromOffset(0, headerHeight),
         BackgroundTransparency = 1,
-        TextSize = 18,
+        TextSize = 20,
         LayoutOrder = 1,
         ZIndex = z(2),
         Parent = header,
     }, { TextColor3 = "ContentColor", FontFace = "TitleFont" })
-    local countPill = window:Create("Frame", {
-        Name = "Count",
-        AutomaticSize = Enum.AutomaticSize.X,
-        Size = UDim2.fromOffset(0, 22),
-        BackgroundTransparency = 0.94,
-        LayoutOrder = 2,
-        ZIndex = z(2),
-        Parent = header,
-    }, { BackgroundColor3 = "ContentColor" })
-    window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = countPill })
-    self.countPill = countPill
-    self.countStroke = window:Create("UIStroke", { Transparency = 0.9, Parent = countPill }, { Color = "ContentColor" })
-    window:Create("UIPadding", {
-        PaddingLeft = UDim.new(0, 10),
-        PaddingRight = UDim.new(0, 10),
-        Parent = countPill,
-    })
     self.countLabel = window:Create("TextLabel", {
         Text = "",
         AutomaticSize = Enum.AutomaticSize.X,
-        Size = UDim2.fromOffset(0, 22),
+        Size = UDim2.fromOffset(0, headerHeight),
         BackgroundTransparency = 1,
-        TextSize = 12,
-        TextTransparency = 0.4,
-        ZIndex = z(3),
-        Parent = countPill,
-    }, { TextColor3 = "ContentColor", FontFace = "TitleFont" })
+        TextSize = 14,
+        LayoutOrder = 2,
+        ZIndex = z(2),
+        Parent = header,
+    }, { FontFace = "Font" }) -- coloured by _syncCount
 
     self.doneButton = self:_button(body, "Done", UDim2.fromOffset(doneWidth, headerHeight), function()
         self:Close()
-    end)
+    end, true)
     self.doneButton.Position = UDim2.new(1, -pad, 0, headerTop)
     self.doneButton.AnchorPoint = Vector2.new(1, 0)
 
@@ -22290,12 +22207,15 @@ function ItemPicker:_buildPage()
         Name = "Search",
         Size = UDim2.new(1, -(pad + searchWidth), 0, toolsHeight),
         Position = UDim2.fromOffset(pad, toolsTop),
-        BackgroundTransparency = 0.95,
         ZIndex = z(1),
         Parent = body,
-    }, { BackgroundColor3 = "ContentColor" })
-    window:Create("UICorner", { CornerRadius = UDim.new(0, 8), Parent = searchBox })
-    local searchStroke = window:Create("UIStroke", { Parent = searchBox }, { Color = "ElementStroke" })
+    }, { BackgroundColor3 = "FieldBackground", BackgroundTransparency = "FieldTransparency" })
+    window:Create("UICorner", { Parent = searchBox }, { CornerRadius = "FieldCornerRadius" })
+    local searchStroke = window:Create(
+        "UIStroke",
+        { Parent = searchBox },
+        { Color = "SurfaceStroke", Transparency = "FieldStrokeTransparency" }
+    )
     local searchIcon = window:Create("ImageLabel", {
         Size = UDim2.fromOffset(15, 15),
         Position = UDim2.new(0, 11, 0.5, 0),
@@ -22306,7 +22226,6 @@ function ItemPicker:_buildPage()
         Parent = searchBox,
     }, { ImageColor3 = "ContentColor" })
     image.assign(searchIcon, "Image", "lucide:search")
-    window:_iconGlow(searchIcon, nil, self)
     self.searchInput = window:Create("TextBox", {
         Text = "",
         PlaceholderText = locale.t(self.searchPlaceholder),
@@ -22341,12 +22260,10 @@ function ItemPicker:_buildPage()
     end
 
     -- chips: All, then one per filter
-    -- a few pixels taller than a chip and starting a little to its left: the row clips, and a chip
-    -- flush with its edges lost the top, bottom and left of its outline
     self.chipRow = window:Create("ScrollingFrame", {
         Name = "Filters",
-        Size = UDim2.new(1, -(pad * 2 - chipRoom * 2), 0, chipHeight + chipRoom * 2),
-        Position = UDim2.fromOffset(pad - chipRoom, chipsTop - chipRoom),
+        Size = UDim2.new(1, -pad * 2, 0, chipHeight),
+        Position = UDim2.fromOffset(pad, chipsTop),
         BackgroundTransparency = 1,
         AutomaticCanvasSize = Enum.AutomaticSize.X,
         CanvasSize = UDim2.new(),
@@ -22362,22 +22279,19 @@ function ItemPicker:_buildPage()
         Padding = UDim.new(0, 6),
         Parent = self.chipRow,
     })
-    window:Create("UIPadding", {
-        PaddingLeft = UDim.new(0, chipRoom),
-        PaddingRight = UDim.new(0, chipRoom),
-        Parent = self.chipRow,
-    })
     self:_buildChip({ tag = nil, name = "All" }, 0)
     for index, filter in self.filters do
         self:_buildChip(filter, index)
     end
     self.chipRow.Visible = #self.filters > 0
 
+    -- the edge the cards slide under, there once they have
     self.rule = window:Create("Frame", {
         Size = UDim2.new(1, -pad * 2, 0, 1),
         Position = UDim2.fromOffset(pad, (if #self.filters > 0 then gridTop else chipsTop) - 8),
-        BackgroundTransparency = 0.93,
+        BackgroundTransparency = 0.9,
         BorderSizePixel = 0,
+        Visible = false,
         ZIndex = z(1),
         Parent = body,
     }, { BackgroundColor3 = "ContentColor" })
@@ -22431,7 +22345,7 @@ function ItemPicker:_buildPage()
         Parent = self.grid,
     })
     self.gridLayout = window:Create("UIGridLayout", {
-        CellSize = UDim2.fromOffset(minCardWidth, cardHeight),
+        CellSize = UDim2.fromOffset(minCardWidth, wellHeight),
         CellPadding = UDim2.fromOffset(cardGap, cardGap),
         SortOrder = Enum.SortOrder.LayoutOrder,
         Parent = self.grid,
@@ -22467,42 +22381,39 @@ function ItemPicker:_buildPage()
     self:_rebuildCards()
 end
 
--- The page's own ground: the window's colour where the pages are.
+-- The page's own ground: the one the tab's cards stand on.
 function ItemPicker:_paintPage()
     local window = self.window
-    local color = window.theme.ContentColor
-    local ok, base = pcall(function()
-        return window:_windowColorAt(0.5)
-    end)
-    local ground = if ok and typeof(base) == "Color3" then base:Lerp(color, 0.02) else Color3.fromRGB(20, 20, 20)
-    self.page.BackgroundColor3 = ground
-    self.page.BackgroundTransparency = 1 - (window.windowOpacity or 1) * 1
+    self.page.BackgroundColor3 = window:_pageColorAt(0.5)
+    self.page.BackgroundTransparency = 1 - (window.windowOpacity or 1)
 end
 
--- A plain button on the page: a soft fill and a hairline, brighter under the pointer.
-function ItemPicker:_button(parent, text: string, size: UDim2, onClick)
+-- A button on the page. The primary one is the accent's: there is one, the way out.
+function ItemPicker:_button(parent, text: string, size: UDim2, onClick, primary: boolean?)
     local window = self.window
+    local fill = if primary then "AccentColor" else "NeutralButton"
     local button = window:Create("TextButton", {
         Name = text,
         Text = locale.t(text),
         Size = size,
         AutoButtonColor = false,
-        BackgroundTransparency = 0.9,
+        BorderSizePixel = 0,
         TextSize = 14,
         ZIndex = z(2),
         Parent = parent,
-    }, { BackgroundColor3 = "ContentColor", TextColor3 = "ContentColor", FontFace = "TitleFont" })
-    window:Create("UICorner", { CornerRadius = UDim.new(0, 8), Parent = button })
-    window:Create("UIStroke", {
-        Transparency = 0.9,
-        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
-        Parent = button,
-    }, { Color = "ContentColor" })
+    }, {
+        BackgroundColor3 = fill,
+        TextColor3 = if primary then { "AccentColor", colors.contrastText } else "ContentColor",
+        FontFace = "TitleFont",
+    })
+    window:Create("UICorner", { Parent = button }, { CornerRadius = "FieldCornerRadius" })
     window:ConnectFor(self, button.MouseEnter, function()
-        variables.tweenService:Create(button, stateInfo, { BackgroundTransparency = 0.84 }):Play()
+        local theme = window.theme
+        local lit = if primary then theme.AccentColor:Lerp(Color3.new(1, 1, 1), 0.12) else theme.NeutralButtonHover
+        variables.tweenService:Create(button, stateInfo, { BackgroundColor3 = lit }):Play()
     end)
     window:ConnectFor(self, button.MouseLeave, function()
-        variables.tweenService:Create(button, stateInfo, { BackgroundTransparency = 0.9 }):Play()
+        variables.tweenService:Create(button, stateInfo, { BackgroundColor3 = window.theme[fill] }):Play()
     end)
     window:ConnectFor(self, button.MouseButton1Click, function()
         hapticEngine.click()
@@ -22521,17 +22432,12 @@ function ItemPicker:_buildChip(filter, order: number)
         AutoButtonColor = false,
         AutomaticSize = Enum.AutomaticSize.X,
         Size = UDim2.fromOffset(0, chipHeight),
-        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
         LayoutOrder = order,
         ZIndex = z(2),
         Parent = self.chipRow,
-    }, { BackgroundColor3 = "ContentColor" })
-    window:Create("UICorner", { CornerRadius = UDim.new(0, 8), Parent = chip.frame })
-    chip.stroke = window:Create("UIStroke", {
-        Transparency = 1,
-        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
-        Parent = chip.frame,
     })
+    window:Create("UICorner", { Parent = chip.frame }, { CornerRadius = "FieldCornerRadius" })
     window:Create("UIPadding", {
         PaddingLeft = UDim.new(0, if filter.color then 10 else 12),
         PaddingRight = UDim.new(0, 12),
@@ -22546,7 +22452,7 @@ function ItemPicker:_buildChip(filter, order: number)
     })
     if filter.color then
         chip.dot = window:Create("Frame", {
-            Size = UDim2.fromOffset(7, 7),
+            Size = UDim2.fromOffset(8, 8),
             BackgroundColor3 = filter.color,
             BorderSizePixel = 0,
             LayoutOrder = 1,
@@ -22560,11 +22466,11 @@ function ItemPicker:_buildChip(filter, order: number)
         AutomaticSize = Enum.AutomaticSize.X,
         Size = UDim2.fromOffset(0, chipHeight),
         BackgroundTransparency = 1,
-        TextSize = 13,
+        TextSize = 14,
         LayoutOrder = 2,
         ZIndex = z(3),
         Parent = chip.frame,
-    }, { TextColor3 = "ContentColor", FontFace = "TitleFont" })
+    }, { FontFace = "Font" })
 
     window:ConnectFor(self, chip.frame.MouseButton1Click, function()
         hapticEngine.click()
@@ -22586,18 +22492,25 @@ end
 function ItemPicker:_paintChip(chip, animate)
     local theme = self.window.theme
     local active = self.activeTag == chip.filter.tag
-    local tint = chip.filter.color or theme.ContentColor
     local goals = {
         frame = {
-            BackgroundColor3 = if active then tint else theme.ContentColor,
-            BackgroundTransparency = if active
-                then (if chip.filter.color then 0.85 else 0.88)
-                elseif chip.hovered then 0.94
-                else 0.97,
+            BackgroundColor3 = if active
+                then theme.AccentColor
+                elseif chip.hovered then theme.NeutralButtonHover
+                else theme.NeutralButton,
+            BackgroundTransparency = if active or chip.hovered then 0 else 0.4,
         },
-        stroke = { Color = tint, Transparency = if active then 0.45 else 0.92 },
-        label = { TextTransparency = if active then 0 elseif chip.hovered then 0.2 else 0.45 },
+        label = {
+            TextColor3 = if active then colors.contrastText(theme.AccentColor) else theme.ContentColor,
+            TextTransparency = if active or chip.hovered then 0 else theme.SecondaryTextTransparency,
+        },
     }
+    if chip.dot then
+        -- on the accent its own colour may not be told from the fill
+        goals.dot = {
+            BackgroundColor3 = if active then colors.contrastText(theme.AccentColor) else chip.filter.color,
+        }
+    end
     for part, properties in goals do
         if animate then
             variables.tweenService:Create(chip[part], stateInfo, properties):Play()
@@ -22615,6 +22528,7 @@ function ItemPicker:_syncThumb()
     if not self.thumb then
         return
     end
+    self.rule.Visible = self.grid.CanvasPosition.Y > 1
     local view = self.grid.AbsoluteWindowSize.Y
     local canvas = self.grid.AbsoluteCanvasSize.Y
     if view <= 0 or canvas <= view + 1 then
@@ -22643,10 +22557,41 @@ function ItemPicker:_applyColumns()
     end
     local columns = math.max(math.floor((width + cardGap) / (minCardWidth + cardGap)), 1)
     local cardWidth = math.floor((width - cardGap * (columns - 1)) / columns)
-    self.gridLayout.CellSize = UDim2.fromOffset(cardWidth, cardHeight)
+    self:_measureCards(cardWidth)
+    self.gridLayout.CellSize = UDim2.fromOffset(cardWidth, self._cardHeight)
     self._poolColumns, self._poolCardWidth = columns, cardWidth
     if self._pooledCards then
         self:_renderCards()
+    end
+end
+
+-- How tall a card is and where its lines go: only as many lines as the items have, and a second one
+-- for the name when some name needs it.
+function ItemPicker:_measureCards(cardWidth: number)
+    local long = (self._longestName or 0) * 7.4 > cardWidth - cardInset * 2
+    local nameHeight = if long then 34 else 18
+    local metaTop = wellHeight + 9 + nameHeight + 2
+    local subtitleTop = metaTop + (if self._hasMeta then 17 else 0)
+    local height = subtitleTop + (if self._hasSubtitle then 16 else 0) + 9
+    if self._cardHeight == height and self._nameHeight == nameHeight then
+        return
+    end
+    self._nameHeight, self._metaTop, self._subtitleTop, self._cardHeight = nameHeight, metaTop, subtitleTop, height
+    for _, card in self._cardPool or self.cards do
+        self:_placeText(card)
+    end
+end
+
+function ItemPicker:_placeText(card)
+    card.name.Size = UDim2.new(1, -cardInset * 2, 0, self._nameHeight)
+    if card.rarity then
+        card.rarity.Position = UDim2.fromOffset(cardInset, self._metaTop)
+    end
+    if card.value then
+        card.value.Position = UDim2.new(1, -cardInset, 0, self._metaTop)
+    end
+    if card.subtitle then
+        card.subtitle.Position = UDim2.fromOffset(cardInset, self._subtitleTop)
     end
 end
 
@@ -22661,32 +22606,49 @@ function ItemPicker:_buildCard(entry, order: number)
         Name = entry.name,
         Text = "",
         AutoButtonColor = false,
+        BorderSizePixel = 0,
         LayoutOrder = order,
-        BackgroundTransparency = 0.96,
         ZIndex = z(2),
         Parent = self.grid,
-    }, { BackgroundColor3 = "ContentColor" })
-    window:Create("UICorner", { CornerRadius = UDim.new(0, 10), Parent = card.frame })
+    }, { BackgroundTransparency = "ElementTransparency" })
+    window:Create("UICorner", { Parent = card.frame }, { CornerRadius = "ElementCornerRadius" })
     card.stroke = window:Create("UIStroke", {
-        Transparency = 0.92,
         ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
         Parent = card.frame,
     })
 
-    -- the picture sits in a darker well that deepens towards its foot
+    -- the picture stands on its rarity's colour, which rises from the foot of the well
     card.well = window:Create("Frame", {
-        Size = UDim2.new(1, -12, 0, wellHeight),
-        Position = UDim2.fromOffset(6, 6),
-        BackgroundColor3 = Color3.new(0, 0, 0),
-        BackgroundTransparency = 0.55,
+        Name = "Well",
+        Size = UDim2.new(1, 0, 0, wellHeight),
+        BackgroundColor3 = entry.color or window.theme.ContentColor,
         BorderSizePixel = 0,
         ZIndex = z(3),
         Parent = card.frame,
     })
-    window:Create("UICorner", { CornerRadius = UDim.new(0, 8), Parent = card.well })
+    window:Create("UICorner", { Parent = card.well }, {
+        TopLeftRadius = "ElementCornerRadius",
+        TopRightRadius = "ElementCornerRadius",
+        BottomLeftRadius = {
+            "ElementCornerRadius",
+            function()
+                return UDim.new()
+            end,
+        },
+        BottomRightRadius = {
+            "ElementCornerRadius",
+            function()
+                return UDim.new()
+            end,
+        },
+    })
     window:Create("UIGradient", {
         Rotation = 90,
-        Transparency = NumberSequence.new(0.6, 0),
+        Transparency = NumberSequence.new({
+            NumberSequenceKeypoint.new(0, 0.97),
+            NumberSequenceKeypoint.new(0.35, 0.94),
+            NumberSequenceKeypoint.new(1, 0.68),
+        }),
         Parent = card.well,
     })
     if entry.image or self._pooledCards then
@@ -22702,13 +22664,11 @@ function ItemPicker:_buildCard(entry, order: number)
         image.assign(card.picture, "Image", entry.image or "")
     end
 
-    local below = 6 + wellHeight + 6
     card.name = window:Create("TextLabel", {
         Text = entry.name,
-        Size = UDim2.new(1, -18, 0, 32),
-        Position = UDim2.fromOffset(9, below),
+        Position = UDim2.fromOffset(cardInset, wellHeight + 9),
         BackgroundTransparency = 1,
-        TextSize = 13,
+        TextSize = 14,
         TextWrapped = true,
         TextTruncate = Enum.TextTruncate.AtEnd,
         TextXAlignment = Enum.TextXAlignment.Left,
@@ -22717,40 +22677,22 @@ function ItemPicker:_buildCard(entry, order: number)
         Parent = card.frame,
     }, { TextColor3 = "ContentColor", FontFace = "TitleFont" })
 
-    local metaTop = below + 34
-    local metaLeft = 9
-    if entry.color or self._pooledCards then
-        card.dot = window:Create("Frame", {
-            Size = UDim2.fromOffset(6, 6),
-            Position = UDim2.fromOffset(9, metaTop + 7),
-            AnchorPoint = Vector2.new(0, 0.5),
-            BackgroundColor3 = entry.color or window.theme.AccentColor,
-            BorderSizePixel = 0,
-            ZIndex = z(3),
-            Parent = card.frame,
-        })
-        window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = card.dot })
-        metaLeft += 11
-    end
     if entry.rarity or self._pooledCards then
         card.rarity = window:Create("TextLabel", {
             Text = tostring(entry.rarity),
-            Size = UDim2.new(1, -(metaLeft + 50), 0, 14),
-            Position = UDim2.fromOffset(metaLeft, metaTop),
+            Size = UDim2.new(1, -(cardInset * 2 + 44), 0, 14),
             BackgroundTransparency = 1,
             TextSize = 12,
             TextXAlignment = Enum.TextXAlignment.Left,
             TextTruncate = Enum.TextTruncate.AtEnd,
-            TextColor3 = entry.color or Color3.new(1, 1, 1),
             ZIndex = z(3),
             Parent = card.frame,
-        }, { FontFace = "TitleFont" })
+        }, { FontFace = "TitleFont" }) -- coloured by _paintCard
     end
     if entry.value then
         card.value = window:Create("TextLabel", {
             Text = entry.value,
-            Size = UDim2.fromOffset(46, 14),
-            Position = UDim2.new(1, -9, 0, metaTop),
+            Size = UDim2.fromOffset(44, 14),
             AnchorPoint = Vector2.new(1, 0),
             BackgroundTransparency = 1,
             TextSize = 12,
@@ -22762,33 +22704,31 @@ function ItemPicker:_buildCard(entry, order: number)
     if entry.subtitle or self._pooledCards then
         card.subtitle = window:Create("TextLabel", {
             Text = tostring(entry.subtitle),
-            Size = UDim2.new(1, -18, 0, 14),
-            Position = UDim2.fromOffset(9, metaTop + 17),
+            Size = UDim2.new(1, -cardInset * 2, 0, 14),
             BackgroundTransparency = 1,
             TextSize = 12,
-            TextTransparency = 0.5,
             TextXAlignment = Enum.TextXAlignment.Left,
             TextTruncate = Enum.TextTruncate.AtEnd,
             ZIndex = z(3),
             Parent = card.frame,
-        }, { TextColor3 = "ContentColor", FontFace = "Font" })
+        }, { TextColor3 = "ContentColor", TextTransparency = "SecondaryTextTransparency", FontFace = "Font" })
     end
+    self:_placeText(card)
 
     -- the tick, over the well's corner
     card.badge = window:Create("Frame", {
         Size = UDim2.fromOffset(badgeSize, badgeSize),
         -- anchored on its middle so the pop grows it about its own centre
-        Position = UDim2.new(1, -(10 + badgeSize / 2), 0, 10 + badgeSize / 2),
+        Position = UDim2.new(1, -(8 + badgeSize / 2), 0, 8 + badgeSize / 2),
         AnchorPoint = Vector2.new(0.5, 0.5),
         BorderSizePixel = 0,
         BackgroundTransparency = 1,
         ZIndex = z(5),
         Parent = card.frame,
     }, { BackgroundColor3 = "AccentColor" })
-    window:Create("UICorner", { CornerRadius = UDim.new(0, 6), Parent = card.badge })
+    window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = card.badge })
     card.check = window:Create("ImageLabel", {
-        Size = UDim2.fromScale(0.72, 0.72),
-        ImageColor3 = Color3.new(1, 1, 1),
+        Size = UDim2.fromScale(0.65, 0.65),
         Position = UDim2.fromScale(0.5, 0.5),
         AnchorPoint = Vector2.new(0.5, 0.5),
         BackgroundTransparency = 1,
@@ -22828,16 +22768,27 @@ function ItemPicker:_paintCard(card, animate)
     end
     local theme = self.window.theme
     local picked = self.selected[card.entry.id] == true
+    local base = colors.flatten(theme.ElementGradient)
     local goals = {
-        frame = { BackgroundTransparency = if picked then 0.9 elseif card.hovered then 0.93 else 0.96 },
-        stroke = {
-            Color = if picked then theme.AccentStroke or theme.AccentColor else theme.ContentColor,
-            Transparency = if picked then 0.2 elseif card.hovered then 0.8 else 0.92,
+        frame = {
+            BackgroundColor3 = if picked
+                then base:Lerp(theme.AccentColor, 0.14)
+                elseif card.hovered then base:Lerp(theme.ContentColor, 0.06)
+                else base,
         },
-        name = { TextTransparency = if picked or card.hovered then 0 else 0.2 },
+        stroke = {
+            Color = if picked then theme.AccentStroke else theme.ElementStroke,
+            Transparency = if picked then 0 else theme.ElementStrokeTransparency,
+            Thickness = if picked then 2 else 1,
+        },
         badge = { BackgroundTransparency = if picked then 0 else 1 },
         check = { ImageTransparency = if picked then 0 else 1 },
     }
+    card.check.ImageColor3 = colors.markOn(theme.AccentColor)
+    card.well.BackgroundColor3 = card.entry.color or theme.ContentColor
+    if card.rarity then
+        card.rarity.TextColor3 = colors.readableText(card.entry.color or theme.ContentColor, base)
+    end
     if card.picture then
         -- the picture comes forward a little under the pointer
         local size = if card.hovered then thumbSize + 6 else thumbSize
@@ -22878,6 +22829,13 @@ function ItemPicker:_rebuildCards()
         self.window:DestroySubtree(card.frame)
     end
     self.cards, self._cardPool = {}, nil
+    self._longestName, self._hasMeta, self._hasSubtitle = 0, false, false
+    for _, entry in self.entries do
+        self._longestName = math.max(self._longestName, utf8.len(entry.name) or #entry.name)
+        self._hasMeta = self._hasMeta or entry.rarity ~= nil or entry.value ~= nil
+        self._hasSubtitle = self._hasSubtitle or entry.subtitle ~= nil
+    end
+    self:_measureCards(self._poolCardWidth or minCardWidth)
     self._pooledCards = #self.entries >= 100
     if not self._gridStorage then
         self._gridStorage = self.window:Create("Folder", { Parent = self.page })
@@ -22902,6 +22860,7 @@ function ItemPicker:_renderCards()
     self._renderingCards = true
     local entries = self._filteredEntries or {}
     local columns, width = self._poolColumns or 3, self._poolCardWidth or minCardWidth
+    local cardHeight = self._cardHeight
     local view = self.grid.AbsoluteWindowSize.Y
     if view <= 0 then
         view = 500
@@ -22932,11 +22891,7 @@ function ItemPicker:_renderCards()
             card.name.Text = entry.name
             image.assign(card.picture, "Image", entry.image or "")
             card.picture.Visible = entry.image ~= nil
-            card.dot.Visible = entry.color ~= nil
-            card.dot.BackgroundColor3 = entry.color or self.window.theme.AccentColor
             card.rarity.Text = tostring(entry.rarity or "")
-            card.rarity.TextColor3 = entry.color or self.window.theme.ContentColor
-            card.rarity.Position = UDim2.fromOffset(if entry.color then 20 else 9, 6 + wellHeight + 6 + 34)
             card.rarity.Visible = entry.rarity ~= nil
             card.subtitle.Text = tostring(entry.subtitle or "")
             card.subtitle.Visible = entry.subtitle ~= nil
@@ -22994,28 +22949,10 @@ function ItemPicker:_syncCount()
         return
     end
     local picked = #self.value
-    -- the pill takes the accent's colour once anything is picked
+    -- in the accent once anything is picked
     local theme = self.window.theme
-    local lit = picked > 0
-    local info = TweenInfo.new(0.2, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
-    variables.tweenService
-        :Create(self.countPill, info, {
-            BackgroundColor3 = if lit then theme.AccentStroke else theme.ContentColor,
-            BackgroundTransparency = if lit then 0.86 else 0.94,
-        })
-        :Play()
-    variables.tweenService
-        :Create(self.countStroke, info, {
-            Color = if lit then theme.AccentStroke else theme.ContentColor,
-            Transparency = if lit then 0.55 else 0.9,
-        })
-        :Play()
-    variables.tweenService
-        :Create(self.countLabel, info, {
-            TextColor3 = if lit then theme.AccentStroke else theme.ContentColor,
-            TextTransparency = if lit then 0 else 0.4,
-        })
-        :Play()
+    self.countLabel.TextColor3 = if picked > 0 then theme.AccentStroke else theme.ContentColor
+    self.countLabel.TextTransparency = if picked > 0 then 0 else theme.SecondaryTextTransparency
     self.countLabel.Text = if picked > 0
         then picked .. " " .. locale.resolve("selected")
         else #self.entries .. " " .. locale.resolve("items")
@@ -23040,7 +22977,26 @@ function ItemPicker:_syncValue()
     end
     self.value = ids
     self.summary.Text = self:_summaryText()
+    self:_syncPreviews()
     self:_syncCount()
+end
+
+-- The first few picks that have a picture, in the list's own order.
+function ItemPicker:_syncPreviews()
+    local index = 0
+    for _, entry in self.entries do
+        if index >= maxPreviews then
+            break
+        end
+        if entry.image and self.selected[entry.id] then
+            index += 1
+            image.assign(self.previews[index], "Image", entry.image)
+            self.previews[index].Visible = true
+        end
+    end
+    for rest = index + 1, maxPreviews do
+        self.previews[rest].Visible = false
+    end
 end
 
 function ItemPicker:_changed(skipCallback: boolean?)
@@ -23124,7 +23080,7 @@ function ItemPicker:Refresh(items, skipCallback)
         end
     end
     local anchor = if self.grid
-        then functions.captureScrollAnchor(oldFiltered, self.grid, cardHeight + cardGap, self._poolColumns or 3)
+        then functions.captureScrollAnchor(oldFiltered, self.grid, self._cardHeight + cardGap, self._poolColumns or 3)
         else nil
     self.entries = {}
     for _, entry in (items or {}) do
@@ -23141,7 +23097,7 @@ function ItemPicker:Refresh(items, skipCallback)
                 table.insert(filtered, entry)
             end
         end
-        functions.restoreScrollAnchor(anchor, filtered, self.grid, cardHeight + cardGap, self._poolColumns or 3)
+        functions.restoreScrollAnchor(anchor, filtered, self.grid, self._cardHeight + cardGap, self._poolColumns or 3)
         if self._pooledCards then
             self:_renderCards()
         end
@@ -23159,6 +23115,14 @@ function ItemPicker:Open()
         return
     end
     local window = self.window
+    -- on a section pulled out of the window: the items open on the window's own page
+    if window:_isFloating(self) then
+        if window.hidden then
+            window:Show()
+        elseif window.minimised then
+            window:ToggleMinimise()
+        end
+    end
     -- one at a time: another picker already open closes first
     if window._openItemPicker and window._openItemPicker ~= self then
         window._openItemPicker:Close()
@@ -23184,7 +23148,7 @@ function ItemPicker:Open()
 
     local ground = self.page.BackgroundTransparency
     self.page.Visible = true
-    if window:_interactive() then
+    if window:_interactive(self) then
         self.page.BackgroundTransparency = 1
         self.body.Position = UDim2.fromOffset(0, 10)
         variables.tweenService:Create(self.page, openInfo, { BackgroundTransparency = ground }):Play()
@@ -23229,11 +23193,19 @@ function ItemPicker:_setShown(shown, animate)
         window:_hideCommon(self, animate)
         self:Close()
     end
-    window:_reveal(self.summary, { TextTransparency = if shown then 0.45 else 1 }, animate)
-    window:_reveal(self.summaryIcon, { ImageTransparency = if shown then 0.45 else 1 }, animate)
+    local secondary = window.theme.SecondaryTextTransparency
+    window:_reveal(self.summary, { TextTransparency = if shown then secondary else 1 }, animate)
+    window:_reveal(self.summaryIcon, { ImageTransparency = if shown then 0.55 else 1 }, animate)
+    for _, slot in self.previews do
+        window:_reveal(slot, {
+            ImageTransparency = if shown then 0 else 1,
+            BackgroundTransparency = if shown then 0.92 else 1,
+        }, animate)
+    end
 end
 
 function ItemPicker:_refreshTheme()
+    self:_syncCount()
     for _, card in self.cards do
         self:_paintCard(card, false)
     end
@@ -23431,7 +23403,7 @@ function Keybind.new(tab, properties)
     -- Right: the key box. A faint white pill pinned right that hugs the key name.
     self.box = self.window:Create("TextButton", {
         AnchorPoint = Vector2.new(1, 0.5),
-        Position = UDim2.new(1, -7, 0, elementHeight / 2),
+        Position = UDim2.new(1, -constants.elementInset, 0, elementHeight / 2),
         Size = UDim2.fromOffset(40, 30),
         AutoButtonColor = false,
         Text = "",
@@ -23443,9 +23415,8 @@ function Keybind.new(tab, properties)
     }, { BackgroundColor3 = "FieldBackground" })
 
     self.window:Create("UICorner", {
-        CornerRadius = UDim.new(1, 0),
         Parent = self.box,
-    })
+    }, { CornerRadius = "FieldCornerRadius" })
 
     self.boxStroke = self.window:Create("UIStroke", {
         Transparency = 1, -- In = 0.85
@@ -23453,16 +23424,16 @@ function Keybind.new(tab, properties)
         Parent = self.box,
     }, { Color = "SurfaceStroke" })
 
-    -- soft white glow behind the box: 0.9 idle, 0.7 while recording
+    -- glow behind the box: none at rest, 0.7 while recording
     self.glow = self.window:CreateGlow(self.box, "FieldGlow", 20, 1)
-    self._glowIdle = 0.9 -- glow Transparency at rest (used by the set-result flash)
+    self._glowIdle = 1 -- glow Transparency at rest (used by the set-result flash)
 
     self.keyLabel = self.window:Create("TextLabel", {
         Text = keyName(self.value),
         Size = UDim2.fromScale(1, 1),
         BackgroundTransparency = 1,
         BorderSizePixel = 0,
-        TextSize = 15,
+        TextSize = 14,
         TextXAlignment = Enum.TextXAlignment.Center,
         ZIndex = 2,
 
@@ -23557,15 +23528,15 @@ end
 
 -- width the box needs to hug the current label, floored so a single key still reads as a pill
 function Keybind:_sizeBox(animate)
-    local width = math.clamp(functions.textWidth(self.window.theme.Font, 15, self.keyLabel.Text) + 28, 40, 200)
+    local width = math.clamp(functions.textWidth(self.window.theme.Font, 14, self.keyLabel.Text) + 28, 40, 200)
     if animate then
         variables.tweenService:Create(self.box, resizeInfo, { Size = UDim2.fromOffset(width, 30) }):Play()
     else
         self.box.Size = UDim2.fromOffset(width, 30)
     end
     -- the field hugs its text, so the title's room follows the field's TARGET width, not a frame of
-    -- the tween: 7px margin, the field, and a gap
-    self.window:_fitRowTitle(self, 7 + width + 10)
+    -- the tween: the margin, the field, and a gap
+    self.window:_fitRowTitle(self, constants.elementInset + width + 10)
 end
 
 -- deepen the glow, light the label fully and prompt for a key
@@ -23636,7 +23607,7 @@ function Keybind:_stopRecording()
     end
     self.keyLabel.Text = keyName(self.value)
     self:_sizeBox(true)
-    variables.tweenService:Create(self.glow, recordInfo, { Transparency = 0.9 }):Play()
+    variables.tweenService:Create(self.glow, recordInfo, { Transparency = 1 }):Play()
     variables.tweenService
         :Create(self.keyLabel, recordInfo, { TextTransparency = self.window.theme.FieldTextTransparency })
         :Play()
@@ -23859,7 +23830,7 @@ function Keybind:_setShown(shown, animate)
         w:_reveal(self.box, { BackgroundTransparency = w.theme.FieldTransparency }, animate)
         w:_reveal(self.boxStroke, { Transparency = 0.85 }, animate)
         w:_reveal(self.keyLabel, { TextTransparency = w.theme.FieldTextTransparency }, animate)
-        w:_reveal(self.glow, { Transparency = 0.9 }, animate)
+        w:_reveal(self.glow, { Transparency = self._glowIdle }, animate)
     else
         w:_hideCommon(self, animate)
         w:_reveal(self.box, { BackgroundTransparency = 1 }, animate)
@@ -23926,6 +23897,7 @@ local functions = require(utility.functions)
 local image = require(utility.image)
 local locale = require(utility.locale)
 local log = require(utility.log)
+local colors = require(utility.colors)
 local hapticEngine = require(utility.HapticEngine)
 local soundEngine = require(utility.sound)
 
@@ -23947,8 +23919,8 @@ local stateInfo = TweenInfo.new(0.2, Enum.EasingStyle.Quint, Enum.EasingDirectio
 local pulseInfo = TweenInfo.new(0.6, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut)
 
 -- the row's switch: a smaller copy of the window's own (track, a pill knob that slides)
-local trackWidth, trackHeight = 30, 16
-local knobWidth, knobHeight = 14, 10
+local trackWidth, trackHeight = 28, 16
+local knobWidth, knobHeight = 10, 10
 local knobOff = UDim2.new(0, 3, 0.5, 0)
 local knobOn = UDim2.new(0, trackWidth - knobWidth - 3, 0.5, 0)
 
@@ -24724,7 +24696,7 @@ function Row:_build()
         Parent = self.frame,
     }, { TextColor3 = "ContentColor", FontFace = "Font" })
 
-    -- the state: a small switch like the window's own, accent knob on the right when on
+    -- the state: a small switch like the window's own; its colours come from _refreshState
     self.track = window:Create("Frame", {
         Name = "Switch",
         Size = UDim2.fromOffset(trackWidth, trackHeight),
@@ -24733,13 +24705,8 @@ function Row:_build()
         BorderSizePixel = 0,
         ZIndex = 23,
         Parent = self.frame,
-    }, { BackgroundColor3 = "ToggleTrack", BackgroundTransparency = "ToggleTrackTransparency" })
+    })
     window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = self.track })
-    window:Create("UIStroke", {
-        Transparency = 0.85,
-        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
-        Parent = self.track,
-    }, { Color = "SurfaceStroke" })
     self.knob = window:Create("Frame", {
         Size = UDim2.fromOffset(knobWidth, knobHeight),
         AnchorPoint = Vector2.new(0, 0.5),
@@ -24749,8 +24716,6 @@ function Row:_build()
         Parent = self.track,
     })
     window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = self.knob })
-    self.knobStroke = window:Create("UIStroke", { Transparency = 0.7, Parent = self.knob })
-    self.knobGlow = window:CreateGlow(self.knob, "AccentColor", 10, 1)
 
     -- the key chip: a keycap that hugs the key name; a click records through the Keybind
     self.chip = window:Create("TextButton", {
@@ -24927,16 +24892,13 @@ function Row:_refreshState(animate)
             end
         end
     end
+    local track, trackTransparency, knob, knobTransparency = colors.switchLook(theme, on)
+    to(self.track, { BackgroundColor3 = track, BackgroundTransparency = trackTransparency })
     to(self.knob, {
         Position = if on then knobOn else knobOff,
-        BackgroundColor3 = if on then theme.AccentColor else theme.ToggleKnobOff,
-        BackgroundTransparency = if on then 0 else theme.ToggleKnobOffTransparency,
+        BackgroundColor3 = knob,
+        BackgroundTransparency = knobTransparency,
     })
-    to(self.knobStroke, {
-        Color = if on then theme.AccentStroke else Color3.fromRGB(255, 255, 255),
-        Transparency = if on then 0 else 0.7,
-    })
-    to(self.knobGlow, { Transparency = if on then theme.AccentGlow else 1 })
     to(self.nameLabel, { TextTransparency = if on then 0 else 0.3 })
     if self.iconLabel then
         to(self.iconLabel, {
@@ -25081,6 +25043,7 @@ Label.__type = "Label"
 
 local moveable = require(script.Parent.Parent.utility.moveable)
 local locale = require(script.Parent.Parent.utility.locale)
+local constants = require(script.Parent.Parent.utility.constants)
 
 local iconSize = 16
 local iconGap = 8
@@ -25105,16 +25068,15 @@ function Label.new(tab, properties)
         Parent = self.tab.tabPage,
     })
 
-    -- a host can ask for its labels to start further in (a Panel page does, so a label's text starts
-    -- on the same line as the row titles beside it rather than on the card edge)
-    local hostInset = tonumber(self.tab.labelInset) or 0
-    local titleInset = hostInset + (if self.icon then iconSize + iconGap else 0)
+    -- a label's text starts on the same line as the row titles and section names around it, not on
+    -- the card edge
+    local titleInset = constants.elementInset + (if self.icon then iconSize + iconGap else 0)
 
     if self.icon then
         self.iconLabel = self.window:Create("ImageLabel", {
             Image = self.icon,
             Size = UDim2.fromOffset(iconSize, iconSize),
-            Position = UDim2.fromOffset(hostInset, 1), -- nudged down a hair to sit on the first line's baseline
+            Position = UDim2.fromOffset(constants.elementInset, 1), -- nudged down a hair to sit on the first line's baseline
             BorderSizePixel = 0,
             BackgroundTransparency = 1,
 
@@ -25129,11 +25091,11 @@ function Label.new(tab, properties)
         Text = locale.t(text),
 
         Position = UDim2.fromOffset(titleInset, 0),
-        Size = UDim2.new(1, -titleInset, 0, 0),
+        Size = UDim2.new(1, -(titleInset + constants.elementInset), 0, 0),
         AutomaticSize = Enum.AutomaticSize.Y,
         BorderSizePixel = 0,
         BackgroundTransparency = 1,
-        TextSize = 15,
+        TextSize = 14,
         TextXAlignment = Enum.TextXAlignment.Left,
         TextYAlignment = Enum.TextYAlignment.Top,
         TextWrapped = true,
@@ -25207,7 +25169,7 @@ local constants = require(utility.constants)
 local hapticEngine = require(utility.HapticEngine)
 local soundEngine = require(utility.sound)
 
-local sidePadding = 15
+local sidePadding = constants.elementInset
 local headerTop = 15
 local headerHeight = 16
 local headerGap = 12
@@ -25551,7 +25513,7 @@ function ListPicker:_buildRow(entry, order)
         Position = UDim2.new(0, left, 0, 0),
         BackgroundTransparency = 1,
         BorderSizePixel = 0,
-        TextSize = 15,
+        TextSize = 14,
         TextXAlignment = Enum.TextXAlignment.Left,
         TextTruncate = Enum.TextTruncate.AtEnd,
 
@@ -25762,7 +25724,7 @@ function ListPicker:_rebuildRows()
     -- rows built after the window is already open have to be revealed here, or they stay fully
     -- transparent. Not on the construction pass: the container reveals the whole element itself
     -- once it has registered it, and doing it here too would race that.
-    if self._built and not self.window.hidden then
+    if self._built and not self.window:_asleep(self) then
         self:_setShown(true, true)
     end
     self._built = true
@@ -26172,7 +26134,7 @@ end
 function ListPicker:_minWidth()
     local widest = if self.showHeader then functions.textWidth(self.window.theme.Font, 12, self.name) else 0
     for _, entry in self.entries do
-        widest = math.max(widest, functions.textWidth(self.window.theme.Font, 15, entry.name))
+        widest = math.max(widest, functions.textWidth(self.window.theme.Font, 14, entry.name))
     end
     local chrome = sidePadding * 2 + rowInset * 2
     for _, entry in self.entries do
@@ -26196,6 +26158,658 @@ function ListPicker:Remove()
 end
 
 return ListPicker
+]=====]
+
+sources["components/loading"] = [=====[
+--!nonstrict
+
+-- Copyright (c) 2026 Corridon Capital
+-- This Source Code Form is subject to the terms of the Mozilla Public
+-- License, v. 2.0. If a copy of the MPL was not distributed with this
+-- file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+-- The loading animation (WindowProps.loading), played once on the first Show(). The game goes dim, the
+-- hub's mark lands with its name under it, and the progress is a sound wave: the same bars as the
+-- minimised pill, filling with the accent as they are played. Every hub gets its own wave, drawn from
+-- its name. At the end the wave falls into a line, the line opens into the window, and the mark flies
+-- to its place in it.
+--
+-- It all happens on a ScreenGui of its own. Every size the window takes makes Roblox lay out every
+-- page in it again, so while this plays the window waits at its full size past the edge of the screen -
+-- laid out once, its restored controls drawn there - and takes the opened panel's place at the end.
+local loading = {}
+
+local utility = script.Parent.Parent.utility
+local variables = require(utility.variables)
+local constants = require(utility.constants)
+local functions = require(utility.functions)
+local locale = require(utility.locale)
+local richtext = require(utility.richtext)
+
+local markSize = 104
+local nameHeight = 54
+local barCount = 61
+local barWidth = 4
+local barStep = 8
+local waveHeight = 68
+local waveWidth = barCount * barStep - (barStep - barWidth)
+local lineHeight = 22
+-- where each part sits, from the middle of the window
+local markY = -118
+local nameY = -22
+local waveY = 56
+local lineY = 114
+local groupSize = Vector2.new(waveWidth, 340) -- what all of it takes; smaller windows get it smaller
+
+local lead = 0.4 -- what comes in before the wave starts to play
+local rippleTime = 0.42
+
+local veilInfo = TweenInfo.new(0.45, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+local landInfo = TweenInfo.new(0.6, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
+local riseInfo = TweenInfo.new(0.55, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+local fadeInfo = TweenInfo.new(0.3, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+local pulseInfo = TweenInfo.new(0.9, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+local swapOutInfo = TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+local swapInInfo = TweenInfo.new(0.28, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+local leaveInfo = TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+local lineInfo = TweenInfo.new(0.34, Enum.EasingStyle.Quint, Enum.EasingDirection.InOut)
+local openInfo = TweenInfo.new(0.7, Enum.EasingStyle.Quart, Enum.EasingDirection.InOut)
+local handOverInfo = TweenInfo.new(0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+
+local defaultSteps = { "Loading your settings", "Building the interface", "Almost there" }
+
+local function tween(instance, info, goal)
+    local made = variables.tweenService:Create(instance, info, goal)
+    made:Play()
+    return made
+end
+
+local function solid(color): Color3
+    return if typeof(color) == "ColorSequence" then color.Keypoints[1].Value else color
+end
+
+-- What the hub wrote, as one shape. `loading = true` is the animation with nothing changed. A hub
+-- that only wrote tips sees them where the steps would be.
+function loading.read(properties)
+    local config = if properties.loading ~= nil then properties.loading else properties.Loading
+    if not config then
+        return nil
+    end
+    config = if type(config) == "table" then config else {}
+    local tips = config.tips or config.Tips or {}
+    local steps = if config.steps ~= nil then config.steps else config.Steps
+    if steps == nil then
+        steps = if #tips > 0 then {} else defaultSteps
+    end
+    return {
+        enabled = config.enabled ~= false and config.Enabled ~= false,
+        icon = config.icon or config.Icon,
+        title = config.title or config.Title,
+        tips = tips,
+        steps = if type(steps) == "table" then steps else {},
+        tipHoldTime = config.tipHoldTime or config.TipHoldTime or 0.9,
+        duration = config.duration or config.Duration or 1.8,
+    }
+end
+
+-- How long it stays up: long enough for every tip, never less than `duration`.
+function loading.length(config): number
+    return math.max(config.duration, #config.tips * config.tipHoldTime)
+end
+
+-- How much of the wave has been played at a point in time. It leaves quickly and slows into the end,
+-- so the wait reads as work being finished off rather than as a clock.
+function loading.progress(elapsed: number, length: number): number
+    if length <= 0 then
+        return 1
+    end
+    local at = math.clamp(elapsed / length, 0, 1)
+    return at + (math.sin(at * math.pi) * 0.12)
+end
+
+-- Which step is being worked on: 1 to `count`, and count + 1 once all of them are done.
+function loading.stepAt(progress: number, count: number): number
+    return math.min(math.floor(progress * count + 1e-6) + 1, count + 1)
+end
+
+-- The resting shape of a hub's wave, 0 to 1 for each bar: loud and quiet passages that follow from its
+-- name, thinning out at both ends.
+function loading.wave(name: string, count: number): { number }
+    local seed = 7
+    for index = 1, #name do
+        seed = (seed * 31 + string.byte(name, index)) % 100003
+    end
+    local slow, quick = 0.35 + (seed % 17) / 60, 1.7 + (seed % 23) / 25
+    local shape = table.create(count)
+    for index = 1, count do
+        local at = (index - 0.5) / count
+        local body = 0.62 + 0.26 * math.sin(index * slow + seed) + 0.24 * math.sin(index * quick + seed * 1.7)
+        shape[index] = math.clamp(body, 0.16, 1) * (0.3 + 0.7 * math.sin(at * math.pi) ^ 0.7)
+    end
+    return shape
+end
+
+-- How tall a bar stands right now, 0 to 1. Bars still to come are low, the ones being played jump,
+-- and the ones behind keep moving a little.
+function loading.level(shape: { number }, index: number, played: number, now: number): number
+    local behind = played * #shape - index
+    local rest = shape[index]
+    if behind < -1 then
+        return rest * 0.3
+    end
+    local near = math.exp(-((math.max(behind, 0) / 5) ^ 2))
+    local sway = 0.5 + 0.5 * math.sin(now * 8.5 + index * 1.9)
+    return math.clamp(rest * (0.62 + 0.2 * sway) + near * (0.25 + 0.3 * sway), 0, 1)
+end
+
+-- The name as parts that rise one after another. Only plain letters can be split: accents, joined
+-- scripts and emoji are more than one byte, and a long name would be a parade.
+function loading.letters(name: string): { string }
+    if #name == 0 or #name > 22 or string.find(name, "[^\32-\126]") then
+        return { name }
+    end
+    return string.split(name, "")
+end
+
+-- The window's own mark, when it can be seen and is the same picture: where the flight ends.
+local function markInWindow(window, config)
+    local own = if window.railStyle then window.railLogo else window.topbarIcon
+    if not own or not own.Visible or own.AbsoluteSize.X <= 0 or (config.icon and config.icon ~= window.icon) then
+        return nil
+    end
+    return own
+end
+
+local function buildMark(window, config, stage, home)
+    local icon = config.icon or window.icon or window.showIcon
+    local glyph = type(icon) == "string" and string.find(icon, "^lucide:") ~= nil
+    -- coloured and cut like the one it becomes (_applyRail)
+    local own = window.railStyle and window.railLogo ~= nil
+    local bindings = if own
+            and not window.logoTint
+            and not glyph -- a white glyph is lost on a light theme
+        then nil
+        else { ImageColor3 = if own and window.logoTint then "AccentStroke" else "TitlingColor" }
+    local size = (if glyph then markSize * 0.8 else markSize) * stage.fit
+    local mark = window:Create("ImageLabel", {
+        Name = "Mark",
+        Image = icon,
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = home + UDim2.fromOffset(0, markY * stage.fit),
+        Size = UDim2.fromOffset(size * 0.45, size * 0.45),
+        ImageTransparency = 0.98, -- Roblox does not fetch a picture nobody could see
+        ImageColor3 = if bindings then nil else Color3.new(1, 1, 1),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        ZIndex = 6,
+        Parent = stage.gui,
+    }, bindings)
+    if not glyph and own and window.logoRounded then
+        window:Create("UICorner", { CornerRadius = UDim.new(0.26, 0), Parent = mark })
+    end
+    stage.mark = mark
+    stage.markSize = UDim2.fromOffset(size, size)
+    stage.beat = window:Create("UIScale", { Parent = mark })
+end
+
+local function buildName(window, config, stage, group)
+    local name = richtext.strip(tostring(locale.resolve(config.title or window.name or "")))
+    local letters = loading.letters(name)
+    local textSize = math.clamp(math.floor(groupSize.X / math.max(#name * 0.58, 1)), 22, 44)
+    local row = window:Create("Frame", {
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.new(0.5, 0, 0.5, nameY),
+        Size = UDim2.new(1, 0, 0, nameHeight),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        Parent = group,
+    })
+    window:Create("UIListLayout", {
+        FillDirection = Enum.FillDirection.Horizontal,
+        HorizontalAlignment = Enum.HorizontalAlignment.Center,
+        SortOrder = Enum.SortOrder.LayoutOrder,
+        Parent = row,
+    })
+    stage.letters = {}
+    for index, letter in letters do
+        local space = letter == " "
+        -- each letter comes up from behind the edge of its own cell
+        local cell = window:Create("Frame", {
+            Size = UDim2.fromOffset(if space then math.floor(textSize * 0.27) else 0, nameHeight),
+            AutomaticSize = if space then Enum.AutomaticSize.None else Enum.AutomaticSize.X,
+            BackgroundTransparency = 1,
+            BorderSizePixel = 0,
+            ClipsDescendants = true,
+            LayoutOrder = index,
+            Parent = row,
+        })
+        if not space then
+            table.insert(
+                stage.letters,
+                window:Create("TextLabel", {
+                    Name = "Letter",
+                    Text = letter,
+                    Position = UDim2.fromOffset(0, nameHeight),
+                    Size = UDim2.fromOffset(0, nameHeight),
+                    AutomaticSize = Enum.AutomaticSize.X,
+                    TextSize = textSize,
+                    BackgroundTransparency = 1,
+                    BorderSizePixel = 0,
+                    ZIndex = 4,
+                    Parent = cell,
+                }, { TextColor3 = "TitlingColor", FontFace = "TitleFont" })
+            )
+        end
+    end
+    return name
+end
+
+local function buildWave(window, stage, group, name: string)
+    local area = window:Create("Frame", {
+        Name = "Wave",
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.new(0.5, 0, 0.5, waveY),
+        Size = UDim2.fromOffset(waveWidth, waveHeight),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        Parent = group,
+    })
+    stage.shape = loading.wave(name, barCount)
+    stage.bars = {}
+    for index = 1, barCount do
+        local bar = window:Create("Frame", {
+            AnchorPoint = Vector2.new(0, 0.5),
+            Position = UDim2.new(0, (index - 1) * barStep, 0.5, 0),
+            Size = UDim2.fromOffset(barWidth, 0),
+            BackgroundTransparency = 0.8,
+            BorderSizePixel = 0,
+            ZIndex = 4,
+            Parent = area,
+        }, { BackgroundColor3 = "ContentColor" })
+        window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = bar })
+        stage.bars[index] = { frame = bar, height = 0, state = "ahead" }
+    end
+end
+
+local function buildLines(window, config, stage, group)
+    local lines = if #config.steps > 0 then config.steps else config.tips
+    stage.lines = lines
+    local function label(name: string, properties, shown: number)
+        properties.Name = name
+        properties.BackgroundTransparency = 1
+        properties.BorderSizePixel = 0
+        properties.TextSize = 17
+        properties.TextTransparency = 1
+        properties.TextTruncate = Enum.TextTruncate.AtEnd
+        properties.ZIndex = 4
+        local made = window:Create("TextLabel", properties, { TextColor3 = "ContentColor", FontFace = "Font" })
+        table.insert(stage.texts, { label = made, shown = shown })
+        return made
+    end
+    local row = window:Create("Frame", {
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.new(0.5, 0, 0.5, lineY),
+        Size = UDim2.fromOffset(waveWidth, lineHeight),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        ClipsDescendants = true,
+        Parent = group,
+    })
+    -- like a player: what is on at one end, how far along at the other
+    stage.status = label("Status", {
+        Text = if lines[1] ~= nil then locale.resolve(tostring(lines[1])) else "",
+        Size = UDim2.new(1, -64, 1, 0),
+        TextXAlignment = Enum.TextXAlignment.Left,
+        Parent = row,
+    }, 0.2)
+    stage.percent = label("Percent", {
+        Text = "0%",
+        AnchorPoint = Vector2.new(1, 0),
+        Position = UDim2.fromScale(1, 0),
+        Size = UDim2.new(0, 60, 1, 0),
+        TextXAlignment = Enum.TextXAlignment.Right,
+        Parent = row,
+    }, 0.45)
+    if #config.steps > 0 and #config.tips > 0 then
+        stage.tip = label("Tip", {
+            Text = locale.resolve(tostring(config.tips[1])),
+            AnchorPoint = Vector2.new(0.5, 0.5),
+            Position = UDim2.new(0.5, 0, 0.5, lineY + 36),
+            Size = UDim2.new(1, 0, 0, lineHeight),
+            Parent = group,
+        }, 0.5)
+    end
+end
+
+-- The panel the wave turns into: a bright line first, then the window's own fill, edge and shadow.
+local function buildPanel(window, stage, home)
+    local panel = window:Create("Frame", {
+        Name = "Panel",
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = home + UDim2.fromOffset(0, waveY * stage.fit),
+        Size = UDim2.fromOffset(waveWidth * stage.fit, 2),
+        BackgroundColor3 = Color3.new(1, 1, 1),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        Visible = false,
+        ZIndex = 5,
+        Parent = stage.gui,
+    })
+    window:Create("UICorner", { Parent = panel }, { CornerRadius = "CornerRoundness" })
+    window:Create("UIGradient", {
+        Rotation = 270,
+        Offset = Vector2.new(0, -0.1),
+        Parent = panel,
+    }, { Color = { "WindowColor", functions.toColorSequence } })
+    stage.panel = panel
+    stage.stroke = window:Create("UIStroke", {
+        Transparency = 1,
+        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+        Parent = panel,
+    }, { Color = "SurfaceStroke" })
+    stage.shadow = window:CreateGlow(panel, "ShadowColor", window._shadowBlur or 20, 1)
+    -- one line while it is closed, its two edges as it opens
+    stage.edges = {}
+    for edge = 0, 1 do
+        local line = window:Create("Frame", {
+            Name = "Edge",
+            AnchorPoint = Vector2.new(0.5, edge),
+            Position = UDim2.fromScale(0.5, edge),
+            Size = UDim2.new(1, 0, 0, 2),
+            BorderSizePixel = 0,
+            ZIndex = 5,
+            Parent = panel,
+        }, { BackgroundColor3 = "AccentColor" })
+        window:Create("UIGradient", {
+            Transparency = NumberSequence.new({
+                NumberSequenceKeypoint.new(0, 1),
+                NumberSequenceKeypoint.new(0.12, 0),
+                NumberSequenceKeypoint.new(0.88, 0),
+                NumberSequenceKeypoint.new(1, 1),
+            }),
+            Parent = line,
+        })
+        stage.edges[edge + 1] = line
+    end
+end
+
+local function build(window, config)
+    local home = window.main.Position
+    local stage: any = { texts = {} }
+    stage.fit = math.min(1, (window.size.X.Offset - 32) / groupSize.X, (window.size.Y.Offset - 24) / groupSize.Y)
+    stage.gui = window:_popoutGui(constants.displayOrder.loading)
+
+    -- the game stays in sight above and below, and goes dark behind the words
+    stage.veil = window:Create("Frame", {
+        Name = "Loading",
+        Size = UDim2.fromScale(1, 1),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        Parent = stage.gui,
+    }, { BackgroundColor3 = { "WindowColor", solid } })
+    window:Create("UIGradient", {
+        Rotation = 90,
+        Transparency = NumberSequence.new({
+            NumberSequenceKeypoint.new(0, 0.5),
+            NumberSequenceKeypoint.new(0.28, 0.1),
+            NumberSequenceKeypoint.new(0.72, 0.1),
+            NumberSequenceKeypoint.new(1, 0.5),
+        }),
+        Parent = stage.veil,
+    })
+
+    local group = window:Create("Frame", {
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = home,
+        Size = UDim2.fromOffset(groupSize.X, groupSize.Y),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        Parent = stage.gui,
+    })
+    window:Create("UIScale", { Scale = stage.fit, Parent = group })
+    buildMark(window, config, stage, home)
+    buildWave(window, stage, group, buildName(window, config, stage, group))
+    buildLines(window, config, stage, group)
+    buildPanel(window, stage, home)
+    return stage
+end
+
+-- A thin ring that leaves the mark and is gone: once as it lands, once when everything is ready.
+local function pulse(window, stage)
+    local ring = window:Create("Frame", {
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = stage.mark.Position,
+        Size = UDim2.fromOffset(markSize * 0.8 * stage.fit, markSize * 0.8 * stage.fit),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        ZIndex = 3,
+        Parent = stage.gui,
+    })
+    window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = ring })
+    local stroke = window:Create(
+        "UIStroke",
+        { Thickness = 2, Transparency = 0.25, Parent = ring },
+        { Color = "AccentColor" }
+    )
+    tween(ring, pulseInfo, { Size = UDim2.fromOffset(markSize * 2.4 * stage.fit, markSize * 2.4 * stage.fit) })
+    tween(stroke, pulseInfo, { Transparency = 1, Thickness = 0.5 })
+end
+
+-- One line of text leaves upwards and the next comes from below.
+local function swap(window, label, text, shown: number)
+    tween(label, swapOutInfo, { TextTransparency = 1, Position = UDim2.fromOffset(0, -8) })
+    task.delay(swapOutInfo.Time or 0, function()
+        if window.unloaded or not label.Parent then
+            return
+        end
+        label.Text = locale.resolve(tostring(text))
+        label.Position = UDim2.fromOffset(0, 10)
+        tween(label, swapInInfo, { TextTransparency = shown, Position = UDim2.new() })
+    end)
+end
+
+local function paintBar(window, bar, state: string)
+    if bar.state == state then
+        return
+    end
+    bar.state = state
+    local theme = window.theme
+    if state == "now" then
+        bar.frame.BackgroundColor3 = theme.TitlingColor
+        bar.frame.BackgroundTransparency = 0
+    else
+        tween(bar.frame, fadeInfo, { BackgroundColor3 = theme.AccentColor, BackgroundTransparency = 0 })
+    end
+end
+
+local function setBar(bar, level: number, blend: number)
+    bar.height += (level - bar.height) * blend
+    bar.frame.Size = UDim2.fromOffset(barWidth, math.max(barWidth, math.round(bar.height * waveHeight)))
+end
+
+-- One frame of the wave. `elapsed` counts from the start of the animation: the bars come in from the
+-- middle outwards during the first moments.
+local function playWave(window, stage, played: number, elapsed: number, delta: number)
+    local middle = (barCount + 1) / 2
+    local head = played * barCount
+    local blend = 1 - math.exp(-delta * 16)
+    for index, bar in stage.bars do
+        local since = elapsed - 0.2 - math.abs(index - middle) * 0.012
+        if since > 0 then
+            setBar(bar, loading.level(stage.shape, index, played, elapsed), blend)
+        end
+        if index <= head - 2 then
+            paintBar(window, bar, "played")
+        elseif index <= head then
+            paintBar(window, bar, "now")
+        end
+    end
+end
+
+local function enter(window, stage)
+    tween(stage.veil, veilInfo, { BackgroundTransparency = 0 })
+    task.spawn(function()
+        -- a picture that is still downloading would land unseen and then pop in
+        local waited = 0
+        while stage.mark.IsLoaded == false and waited < 2 and not stage.leaving and not window.unloaded do
+            waited += task.wait() or 1 / 60
+        end
+        if window.unloaded or stage.leaving or not stage.mark.Parent then
+            return
+        end
+        tween(stage.mark, fadeInfo, { ImageTransparency = 0 })
+        tween(stage.mark, landInfo, { Size = stage.markSize })
+        task.wait(0.16)
+        if not window.unloaded and stage.mark.Parent then
+            pulse(window, stage)
+        end
+    end)
+    for index, letter in stage.letters do
+        task.delay(0.14 + index * 0.028, function()
+            if not window.unloaded and letter.Parent then
+                tween(letter, riseInfo, { Position = UDim2.new() })
+            end
+        end)
+    end
+    task.delay(0.3, function()
+        for _, text in stage.texts do
+            if not window.unloaded and text.label.Parent and not stage.leaving then
+                tween(text.label, fadeInfo, { TextTransparency = text.shown })
+            end
+        end
+    end)
+end
+
+-- Everything is ready: the wave jumps once from the middle outwards and lies down flat.
+local function finish(window, stage)
+    stage.percent.Text = "100%"
+    for _, bar in stage.bars do
+        paintBar(window, bar, "played")
+    end
+    pulse(window, stage)
+    local middle = (barCount + 1) / 2
+    local at = 0
+    while at < rippleTime and not window.unloaded do
+        local delta = task.wait() or 1 / 60
+        at += delta
+        for index, bar in stage.bars do
+            local crest = at / rippleTime * (middle + 6) - math.abs(index - middle)
+            local lift = math.exp(-((crest / 3.5) ^ 2))
+            setBar(bar, math.clamp(stage.shape[index] * 0.6 * (1 - at / rippleTime) + lift, 0, 1), 0.6)
+        end
+    end
+end
+
+local function leave(stage)
+    stage.leaving = true
+    for _, letter in stage.letters do
+        tween(letter, leaveInfo, { TextTransparency = 1 })
+    end
+    for _, text in stage.texts do
+        tween(text.label, leaveInfo, { TextTransparency = 1 })
+    end
+    for _, bar in stage.bars do
+        tween(bar.frame, leaveInfo, { Size = UDim2.fromOffset(barWidth, 2) })
+    end
+    task.wait(leaveInfo.Time or 0)
+end
+
+-- Play it over a window that is at its full size and not yet revealed. Yields until the panel has
+-- become the window; the window is where it was when this returns, whatever happens in between.
+function loading.play(window)
+    local config = window.loading
+    local main = window.main
+    local home = main.Position
+    local stage = build(window, config)
+    local away = UDim2.new(home.X.Scale, home.X.Offset, home.Y.Scale + 4, home.Y.Offset)
+    main.Position = away
+    enter(window, stage)
+
+    local length = loading.length(config)
+    local quiet = math.min(lead, length / 4)
+    local elapsed, line, tip, delta = 0, 1, 1, 1 / 60
+    while elapsed < length and not window.unloaded do
+        local progress = math.min(loading.progress(math.max(elapsed - quiet, 0), length - quiet), 0.99)
+        playWave(window, stage, progress, elapsed, delta)
+        stage.percent.Text = math.floor(progress * 100) .. "%"
+        stage.beat.Scale = 1 + 0.035 * math.max(0, math.sin(elapsed * 8.5)) -- the mark keeps the time
+
+        local byTime = math.clamp(math.floor(elapsed / config.tipHoldTime) + 1, 1, math.max(#config.tips, 1))
+        local byStep = math.clamp(loading.stepAt(progress, #config.steps), 1, math.max(#config.steps, 1))
+        local nextLine = if #config.steps > 0 then byStep else byTime
+        if nextLine ~= line then
+            line = nextLine
+            swap(window, stage.status, stage.lines[line], 0.2)
+        end
+        if stage.tip and byTime ~= tip then
+            tip = byTime
+            stage.tip.Text = locale.resolve(tostring(config.tips[tip]))
+        end
+        delta = task.wait() or 1 / 60
+        elapsed += delta
+    end
+    if window.unloaded then
+        return
+    end
+    finish(window, stage)
+    if window.unloaded then
+        return
+    end
+    leave(stage)
+    if window.unloaded then
+        return
+    end
+
+    local panel = stage.panel
+    for _, bar in stage.bars do
+        bar.frame.Visible = false
+    end
+    panel.Visible = true
+    tween(panel, lineInfo, { Position = home, Size = UDim2.new(window.size.X, UDim.new(0, 2)) })
+    task.wait((lineInfo.Time or 0) * 0.8)
+
+    -- the window has been laid out off screen all along, so where its mark will be is known
+    local own = markInWindow(window, config)
+    if own then
+        local offset = (own.AbsolutePosition + own.AbsoluteSize / 2) - (main.AbsolutePosition + main.AbsoluteSize / 2)
+        stage.beat.Scale = 1
+        tween(stage.mark, openInfo, {
+            Position = home + UDim2.fromOffset(offset.X, offset.Y),
+            Size = UDim2.fromOffset(own.AbsoluteSize.X, own.AbsoluteSize.Y),
+        })
+    else
+        tween(stage.mark, leaveInfo, { ImageTransparency = 1 })
+    end
+    tween(stage.veil, openInfo, { BackgroundTransparency = 1 })
+    tween(stage.stroke, openInfo, { Transparency = 0.8 })
+    tween(stage.shadow, openInfo, { Transparency = window._shadowTransparency or 0.6 })
+    panel.BackgroundTransparency = 1 - window.windowOpacity -- it is two pixels tall: nothing to see yet
+    tween(panel, openInfo, { Position = home, Size = window.size })
+    for _, edge in stage.edges do
+        tween(edge, openInfo, { BackgroundTransparency = 1 })
+    end
+    task.wait((openInfo.Time or 0) * 0.94) -- the last few pixels are not worth the wait
+    if window.unloaded then
+        return
+    end
+
+    if main.Position == away then
+        main.Position = home
+    end
+    if own then
+        own.ImageTransparency = 0 -- the same picture in the same place, seen once the panel is gone
+    end
+    tween(panel, handOverInfo, { BackgroundTransparency = 1 })
+    tween(stage.stroke, handOverInfo, { Transparency = 1 })
+    tween(stage.shadow, handOverInfo, { Transparency = 1 })
+    task.delay(handOverInfo.Time or 0, function()
+        if not window.unloaded then
+            window:DestroySubtree(stage.gui)
+        end
+    end)
+end
+
+return loading
 ]=====]
 
 sources["components/multichart"] = [=====[
@@ -26237,7 +26851,7 @@ local moveable = require(utility.moveable)
 local richtext = require(utility.richtext)
 local numberFormat = require(utility.numberFormat)
 
-local sidePadding = 17
+local sidePadding = constants.elementInset
 local headerTop = 13
 local headerHeight = 18
 local legendHeight = 18
@@ -27277,7 +27891,7 @@ function Notification:_measure()
 
     local contentH = functions.textHeight(self.window.theme.TitleFont, 16, self.titleLabel.Text, colWidth)
     if self.descriptionLabel then
-        contentH = contentH + 4 + functions.textHeight(self.window.theme.Font, 15, self.content, colWidth)
+        contentH = contentH + 4 + functions.textHeight(self.window.theme.Font, 14, self.content, colWidth)
     end
     if self.progressTrack then
         contentH = contentH + 4 + progressHeight
@@ -27364,7 +27978,7 @@ function Notification:_ensureDescriptionLabel()
         Size = UDim2.new(1, 0, 0, 0),
         AutomaticSize = Enum.AutomaticSize.Y,
         BackgroundTransparency = 1,
-        TextSize = 15,
+        TextSize = 14,
         TextWrapped = true,
         TextXAlignment = Enum.TextXAlignment.Left,
         TextYAlignment = Enum.TextYAlignment.Top,
@@ -27618,8 +28232,9 @@ local pillGap = 6
 local pillTextSize = 14
 local pillCorner = 8
 
-local titleTextSize = 17
+local titleTextSize = 16
 local dividerRest = 0.92
+local popButtonRoom = 24 -- the button that pulls the panel out, beside its title
 local pillStrokeRest = 0.9
 local pillStrokeHover = 0.78
 
@@ -27650,6 +28265,7 @@ function Panel.new(host, properties)
         window = host.window,
         name = properties.name or properties.Name or "Panel",
         showPagePills = functions.readBool(properties, "showPagePills", true),
+        popout = functions.readBool(properties, "popout", true), -- can be pulled out of the window
         forgetState = functions.readBool(properties, "forgetState", host.forgetState == true),
         -- Which page is open persists like any other control's value, so a panel reopens on the
         -- page the player left it on. `forgetState = true` opts out.
@@ -27794,7 +28410,33 @@ function Panel.new(host, properties)
         Parent = self.main,
     })
 
+    window:_wirePopout(self, self.main, self.main, function(button)
+        button.AnchorPoint = Vector2.new(0, 0.5)
+        button.Parent = self.main
+        self:_layoutHeader()
+    end, function(point)
+        local top = self.main.AbsolutePosition.Y + variables.guiService:GetGuiInset().Y
+        local scale = if window.contentScale then window.contentScale.Scale else 1
+        return point.Y - top <= (headerTop + headerHeight + dividerGap) * scale
+    end)
+
     return self
+end
+
+-- Out of the window as a panel of its own, and back (see windowPopouts.luau). PopOut returns whether
+-- it left; `position` is where its corner goes, beside the window by default.
+function Panel:PopOut(position: UDim2?): boolean
+    return self.window:PopOut(self, position) ~= nil
+end
+
+function Panel:Dock()
+    if self._ownPopout then
+        self._ownPopout:Dock()
+    end
+end
+
+function Panel:IsPoppedOut(): boolean
+    return self._ownPopout ~= nil
 end
 
 -- The visible width of a pill, measured rather than left to AutomaticSize: the header lays the
@@ -27875,10 +28517,11 @@ function Panel:_buildPill(page)
     pill.tooltipTarget = pill.interact
     pill.tooltip = ""
     pill.connections = self.connections
+    pill.host = self
     window:_wireTooltip(pill)
 
     window:ConnectFor(self, pill.interact.MouseEnter, function()
-        if not window:_interactive() then
+        if not window:_interactive(self) then
             return
         end
         variables.tweenService:Create(pill.label, hoverInfo, { TextTransparency = pillHoverText }):Play()
@@ -27941,15 +28584,13 @@ function Panel:CreatePage(properties)
         tabPage = pageFrame,
         direction = Enum.FillDirection.Vertical,
         forgetState = self.forgetState,
+        host = self,
     }
     local page = require(script.Parent.group).new(fakeHost, { direction = "column" })
     page.frame = pageFrame
     page.pageName = properties.name or properties.Name or ("Page " .. index)
     page.pageIcon = properties.icon or properties.Icon
     page.panel = self
-    -- A Label has no card, so its text sits on the card edge (10px in) while every row title starts
-    -- 30px in. label.luau reads this off its host to start its text on the same line.
-    page.labelInset = textLeft - cardInset
 
     table.insert(self.pages, page)
     local waitedFor = self._desiredPage ~= nil and page.pageName == self._desiredPage
@@ -27976,7 +28617,7 @@ function Panel:CreatePage(properties)
     end
 
     -- pages added after the window is open have to reveal themselves, or their pill stays clear
-    if not window.hidden and self._shown then
+    if not window:_asleep(self) and self._shown then
         self:_setShown(true, true)
     end
 
@@ -28010,7 +28651,7 @@ function Panel:SelectPage(target, skipCallback)
     local previousPage = if self.selectedIndex then self.pages[self.selectedIndex] else nil
     -- only a switch the player can see animates: not the page a panel opens on, not one made while
     -- the window is hidden
-    local animate = changed and self.selectedIndex ~= nil and self._shown == true and not self.window.hidden
+    local animate = changed and self.selectedIndex ~= nil and self._shown == true and not self.window:_asleep(self)
     self.selectedIndex = index
 
     for i, page in self.pages do
@@ -28107,9 +28748,11 @@ function Panel:_layoutHeader()
     -- header out again once it has one.
     local panelWidth = self.main.AbsoluteSize.X
     local titleText = if current then locale.resolve(current.pageName) else ""
+    local titleWidth = functions.textWidth(self.window.theme.TitleFont, titleTextSize, titleText)
     local titleRoom = textLeft
         + iconOffset
-        + math.min(functions.textWidth(self.window.theme.TitleFont, titleTextSize, titleText), minTitleRoom)
+        + math.min(titleWidth, minTitleRoom)
+        + (if self._popButton then popButtonRoom else 0)
         + 8
     local available = if panelWidth > 0 then math.max(0, panelWidth - controlRight - titleRoom) else math.huge
 
@@ -28147,7 +28790,16 @@ function Panel:_layoutHeader()
 
     local right = controlRight + (if #shownPages > 0 then shownWidth + pillGap else 0)
     self.title.Position = UDim2.fromOffset(textLeft + iconOffset, headerTop)
+    if self._popButton then
+        right += popButtonRoom
+    end
     self.title.Size = UDim2.new(1, -(textLeft + iconOffset + right + 4), 0, headerHeight)
+    if self._popButton then
+        -- right after the name, or at the end of its room when the name is cut short
+        local room = if panelWidth > 0 then panelWidth - (textLeft + iconOffset + right + 4) else math.huge
+        self._popButton.Position =
+            UDim2.fromOffset(textLeft + iconOffset + math.min(titleWidth, room) + 8, headerTop + headerHeight / 2)
+    end
 end
 
 -- Clamp and apply a sideways scroll of the pill strip.
@@ -28157,7 +28809,7 @@ function Panel:_scrollPillsTo(x: number, animate: boolean?)
     if self.pillStrip.CanvasPosition == target then
         return
     end
-    if animate and self._shown and not self.window.hidden then
+    if animate and self._shown and not self.window:_asleep(self) then
         variables.tweenService:Create(self.pillStrip, scrollInfo, { CanvasPosition = target }):Play()
     else
         self.pillStrip.CanvasPosition = target
@@ -28296,6 +28948,7 @@ Paragraph.__type = "Paragraph"
 local utility = script.Parent.Parent.utility
 local moveable = require(utility.moveable)
 local locale = require(utility.locale)
+local constants = require(utility.constants)
 
 function Paragraph.new(tab, properties)
     properties = if typeof(properties) == "table" then properties else {}
@@ -28329,8 +28982,8 @@ function Paragraph.new(tab, properties)
     self.stroke = self.window:StyleElementBody(self.main)
 
     self.window:Create("UIPadding", {
-        PaddingLeft = UDim.new(0, 18),
-        PaddingRight = UDim.new(0, 18),
+        PaddingLeft = UDim.new(0, constants.elementInset),
+        PaddingRight = UDim.new(0, constants.elementInset),
         PaddingTop = UDim.new(0, 16),
         PaddingBottom = UDim.new(0, 16),
 
@@ -28593,6 +29246,1098 @@ end
 return photo
 ]=====]
 
+sources["components/pill"] = [=====[
+--!nonstrict
+
+-- Copyright (c) 2026 Corridon Capital
+-- This Source Code Form is subject to the terms of the Mozilla Public
+-- License, v. 2.0. If a copy of the MPL was not distributed with this
+-- file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+-- The pill: what the window folds into. Main itself takes this shape (see Window:Hide), so there
+-- is nothing to hand off to - this file is only the face it wears.
+--
+--   closed   the hub's mark, its name and the frame rate; beside it a round button whose bars move
+--            while something is switched on
+--   open     rest the pointer on it (or tap the bars on a phone) and it opens into a card: who is
+--            playing and for how long, frame rate and ping with the last few seconds of each, the
+--            server, the tab that is open and what is running. A click opens the window.
+--
+--   CreateWindow({ pill = { value = "ping", bars = false, card = false } })
+--   Window:SetPillStatus("Farming")   -- your own words in place of the frame rate; nil goes back
+
+local Pill = {}
+Pill.__index = Pill
+Pill.__type = "Pill"
+
+local utility = script.Parent.Parent.utility
+local variables = require(utility.variables)
+local constants = require(utility.constants)
+local functions = require(utility.functions)
+local locale = require(utility.locale)
+local richtext = require(utility.richtext)
+local sparkline = require(utility.sparkline)
+local hapticEngine = require(utility.HapticEngine)
+local soundEngine = require(utility.sound)
+
+local layer = constants.zIndex.restoreContent
+local clickLayer = constants.zIndex.restoreInteract
+
+-- closed
+local pillHeight, touchHeight = 40, 44
+local discInset = 6
+local textLeft = 43
+local rightPad = 16
+local minWidth, maxWidth = 120, 320
+local valueGap, maxValueWidth = 14, 130
+local bubbleGap = 6
+local barCount, barWidth, barStep = 4, 3, 6
+local screenMargin = 8
+local dragThreshold = 6
+
+-- open
+local cardWidth = 340
+local cardPad = 16
+local cardCorner = UDim.new(0, 20)
+local avatarSize = 40
+local tileHeight = 64
+local chipHeight = 26
+
+-- the pointer has to rest on the pill before it opens, and be gone for a moment before it folds
+local restTime, leaveTime = 0.14, 0.28
+local sampleTime = 0.5
+local sampleCount = 28
+
+local morphInfo = TweenInfo.new(0.38, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+local foldInfo = TweenInfo.new(0.3, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+local outInfo = TweenInfo.new(0.1, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+local inInfo = TweenInfo.new(0.24, Enum.EasingStyle.Quad, Enum.EasingDirection.Out, 0, false, 0.09)
+local springInfo = TweenInfo.new(0.42, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
+
+local valueKinds = { fps = true, ping = true }
+
+-- How many are in the server, and how many it holds.
+local function playerCount(): (number, number?)
+    local ok, here, room = pcall(function()
+        local players = game:GetService("Players")
+        return #players:GetPlayers(), tonumber(players.MaxPlayers)
+    end)
+    return if ok then here else 0, if ok then room else nil
+end
+
+local function bold()
+    return variables.brandFont(Enum.FontWeight.Bold)
+end
+
+-- 1h 04m, 12m 30s, 45s
+local function duration(seconds: number): string
+    seconds = math.max(math.floor(seconds), 0)
+    local hours, minutes = math.floor(seconds / 3600), math.floor(seconds % 3600 / 60)
+    if hours > 0 then
+        return string.format("%dh %02dm", hours, minutes)
+    elseif minutes > 0 then
+        return string.format("%dm %02ds", minutes, seconds % 60)
+    end
+    return seconds .. "s"
+end
+Pill.duration = duration
+
+-- How tall bar `index` stands at `now`, 0 to 1. Two waves that never line up, each bar out of step
+-- with its neighbours, so it reads as sound rather than as a loop.
+local function barLevel(index: number, now: number): number
+    return 0.5 + 0.3 * math.sin(now * 6.3 + index * 1.9) + 0.2 * math.sin(now * 10.9 + index * 4.3)
+end
+Pill.barLevel = barLevel
+
+-- Each point eased towards its neighbours: the trace is for the shape of the last seconds, and a
+-- reading that hops by one or two each time drew it as teeth.
+local function eased(points: { number }): { number }
+    local result = table.create(#points)
+    for index, value in points do
+        result[index] = (value * 2 + (points[index - 1] or value) + (points[index + 1] or value)) / 4
+    end
+    return result
+end
+
+function Pill.new(window, options)
+    options = if type(options) == "table" then options else {}
+    local value = functions.readValue(options, { "value", "Value" })
+    if type(value) == "string" then
+        value = string.lower(value)
+    end
+    local self = setmetatable({
+        window = window,
+        valueKind = if value == false then nil elseif valueKinds[value] then value else "fps",
+        hasBars = functions.readBool(options, "bars", true),
+        hasCard = functions.readBool(options, "card", true),
+        startedAt = os.clock(),
+        shown = false,
+        open = false,
+        pinned = false,
+        fps = 0,
+        ping = 0,
+        fpsHistory = {},
+        pingHistory = {},
+        _energy = 0,
+        _face = {},
+        _card = {},
+        _frames = 0,
+        _sampledAt = os.clock(),
+    }, Pill)
+
+    self:_buildFace()
+    self:_buildBars()
+    if self.hasCard then
+        self:_buildCard()
+    end
+    self:_wire()
+    return self
+end
+
+-- A piece that fades with its face: the property and the value it shows at.
+local function piece(list, instance, property: string, shown: number)
+    table.insert(list, { instance, property, shown })
+    return instance
+end
+
+function Pill:_height(): number
+    return if self.window:_isTouchOnly() then touchHeight else pillHeight
+end
+
+-- What stands on the right of the name: the hub's own words, or a reading.
+function Pill:_valueText(): string?
+    if self.status then
+        return self.status
+    elseif self.valueKind == "fps" then
+        return tostring(self.fps)
+    elseif self.valueKind == "ping" then
+        return self.ping .. " ms"
+    end
+    return nil
+end
+
+-- The room kept for it: a reading keeps the room of the widest one, so the pill does not twitch as
+-- the numbers change.
+function Pill:_valueWidth(): number
+    local sample = self:_valueText()
+    if not sample then
+        return 0
+    end
+    if not self.status then
+        sample = if self.valueKind == "ping" then "000 ms" else "000"
+    end
+    return math.min(math.ceil(functions.textWidth(bold(), 14, richtext.strip(sample))) + 1, maxValueWidth)
+end
+
+function Pill:size(): UDim2
+    local name = richtext.strip(tostring(self.window.showName or ""))
+    local value = self:_valueWidth()
+    local width = textLeft
+        + math.ceil(functions.textWidth(bold(), 15, name))
+        + (if value > 0 then valueGap + value else 0)
+        + rightPad
+    return UDim2.fromOffset(math.clamp(width, minWidth, maxWidth), self:_height())
+end
+
+function Pill:_buildFace()
+    local window = self.window
+
+    self.disc = window:Create("Frame", {
+        Name = "CollapsedDisc",
+        AnchorPoint = Vector2.new(0, 0.5),
+        Position = UDim2.new(0, discInset, 0.5, 0),
+        Size = UDim2.new(0, pillHeight - discInset * 2, 0, pillHeight - discInset * 2),
+        BorderSizePixel = 0,
+        BackgroundTransparency = 1,
+        ZIndex = layer,
+        Parent = window.main,
+    }, { BackgroundColor3 = "AccentColor" })
+    window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = self.disc })
+    piece(self._face, self.disc, "BackgroundTransparency", 0.78)
+
+    -- a glyph sits inside the disc; a hub's own picture is its mark already and fills more of it
+    local icon = window.showIcon
+    local glyph = type(icon) == "string" and string.find(icon, "^lucide:") ~= nil
+    local iconSize = if glyph then 16 else 22
+    window.collapsedIcon = window:Create("ImageLabel", {
+        Name = "CollapsedIcon",
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.fromScale(0.5, 0.5),
+        Size = UDim2.fromOffset(iconSize, iconSize),
+        BackgroundTransparency = 1,
+        -- raw value: Create routes Image through image.resolve (concat would double the prefix)
+        Image = icon,
+        ImageTransparency = 1,
+        ZIndex = layer,
+        Parent = self.disc,
+    }, { ImageColor3 = "TitlingColor" })
+    window:Create("UICorner", { Parent = window.collapsedIcon }, { CornerRadius = "PillCornerRadius" })
+    piece(self._face, window.collapsedIcon, "ImageTransparency", 0)
+
+    window.collapsedTitle = window:Create("TextLabel", {
+        Name = "Title",
+        Text = window.showName,
+        AnchorPoint = Vector2.new(0, 0.5),
+        Position = UDim2.new(0, textLeft, 0.5, 0),
+        Size = UDim2.new(1, -(textLeft + rightPad), 0, 18),
+        BackgroundTransparency = 1,
+        FontFace = bold(),
+        RichText = true,
+        TextSize = 15,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextTransparency = 1,
+        ZIndex = layer,
+        Parent = window.main,
+    }, { TextColor3 = "TitlingColor" })
+    piece(self._face, window.collapsedTitle, "TextTransparency", 0)
+
+    self.valueLabel = window:Create("TextLabel", {
+        Name = "Value",
+        Text = "",
+        AnchorPoint = Vector2.new(1, 0.5),
+        Position = UDim2.new(1, -rightPad, 0.5, 0),
+        Size = UDim2.fromOffset(0, 18),
+        BackgroundTransparency = 1,
+        FontFace = bold(),
+        RichText = true,
+        TextSize = 14,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+        TextXAlignment = Enum.TextXAlignment.Right,
+        TextTransparency = 1,
+        ZIndex = layer,
+        Parent = window.main,
+    }, { TextColor3 = "TitlingColor" })
+    piece(self._face, self.valueLabel, "TextTransparency", 0.4)
+    self:_layoutValue()
+
+    -- covers the whole window but only takes clicks while collapsed - Window:Hide/Show flip
+    -- Visible as the morph starts/settles so it can never eat a click mid-animation or while
+    -- the window is fully open. Active alone doesn't stop a GuiButton from still receiving
+    -- clicks here, so Visible is what actually keeps it out of hit-testing.
+    window.collapsedInteract = window:Create("TextButton", {
+        Name = "CollapsedInteract",
+        BackgroundTransparency = 1,
+        Size = UDim2.fromScale(1, 1),
+        Text = "",
+        TextTransparency = 1,
+        Visible = false,
+        ZIndex = clickLayer,
+        Parent = window.main,
+    })
+end
+
+-- The name gives up the room the value takes.
+function Pill:_layoutValue()
+    local text, width = self:_valueText(), self:_valueWidth()
+    self.valueLabel.Visible = text ~= nil
+    self.valueLabel.Text = text or ""
+    self.valueLabel.Size = UDim2.fromOffset(width, 18)
+    local taken = if width > 0 then valueGap + width else 0
+    self.window.collapsedTitle.Size = UDim2.new(1, -(textLeft + rightPad + taken), 0, 18)
+end
+
+-- The round button beside the pill. It hangs off main, so it travels with the pill by itself.
+function Pill:_buildBars()
+    if not self.hasBars then
+        return
+    end
+    local window = self.window
+    self.bubble = window:Create("Frame", {
+        Name = "PillBars",
+        AnchorPoint = Vector2.new(0, 0.5),
+        Position = UDim2.new(1, bubbleGap, 0.5, 0),
+        Size = UDim2.fromOffset(pillHeight, pillHeight),
+        BackgroundColor3 = Color3.fromRGB(255, 255, 255),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        Visible = false,
+        ZIndex = layer,
+        Parent = window.main,
+    })
+    window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = self.bubble })
+    window:Create("UIGradient", {
+        Rotation = 270,
+        Parent = self.bubble,
+    }, { Color = { "WindowColor", functions.toColorSequence } })
+    self.bubbleStroke = window:Create("UIStroke", {
+        Thickness = 1,
+        Transparency = 1,
+        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+        Parent = self.bubble,
+    }, { Color = "SurfaceStroke" })
+    self.bubbleShadow = window:CreateGlow(self.bubble, "ShadowColor", 20, 1)
+    self.bubbleScale = window:Create("UIScale", { Scale = 0.4, Parent = self.bubble })
+
+    self.bars = {}
+    for index = 1, barCount do
+        local bar = window:Create("Frame", {
+            Name = "Bar",
+            AnchorPoint = Vector2.new(0.5, 0.5),
+            Position = UDim2.new(0.5, (index - (barCount + 1) / 2) * barStep, 0.5, 0),
+            Size = UDim2.fromOffset(barWidth, barWidth + 1),
+            BackgroundColor3 = window.theme.ContentColor,
+            BackgroundTransparency = 1,
+            BorderSizePixel = 0,
+            ZIndex = layer,
+            Parent = self.bubble,
+        })
+        window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = bar })
+        self.bars[index] = bar
+    end
+
+    self.barsInteract = window:Create("TextButton", {
+        Name = "BarsInteract",
+        BackgroundTransparency = 1,
+        Size = UDim2.fromScale(1, 1),
+        Text = "",
+        ZIndex = clickLayer,
+        Parent = self.bubble,
+    })
+end
+
+function Pill:_text(parent, properties, shown: number, strong: boolean?)
+    local window = self.window
+    properties.BackgroundTransparency = 1
+    properties.TextTransparency = 1
+    properties.TextTruncate = Enum.TextTruncate.AtEnd
+    properties.TextXAlignment = properties.TextXAlignment or Enum.TextXAlignment.Left
+    properties.ZIndex = layer
+    properties.Parent = parent
+    if strong then
+        properties.FontFace = bold()
+    end
+    local label = window:Create(
+        "TextLabel",
+        properties,
+        if strong then { TextColor3 = "ContentColor" } else { TextColor3 = "ContentColor", FontFace = "Font" }
+    )
+    return piece(self._card, label, "TextTransparency", shown)
+end
+
+function Pill:_surface(properties, corner: number)
+    local window = self.window
+    properties.BackgroundTransparency = 1
+    properties.BorderSizePixel = 0
+    properties.ZIndex = layer
+    properties.Parent = self.card
+    local frame = window:Create("Frame", properties, { BackgroundColor3 = "ContentColor" })
+    window:Create("UICorner", { CornerRadius = UDim.new(0, corner), Parent = frame })
+    return piece(self._card, frame, "BackgroundTransparency", 0.95)
+end
+
+-- A reading and the last few seconds of it.
+function Pill:_tile(column: number, title: string)
+    local width = (cardWidth - cardPad * 2 - 8) / 2
+    local tile = self:_surface({
+        Name = title,
+        Position = UDim2.fromOffset(cardPad + (column - 1) * (width + 8), cardPad + avatarSize + 14),
+        Size = UDim2.fromOffset(width, tileHeight),
+    }, 12)
+    self:_text(tile, {
+        Text = locale.t(title),
+        Position = UDim2.fromOffset(12, 9),
+        Size = UDim2.new(0.5, -12, 0, 16),
+        TextSize = 13,
+    }, 0.45)
+    local value = self:_text(tile, {
+        Text = "",
+        AnchorPoint = Vector2.new(1, 0),
+        Position = UDim2.new(1, -12, 0, 8),
+        Size = UDim2.new(0.5, -12, 0, 18),
+        TextSize = 15,
+        TextXAlignment = Enum.TextXAlignment.Right,
+    }, 0, true)
+    local host = self.window:Create("Frame", {
+        Name = "Trace",
+        Position = UDim2.fromOffset(12, 31),
+        Size = UDim2.new(1, -24, 0, tileHeight - 31 - 9),
+        BackgroundTransparency = 1,
+        ZIndex = layer,
+        Parent = tile,
+    })
+    return value, host
+end
+
+function Pill:_buildCard()
+    local window = self.window
+    local player = variables.localPlayer
+    -- laid out at its full size and pinned to the pill's top centre: main grows around it rather
+    -- than squeezing it
+    self.card = window:Create("Frame", {
+        Name = "SessionCard",
+        AnchorPoint = Vector2.new(0.5, 0),
+        Position = UDim2.fromScale(0.5, 0),
+        Size = UDim2.fromOffset(cardWidth, self:_cardHeight()),
+        BackgroundTransparency = 1,
+        Visible = false,
+        ZIndex = layer,
+        Parent = window.main,
+    })
+
+    self.avatar = window:Create("ImageLabel", {
+        Name = "Avatar",
+        Position = UDim2.fromOffset(cardPad, cardPad),
+        Size = UDim2.fromOffset(avatarSize, avatarSize),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        ImageTransparency = 1,
+        ZIndex = layer,
+        Parent = self.card,
+    }, { BackgroundColor3 = "ContentColor" })
+    window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = self.avatar })
+    piece(self._card, self.avatar, "ImageTransparency", 0)
+    piece(self._card, self.avatar, "BackgroundTransparency", 0.92)
+
+    local left = cardPad + avatarSize + 12
+    self.nameLabel = self:_text(self.card, {
+        Text = if player then player.DisplayName else "",
+        Position = UDim2.fromOffset(left, cardPad + 1),
+        Size = UDim2.fromOffset(cardWidth - left - 92, 20),
+        TextSize = 16,
+    }, 0, true)
+    self.gameLabel = self:_text(self.card, {
+        Text = "",
+        Position = UDim2.fromOffset(left, cardPad + 21),
+        Size = UDim2.fromOffset(cardWidth - left - 92, 17),
+        TextSize = 13,
+    }, 0.45)
+    self.clockLabel = self:_text(self.card, {
+        Text = "",
+        AnchorPoint = Vector2.new(1, 0),
+        Position = UDim2.fromOffset(cardWidth - cardPad, cardPad + 2),
+        Size = UDim2.fromOffset(84, 18),
+        TextSize = 15,
+        TextXAlignment = Enum.TextXAlignment.Right,
+    }, 0, true)
+    self:_text(self.card, {
+        Text = locale.t("Session"),
+        AnchorPoint = Vector2.new(1, 0),
+        Position = UDim2.fromOffset(cardWidth - cardPad, cardPad + 21),
+        Size = UDim2.fromOffset(84, 17),
+        TextSize = 13,
+        TextXAlignment = Enum.TextXAlignment.Right,
+    }, 0.45)
+
+    local watermark = require(script.Parent.watermark)
+    self._fpsColor, self._pingColor = watermark.fpsColor, watermark.pingColor
+    self.fpsLabel, self.fpsHost = self:_tile(1, "FPS")
+    self.pingLabel, self.pingHost = self:_tile(2, "Ping")
+    -- a floor on the range: 59 to 61 frames is a flat line, not a mountain range
+    self.fpsTrace =
+        sparkline.new(window, self.fpsHost, { maxPoints = sampleCount, minSpan = 24, area = true, zIndex = layer })
+    self.pingTrace =
+        sparkline.new(window, self.pingHost, { maxPoints = sampleCount, minSpan = 40, area = true, zIndex = layer })
+
+    self.chips = {}
+    for _, key in { "Players", "Running", "Tab" } do
+        local chip = self:_surface({ Name = key, Size = UDim2.fromOffset(0, chipHeight) }, 8)
+        self.chips[key] = {
+            frame = chip,
+            label = self:_text(chip, {
+                Text = "",
+                RichText = true,
+                Position = UDim2.fromOffset(9, 0),
+                Size = UDim2.new(1, -14, 1, 0),
+                TextSize = 13,
+            }, 0),
+        }
+    end
+    self.runningLabel = self:_text(self.card, {
+        Text = "",
+        Size = UDim2.fromOffset(cardWidth - cardPad * 2 - 2, 17),
+        TextSize = 13,
+    }, 0.35)
+
+    self.hintLine = window:Create("Frame", {
+        Name = "Line",
+        AnchorPoint = Vector2.new(0, 1),
+        Position = UDim2.new(0, 0, 1, -33),
+        Size = UDim2.new(1, 0, 0, 1),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        ZIndex = layer,
+        Parent = self.card,
+    }, { BackgroundColor3 = "ContentColor" })
+    piece(self._card, self.hintLine, "BackgroundTransparency", 0.92)
+    self.hintLabel = self:_text(self.card, {
+        Text = "",
+        AnchorPoint = Vector2.new(0, 1),
+        Position = UDim2.new(0, cardPad, 1, -1),
+        Size = UDim2.new(1, -cardPad * 2, 0, 31),
+        TextSize = 13,
+        TextXAlignment = Enum.TextXAlignment.Center,
+    }, 0.45)
+end
+
+function Pill:_cardHeight(): number
+    local height = cardPad + avatarSize + 14 + tileHeight + 8 + chipHeight + 12 + 32
+    return if self._hasRunning then height + 25 else height
+end
+
+-- Switched on, and something the hub does: not a setting on the Settings page, and not one declared
+-- with showRunning = false.
+local function isRunning(window, toggle): boolean
+    if toggle.value ~= true or toggle.showRunning == false or toggle._removed then
+        return false
+    end
+    local host = toggle.tab
+    while host do
+        if host == window.rfSettings then
+            return false
+        end
+        host = host.tab or host.host
+    end
+    return true
+end
+
+-- What is running, by name, in the order the hub built it.
+function Pill:running(): { string }
+    local window = self.window
+    local names = {}
+    local kept = {}
+    for _, toggle in window._toggles or {} do
+        if toggle._removed then
+            continue
+        end
+        table.insert(kept, toggle)
+        if isRunning(window, toggle) then
+            table.insert(names, richtext.strip(locale.resolve(tostring(toggle.name))))
+        end
+    end
+    window._toggles = kept
+    return names
+end
+
+-- The dashboard's "hide my name" and "hide my picture" count here as well: they are for a player
+-- who is recording, and this card is on screen more than the dashboard is.
+function Pill:_privacy(): (boolean, boolean)
+    local boards = self.window.settings and self.window.settings.dashboards
+    local state = type(boards) == "table" and boards[tostring(self.window.name or "Rayfield")]
+    if type(state) ~= "table" then
+        return false, false
+    end
+    return state.hideName == true, state.hideAvatar == true
+end
+
+function Pill:_refreshPlayer()
+    local player = variables.localPlayer
+    local hideName, hideAvatar = self:_privacy()
+    self.nameLabel.Text = if hideName or not player
+        then richtext.strip(tostring(self.window.showName or ""))
+        else player.DisplayName
+    local picture = if hideAvatar or not player
+        then self.window.showIcon
+        else string.format("rbxthumb://type=AvatarHeadShot&id=%d&w=150&h=150", player.UserId)
+    if picture ~= self._picture then
+        self._picture = picture
+        require(utility.image).assign(self.avatar, "Image", picture)
+    end
+    if not self._askedGame then
+        self._askedGame = true
+        task.spawn(function()
+            local ok, info = pcall(function()
+                return game:GetService("MarketplaceService"):GetProductInfo(game.PlaceId)
+            end)
+            if ok and type(info) == "table" and not self.window.unloaded then
+                self.gameLabel.Text = tostring(info.Name or "")
+            end
+        end)
+    end
+end
+
+function Pill:_setChip(key: string, value: any, left: number, room: number): number
+    local chip = self.chips[key]
+    local title = locale.resolve(key)
+    value = tostring(value)
+    chip.label.Text =
+        string.format('<font transparency="0.45">%s</font>  <b>%s</b>', title, richtext.escape(richtext.strip(value)))
+    local width = functions.textWidth(self.window.theme.Font, 13, title .. "  ")
+        + functions.textWidth(bold(), 13, richtext.strip(value))
+        + 20
+    width = math.min(math.ceil(width), room)
+    chip.frame.Position = UDim2.fromOffset(left, cardPad + avatarSize + 14 + tileHeight + 8)
+    chip.frame.Size = UDim2.fromOffset(width, chipHeight)
+    return width
+end
+
+-- Everything on the card that changes, twice a second while it is open.
+function Pill:_refreshCard(animate: boolean?)
+    local window = self.window
+    self.clockLabel.Text = duration(os.clock() - self.startedAt)
+    self.fpsLabel.Text = tostring(self.fps)
+    self.pingLabel.Text = self.ping .. " ms"
+    self.fpsTrace.color = self._fpsColor(self.fps)
+    self.pingTrace.color = self._pingColor(self.ping)
+    self.fpsTrace:Set(eased(self.fpsHistory))
+    self.pingTrace:Set(eased(self.pingHistory))
+
+    local running = self:running()
+    local here, room = playerCount()
+    local tab = window.selectedTab
+    local left, right = cardPad, cardWidth - cardPad
+    left += self:_setChip("Players", if room then here .. "/" .. room else here, left, 120) + 6
+    left += self:_setChip("Running", #running, left, 110) + 6
+    self.chips.Tab.frame.Visible = tab ~= nil and right - left >= 60
+    if tab then
+        self:_setChip("Tab", locale.resolve(tostring(tab.name or "")), left, right - left)
+    end
+
+    self.runningLabel.Text = table.concat(running, ", ")
+    self.runningLabel.Position =
+        UDim2.fromOffset(cardPad + 1, cardPad + avatarSize + 14 + tileHeight + 8 + chipHeight + 8)
+    local hadRunning = self._hasRunning
+    self._hasRunning = #running > 0
+    self.runningLabel.Visible = self._hasRunning
+    if hadRunning ~= self._hasRunning then
+        self.card.Size = UDim2.fromOffset(cardWidth, self:_cardHeight())
+        if animate and self.open and not self._pressed then
+            self:_morph(foldInfo)
+        end
+    end
+
+    local key = window.settings and window.settings.toggleKeybind
+    self.hintLabel.Text = if window:_isTouchOnly()
+        then locale.resolve("Tap to open")
+        elseif typeof(key) == "EnumItem" and key ~= Enum.KeyCode.Unknown then string.format(
+            locale.resolve("Click or press %s to open"),
+            key.Name
+        )
+        else locale.resolve("Click to open")
+end
+
+-- Where main sits, in pixels from the top left of the screen.
+function Pill:_rect(): (Vector2, Vector2)
+    local main, screen = self.window.main, self.window.screenGui.AbsoluteSize
+    local size, position = main.Size, main.Position
+    return Vector2.new(position.X.Scale * screen.X + position.X.Offset, position.Y.Scale * screen.Y + position.Y.Offset),
+        Vector2.new(size.X.Offset, size.Y.Offset)
+end
+
+-- `position` moved only as far as keeps a shape of `size` on screen. One that already fits comes back
+-- as it was, so a pill still centred on scale keeps following the screen's middle.
+function Pill:_fit(position: UDim2, size: Vector2): UDim2
+    local screen = self.window.screenGui.AbsoluteSize
+    if screen.X <= 0 or screen.Y <= 0 then
+        return position
+    end
+    local x = position.X.Scale * screen.X + position.X.Offset
+    local y = position.Y.Scale * screen.Y + position.Y.Offset
+    local half = size / 2
+    local minX, minY = half.X + screenMargin, half.Y + screenMargin
+    local fitX = math.clamp(x, minX, math.max(minX, screen.X - minX))
+    local fitY = math.clamp(y, minY, math.max(minY, screen.Y - minY))
+    return position + UDim2.fromOffset(fitX - x, fitY - y)
+end
+
+-- Main to the shape it should have now: the pill, or the card hanging from the pill's top edge.
+function Pill:_morph(info)
+    local window = self.window
+    local home, size = window:_collapsedRect()
+    local corner = UDim.new(0, size.Y.Offset / 2)
+    if self.open then
+        local height = self:_cardHeight()
+        home = self:_fit(home + UDim2.fromOffset(0, (height - size.Y.Offset) / 2), Vector2.new(cardWidth, height))
+        size = UDim2.fromOffset(cardWidth, height)
+        corner = cardCorner
+    end
+    variables.tweenService:Create(window.main, info, { Size = size, Position = home }):Play()
+    if window.windowCorner then
+        variables.tweenService:Create(window.windowCorner, info, { CornerRadius = corner }):Play()
+    end
+    window:_setTopToastPosition(info)
+end
+
+local function lasts(info): number
+    return if info then (info.Time or 0) + (info.DelayTime or 0) else 0
+end
+
+local function fade(list, shown: boolean, info)
+    for _, entry in list do
+        local goal = if shown then entry[3] else 1
+        if info then
+            variables.tweenService:Create(entry[1], info, { [entry[2]] = goal }):Play()
+        else
+            entry[1][entry[2]] = goal
+        end
+    end
+end
+
+function Pill:_setBubbleShown(shown: boolean, info)
+    local bubble = self.bubble
+    if not bubble then
+        return
+    end
+    self._bubbleShown = shown
+    if shown then
+        self:_placeBubble()
+        bubble.Visible = true
+    end
+    local window = self.window
+    local function set(instance, goals, how)
+        if info then
+            variables.tweenService:Create(instance, how or info, goals):Play()
+        else
+            for property, value in goals do
+                instance[property] = value
+            end
+        end
+    end
+    set(bubble, { BackgroundTransparency = if shown then 1 - (window.windowOpacity or 1) else 1 })
+    set(self.bubbleStroke, { Transparency = if shown then 0.82 else 1 })
+    set(self.bubbleShadow, {
+        Transparency = if shown then math.min((window._shadowTransparency or 0.6) + 0.15, 1) else 1,
+    })
+    set(self.bubbleScale, { Scale = if shown then 1 else 0.4 }, if shown then springInfo else nil)
+    self:_paintBars(info)
+    if not shown then
+        task.delay(lasts(info), function()
+            if not self._bubbleShown and bubble.Parent then
+                bubble.Visible = false
+            end
+        end)
+    end
+end
+
+-- The bars in the accent while something runs, quiet otherwise.
+function Pill:_paintBars(info)
+    local theme = self.window.theme
+    local lively = self._lively == true
+    local goals = {
+        BackgroundColor3 = if lively then theme.AccentStroke else theme.ContentColor,
+        BackgroundTransparency = if not self._bubbleShown then 1 elseif lively then 0 else 0.55,
+    }
+    for _, bar in self.bars or {} do
+        if info then
+            variables.tweenService:Create(bar, info, goals):Play()
+        else
+            for property, value in goals do
+                bar[property] = value
+            end
+        end
+    end
+end
+
+-- To the right of the pill, or to its left where the right has no room.
+function Pill:_placeBubble()
+    if not self.bubble then
+        return
+    end
+    local height = self:_height()
+    local home, size = self.window:_collapsedRect()
+    if self._pressed then
+        home = self.window.main.Position
+    end
+    local screen = self.window.screenGui.AbsoluteSize
+    local right = home.X.Scale * screen.X + home.X.Offset + size.X.Offset / 2
+    local flip = screen.X > 0 and right + bubbleGap + height > screen.X - 2
+    self.bubble.Size = UDim2.fromOffset(height, height)
+    self.bubble.AnchorPoint = Vector2.new(if flip then 1 else 0, 0.5)
+    self.bubble.Position = if flip then UDim2.new(0, -bubbleGap, 0.5, 0) else UDim2.new(1, bubbleGap, 0.5, 0)
+end
+
+-- The face as main lands as the pill, and as it leaves it.
+function Pill:SetShown(shown: boolean, info)
+    self.shown = shown
+    self._restedFor, self._goneFor = 0, 0
+    if shown then
+        local side = self:_height() - discInset * 2
+        self.disc.Size = UDim2.fromOffset(side, side)
+        self:_syncRunning()
+        self:_layoutValue()
+        fade(self._face, true, info)
+        self:_setBubbleShown(true, info)
+        if not self._stepping then
+            self._stepping = self.window:Connect(variables.runService.RenderStepped, function(delta)
+                self:_step(tonumber(delta) or 1 / 60)
+            end)
+        end
+        return
+    end
+    self.open, self.pinned, self._pressed = false, false, false
+    fade(self._face, false, info)
+    self:_fadeCard(false, info)
+    self:_setBubbleShown(false, info)
+    if self._stepping then
+        self.window:Disconnect(self._stepping)
+        self._stepping = nil
+    end
+end
+
+function Pill:_fadeCard(shown: boolean, info)
+    if not self.card then
+        return
+    end
+    if shown then
+        self.card.Visible = true
+    end
+    fade(self._card, shown, info)
+    self.fpsTrace:Reveal(if shown then 0 else 1, info ~= nil)
+    self.pingTrace:Reveal(if shown then 0 else 1, info ~= nil)
+    if not shown then
+        task.delay(lasts(info), function()
+            if not self.open and self.card.Parent then
+                self.card.Visible = false
+            end
+        end)
+    end
+end
+
+-- Open into the card, or fold back. Pinned stays open until a press outside it (a phone has no
+-- pointer to take away).
+function Pill:SetOpen(open: boolean, pinned: boolean?)
+    if open and (not self.card or not self.shown or self.window.animating) then
+        return
+    end
+    if open == self.open then
+        self.pinned = open and (pinned == true or self.pinned)
+        return
+    end
+    self.open = open
+    self.pinned = open and pinned == true
+    self._goneFor, self._restedFor = 0, 0
+    if open then
+        self:_refreshPlayer()
+        self:_refreshCard(false)
+        fade(self._face, false, outInfo)
+        self:_setBubbleShown(false, outInfo)
+        self:_fadeCard(true, inInfo)
+        self:_morph(morphInfo)
+    else
+        self:_fadeCard(false, outInfo)
+        self:_morph(foldInfo)
+        fade(self._face, true, inInfo)
+        self:_setBubbleShown(true, inInfo)
+    end
+end
+
+-- Words of the hub's own in place of the reading; nil goes back to it.
+function Pill:SetStatus(text: string?)
+    self.status = if text ~= nil and tostring(text) ~= "" then tostring(text) else nil
+    self:_layoutValue()
+    if self.shown and not self.open and not self.window.animating then
+        self:_morph(foldInfo)
+        self:_placeBubble()
+    end
+end
+
+function Pill:_syncRunning()
+    local lively = false
+    for _, toggle in self.window._toggles or {} do
+        if isRunning(self.window, toggle) then
+            lively = true
+            break
+        end
+    end
+    if lively ~= self._lively then
+        self._lively = lively
+        self:_paintBars(if self.shown then foldInfo else nil)
+    end
+end
+
+-- Is the pointer over the pill, the button beside it, or the card? A finger is not a pointer, and
+-- a camera that has locked the mouse has no use for it either.
+function Pill:_hovered(): boolean
+    local uis = variables.userInputService
+    if self.window:_isTouchOnly() or uis.MouseBehavior == Enum.MouseBehavior.LockCenter then
+        return false
+    end
+    local mouse = uis:GetMouseLocation()
+    local centre, size = self:_rect()
+    local dx, dy = math.abs(mouse.X - centre.X), math.abs(mouse.Y - centre.Y)
+    if dx <= size.X / 2 and dy <= size.Y / 2 then
+        return true
+    end
+    if self._bubbleShown and not self.open then
+        local side = if self.bubble.AnchorPoint.X == 0 then 1 else -1
+        local reach = side * (mouse.X - centre.X) - size.X / 2
+        return reach >= 0 and reach <= bubbleGap + size.Y and dy <= size.Y / 2
+    end
+    return false
+end
+
+function Pill:_step(delta: number)
+    if self._bubbleShown then
+        -- the bars settle into a run and out of it rather than switching
+        self._energy += ((if self._lively then 1 else 0) - self._energy) * math.min(delta * 5, 1)
+        local now = os.clock()
+        local tallest = self:_height() * 0.42
+        for index, bar in self.bars do
+            local busy = barLevel(index, now)
+            local calm = 0.1 + 0.08 * math.sin(now * 1.6 + index * 0.9)
+            local level = calm + (busy - calm) * self._energy
+            bar.Size = UDim2.fromOffset(barWidth, barWidth + 1 + level * (tallest - barWidth - 1))
+        end
+    end
+
+    if self._pressed then
+        self:_drag()
+        return
+    end
+    if not self.card or self.window.animating then
+        return
+    end
+    if self:_hovered() then
+        self._goneFor = 0
+        self._restedFor = (self._restedFor or 0) + delta
+        if not self.open and self._restedFor >= restTime then
+            self:SetOpen(true)
+        end
+    else
+        self._restedFor = 0
+        self._goneFor = (self._goneFor or 0) + delta
+        if self.open and not self.pinned and self._goneFor >= leaveTime then
+            self:SetOpen(false)
+        end
+    end
+end
+
+-- Frames are counted all the time, so the trace has a past to show the first time it is opened.
+function Pill:_sample()
+    self._frames += 1
+    local now = os.clock()
+    local elapsed = now - self._sampledAt
+    if elapsed < sampleTime then
+        return
+    end
+    self.fps = math.floor(self._frames / elapsed + 0.5)
+    self.ping = require(script.Parent.watermark)._readPing(self)
+    self._frames, self._sampledAt = 0, now
+    for history, value in { [self.fpsHistory] = self.fps, [self.pingHistory] = self.ping } do
+        table.insert(history, value)
+        if #history > sampleCount then
+            table.remove(history, 1)
+        end
+    end
+    if not self.shown then
+        return
+    end
+    self:_syncRunning()
+    if self.open then
+        self:_refreshCard(true)
+    elseif not self.status then
+        self.valueLabel.Text = self:_valueText() or ""
+    end
+end
+
+-- Follow the pointer, once it has moved enough to mean it.
+function Pill:_drag()
+    local window = self.window
+    local moved = variables.userInputService:GetMouseLocation() - self._pressedAt
+    if not self._dragged and moved.Magnitude <= dragThreshold then
+        return
+    end
+    self._dragged = true
+    local target = UDim2.fromOffset(self._mainAt.X + moved.X, self._mainAt.Y + moved.Y)
+    if window.settings and window.settings.keepOnScreen then
+        local _, size = self:_rect()
+        target = self:_fit(target, size)
+    end
+    window.main.Position = target
+    if self._bubbleShown then
+        self:_placeBubble()
+    end
+end
+
+-- A press on the pill: a tap opens the window, a drag moves the pill and is remembered. The button
+-- fires its click on any release, moved or not, so the press itself is what is followed.
+function Pill:_wire()
+    local window = self.window
+    local uis = variables.userInputService
+
+    window:Connect(variables.runService.RenderStepped, function()
+        self:_sample()
+    end)
+
+    window:Connect(window.collapsedInteract.InputBegan, function(input, processed)
+        if processed then
+            return
+        end
+        local kind = input.UserInputType
+        if kind ~= Enum.UserInputType.MouseButton1 and kind ~= Enum.UserInputType.Touch then
+            return
+        end
+        self._pressed, self._dragged = true, false
+        self._pressedAt = uis:GetMouseLocation()
+        self._mainAt = self:_rect()
+    end)
+
+    window:Connect(uis.InputEnded, function(input)
+        local kind = input.UserInputType
+        if kind ~= Enum.UserInputType.MouseButton1 and kind ~= Enum.UserInputType.Touch then
+            return
+        end
+        if not self._pressed then
+            return
+        end
+        if self._dragged then
+            -- Remember where the PILL was put, not where the window should reopen: they are two
+            -- memories, and one field for both meant dragging either moved the other.
+            local centre, size = self:_rect()
+            local height = self:size().Y.Offset
+            local spot = UDim2.fromOffset(centre.X, centre.Y - size.Y / 2 + height / 2)
+            self._pressed = false
+            window._collapsedPosition = spot
+            window:_rememberCollapsedPosition(spot)
+            self:_placeBubble()
+            return
+        end
+        self._pressed = false
+        hapticEngine.click()
+        soundEngine.click()
+        window:ToggleHide()
+    end)
+    window:Connect(uis.WindowFocusReleased, function()
+        self._pressed = false
+    end)
+
+    -- a press anywhere else folds a pinned card
+    window:Connect(uis.InputBegan, function(input)
+        local kind = input.UserInputType
+        if not self.pinned or (kind ~= Enum.UserInputType.MouseButton1 and kind ~= Enum.UserInputType.Touch) then
+            return
+        end
+        local centre, size = self:_rect()
+        local at = uis:GetMouseLocation()
+        if math.abs(at.X - centre.X) > size.X / 2 or math.abs(at.Y - centre.Y) > size.Y / 2 then
+            self:SetOpen(false)
+        end
+    end)
+
+    if self.barsInteract then
+        window:Connect(self.barsInteract.MouseButton1Click, function()
+            hapticEngine.click()
+            soundEngine.click()
+            if self.card then
+                self:SetOpen(true, true)
+            else
+                window:ToggleHide()
+            end
+        end)
+    end
+
+    window:OnThemeChanged(function()
+        self:_paintBars()
+    end)
+end
+
+-- The screen changed under a folded window: a rotated phone, a resized client.
+function Pill:refit()
+    if self.shown and not self.window.animating and not self._pressed then
+        self:_morph(foldInfo)
+        self:_placeBubble()
+    end
+end
+
+-- How far down a toast has to start to clear the pill where it sits by default.
+function Pill:toastTop(): number
+    local top = self.window:_collapsedTop()
+    return top + (if self.open then self:_cardHeight() else self:_height()) + 12
+end
+
+return Pill
+]=====]
+
 sources["components/playerdropdown"] = [=====[
 --!nonstrict
 
@@ -28789,7 +30534,7 @@ local topPadding = 20
 local bottomPadding = 20
 local regionGap = 12 -- between header, content and footer
 
-local titleSize = 18
+local titleSize = 16
 local subtitleSize = 14
 local contentSize = 14
 local headerIconSize = 16
@@ -28803,7 +30548,7 @@ local boxSidePad = 16
 local boxVerticalPad = 13
 local boxIconSize = 20
 local boxIconGap = 10
-local boxTitleSize = 15
+local boxTitleSize = 14
 local boxDescSize = 14
 local boxGap = 8
 local boxWidthInset = 10 -- boxes sit a touch narrower so they clear the scrollbar
@@ -28811,7 +30556,7 @@ local boxWidthInset = 10 -- boxes sit a touch narrower so they clear the scrollb
 -- Footer buttons.
 local buttonHeight = 40
 local buttonGap = 8
-local buttonCorner = UDim.new(1, 0) -- pill
+local buttonCorner = UDim.new(0, 8)
 local buttonTextSize = 16
 
 local backdropShown = 0.5 -- how dark the dim gets
@@ -28899,7 +30644,9 @@ function Popup:_build()
     local viewport = window.screenGui.AbsoluteSize
     self.cardWidth = if viewport.X >= 200 then math.min(cardWidth, viewport.X - 32) else cardWidth
     self.innerWidth = self.cardWidth - sidePadding * 2
-    self.contentWidth = self.innerWidth - contentInset * 2
+    -- text has no stroke to lose, so it starts right under the title
+    self.contentInsetX = if self.boxes and #self.boxes > 0 then contentInset else 0
+    self.contentWidth = self.innerWidth - self.contentInsetX * 2
     self.contentCeiling = maxContentHeight
     local hasIcon = self.icon ~= nil and self.icon ~= 0 and self.icon ~= ""
 
@@ -29202,8 +30949,8 @@ function Popup:_buildContent()
 
     -- the scroll clips, so pad the region to keep box strokes off the edge
     window:Create("UIPadding", {
-        PaddingLeft = UDim.new(0, contentInset),
-        PaddingRight = UDim.new(0, contentInset),
+        PaddingLeft = UDim.new(0, self.contentInsetX),
+        PaddingRight = UDim.new(0, self.contentInsetX),
         PaddingTop = UDim.new(0, contentInset),
         PaddingBottom = UDim.new(0, contentInset),
 
@@ -29744,7 +31491,7 @@ function Popup:_reflow(viewport)
     self._reflowing = true
     self.cardWidth = math.max(100, math.min(cardWidth, viewport.X - 32))
     self.innerWidth = math.max(60, self.cardWidth - sidePadding * 2)
-    self.contentWidth = math.max(40, self.innerWidth - contentInset * 2)
+    self.contentWidth = math.max(40, self.innerWidth - self.contentInsetX * 2)
     local hasIcon = self.icon ~= nil and self.icon ~= 0 and self.icon ~= ""
     local headerHeight = self:_measureHeader(hasIcon)
     self:_measureFooter()
@@ -29959,7 +31706,7 @@ function ProgressBar:_buildFull()
     -- than a UIFlexItem on either side (which only governs shrink/grow, not placement).
     self.container = window:Create("Frame", {
         Position = UDim2.new(0, constants.elementInset, 0, 14),
-        Size = UDim2.new(1, -40, 0, 16),
+        Size = UDim2.new(1, -constants.elementInset * 2, 0, 16),
         BackgroundTransparency = 1,
         BorderSizePixel = 0,
 
@@ -30028,7 +31775,7 @@ function ProgressBar:_buildFull()
         TextTransparency = 1, -- In = 0
 
         Parent = self.titleGroup,
-    }, { TextColor3 = "ContentColor", FontFace = "Font" })
+    }, { TextColor3 = "ContentColor", FontFace = "TitleFont" })
 
     window:Create("UIFlexItem", {
         FlexMode = Enum.UIFlexMode.Shrink,
@@ -30046,7 +31793,7 @@ function ProgressBar:_buildFull()
     })
 
     self.valueOdo = odometer.new(self.window, self.valueHost, {
-        textSize = 15,
+        textSize = 14,
         alignment = Enum.HorizontalAlignment.Right,
         transparency = 1, -- revealed to 0.5 on show, matching the slider readout
         duration = 0.28,
@@ -30055,8 +31802,8 @@ function ProgressBar:_buildFull()
 
     -- Bottom: the track
     self.track = window:Create("Frame", {
-        Position = UDim2.new(0, 20, 1, -18),
-        Size = UDim2.new(1, -40, 0, 10),
+        Position = UDim2.new(0, constants.elementInset, 1, -22),
+        Size = UDim2.new(1, -constants.elementInset * 2, 0, 8),
         BorderSizePixel = 0,
         BackgroundTransparency = 1, -- In = 0
 
@@ -30064,7 +31811,7 @@ function ProgressBar:_buildFull()
     }, { BackgroundColor3 = "SliderBackground" })
 
     window:Create("UICorner", {
-        CornerRadius = UDim.new(0, 10),
+        CornerRadius = UDim.new(1, 0),
         Parent = self.track,
     })
 
@@ -30080,22 +31827,15 @@ function ProgressBar:_buildFull()
     })
 
     window:Create("UICorner", {
-        CornerRadius = UDim.new(0, 10),
+        CornerRadius = UDim.new(1, 0),
         Parent = self.progress,
     })
 
     window:Create("UIGradient", {
-        Offset = Vector2.new(0, 0.5),
-        Rotation = 2,
-        Transparency = NumberSequence.new({
-            NumberSequenceKeypoint.new(0, 0.85),
-            NumberSequenceKeypoint.new(1, 0),
-        }),
+        Rotation = 180, -- the slider's fill
 
         Parent = self.progress,
     }, { Color = { "SliderProgress", functions.toColorSequence } })
-
-    self.progressGlow = window:CreateGlow(self.progress, "AccentColor", 16, 1)
 
     self:_renderProgress()
 end
@@ -30132,8 +31872,6 @@ function ProgressBar:Set(value, skipAnimation)
     self._lastValue = value
 end
 
-local glowReveal = TweenInfo.new(0.4, Enum.EasingStyle.Exponential, Enum.EasingDirection.Out, 0, false, 0.35)
-
 function ProgressBar:_setShown(shown, animate)
     local w = self.window
     if shown then
@@ -30143,7 +31881,6 @@ function ProgressBar:_setShown(shown, animate)
         if self.valueOdo then
             self.valueOdo:reveal(0.5, animate)
         end
-        w:_reveal(self.progressGlow, { Transparency = math.max(0.55, w.theme.AccentGlow) }, animate, glowReveal)
     else
         w:_hideCommon(self, animate)
         w:_reveal(self.track, { BackgroundTransparency = 1 }, animate)
@@ -30151,18 +31888,7 @@ function ProgressBar:_setShown(shown, animate)
         if self.valueOdo then
             self.valueOdo:reveal(1, animate)
         end
-        w:_reveal(self.progressGlow, { Transparency = 1 }, animate, glowReveal)
     end
-end
-
-function ProgressBar:_refreshTheme()
-    variables.tweenService
-        :Create(
-            self.progressGlow,
-            TweenInfo.new(0.5, Enum.EasingStyle.Quint, Enum.EasingDirection.Out),
-            { Transparency = math.max(0.55, self.window.theme.AccentGlow) }
-        )
-        :Play()
 end
 
 moveable(ProgressBar)
@@ -30212,11 +31938,13 @@ local locale = require(utility.locale)
 local hapticEngine = require(utility.HapticEngine)
 local soundEngine = require(utility.sound)
 local presentation = require(utility.itemPresentation)
+local colors = require(utility.colors)
+local image = require(utility.image)
 
-local defaultRowHeight = 38
-local rowGap = 6
+local defaultRowHeight = 40
+local rowGap = 4
 local rowInset = 2
-local sidePadding = 15
+local sidePadding = constants.elementInset
 local headerTop = 15
 local headerHeight = 16
 local headerGap = 14
@@ -30224,18 +31952,26 @@ local emptyHeight = 62 -- room for the empty state's icon over its line of text
 local listLoadingGrace = 2.5 -- how long a list built empty waits for its items before it is just empty
 local gripDotSize = 3
 local gripDotGap = 3
-local badgeSize = 20
+-- the places: numbers on a line down the left, which stay put while the rows move past them
+local badgeSize = 22
+local placeRoom = badgeSize + 10
+local thumbnailSize = 36
+local removeRoom = 34
+local moveSize = 28
+local switchWidth, switchHeight = 34, 18
+local switchKnob = 14
+local switchRoom = switchWidth + 10
 
 -- A displaced row settles fast and Quint-Out, so it's already where the eye expects by the time
 -- the cursor arrives. The dragged row itself never tweens - see _follow.
+local liftLayers = 30
 local settleInfo = TweenInfo.new(0.18, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
 local liftInfo = TweenInfo.new(0.16, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
 
--- Row surface transparencies. A dragged row is the only one that reads as solid, which is what
--- makes it legible as "the thing in your hand" while it passes over the others.
-local rowRest = 0.93
-local rowHover = 0.88
-local rowLift = 0.82
+-- Row surface transparencies. A dragged row is the only one that is solid, which is what makes it
+-- legible as "the thing in your hand" while it passes over the others.
+local rowRest = 0.94
+local rowHover = 0.89
 
 -- Accepts "Auto Farm", or { id = "farm", name = "Auto Farm", icon = ..., color = ... }. A bare
 -- string is its own id: the common case shouldn't need a table.
@@ -30256,6 +31992,7 @@ local function normalise(entry)
             subtitle = entry.subtitle or entry.Subtitle,
             badges = entry.badges or entry.Badges or {},
             enabled = functions.readBool(entry, "enabled", true),
+            on = functions.readBool(entry, "on", true),
             disabledReason = entry.disabledReason or entry.DisabledReason,
         }
     end
@@ -30292,11 +32029,14 @@ function ReorderList.new(tab, properties)
         entries = {}, -- ordered { id, name, icon?, color? }
         rich = functions.readBool(properties, "rich", false),
         showMoveButtons = functions.readBool(properties, "showMoveButtons", false),
+        -- a switch on every row: a step can sit a run out without losing its place
+        switches = functions.readBool(properties, "switches", false),
         maxHeight = properties.maxHeight or properties.MaxHeight,
         onSelect = properties.onSelect or properties.OnSelect,
         selectedId = nil,
         _selectionListeners = {},
         rows = {}, -- parallel to entries, same index
+        places = {}, -- the numbered places the rows sit at, same index
         value = {}, -- ordered ids
         -- A restored order that still names items the list does not have yet (see _deserialize).
         -- nil until a restore needs it.
@@ -30348,12 +32088,12 @@ function ReorderList:_decorateRow(row, contentX, rightInset)
     row._contentX = contentX
     row._rightInset = rightInset
     if entry.image then
-        row.thumbnail = presentation.thumbnail(w, self, row.frame, 32, function(signal, fn)
+        row.thumbnail = presentation.thumbnail(w, self, row.frame, thumbnailSize, function(signal, fn)
             self:_rowConnect(row, signal, fn)
         end)
-        row.thumbnail.frame.Position = UDim2.new(0, contentX, 0.5, -16)
+        row.thumbnail.frame.Position = UDim2.new(0, contentX, 0.5, -thumbnailSize / 2)
         row.thumbnail:Set(entry.image, entry.name)
-        contentX += 40
+        contentX += thumbnailSize + 10
     end
     row.title.FontFace = w.theme.TitleFont
     w.themeProperties[row.title].FontFace = "TitleFont"
@@ -30381,12 +32121,14 @@ function ReorderList:_decorateRow(row, contentX, rightInset)
     row.badgeHost = host
     w:Create("UIListLayout", {
         FillDirection = Enum.FillDirection.Horizontal,
+        HorizontalAlignment = Enum.HorizontalAlignment.Right,
+        VerticalAlignment = Enum.VerticalAlignment.Center,
         SortOrder = Enum.SortOrder.LayoutOrder,
         Padding = UDim.new(0, 4),
         Parent = host,
     })
     for _, badge in entry.badges or {} do
-        table.insert(row.badges, presentation.badge(w, host, badge, 16))
+        table.insert(row.badges, presentation.badge(w, host, badge, 20))
     end
     self:_rowConnect(row, host:GetPropertyChangedSignal("AbsoluteSize"), function()
         for _, badge in row.badges do
@@ -30402,41 +32144,65 @@ function ReorderList:_layoutRichRow(row)
     if row.thumbnail then
         row.thumbnail.frame.Visible = not narrow
         if not narrow then
-            x += 40
+            x += thumbnailSize + 10
         end
     end
     local right = row._rightInset - (if narrow and self.showMoveButtons then 30 else 0)
     local badgeWidth = if #row.badges > 0 then math.clamp(width * 0.24, 72, 124) else 0
-    row.title.Position = UDim2.fromOffset(x, 6)
-    row.title.Size = UDim2.new(1, -(x + right + badgeWidth + (if badgeWidth > 0 then 8 else 0)), 0, 18)
-    row.subtitle.Position = UDim2.fromOffset(x, 27)
-    row.subtitle.Size = UDim2.new(1, -(x + right), 0, 17)
-    row.badgeHost.AnchorPoint = Vector2.new(1, 0)
-    row.badgeHost.Position = UDim2.new(1, -right, 0, 7)
-    row.badgeHost.Size = UDim2.fromOffset(badgeWidth, 16)
+    local textWidth = UDim.new(1, -(x + right + badgeWidth + (if badgeWidth > 0 then 8 else 0)))
+    -- a name with nothing to add sits in the middle of its row
+    if row.subtitle.Text == "" then
+        row.title.Position = UDim2.fromOffset(x, 0)
+        row.title.Size = UDim2.new(textWidth, UDim.new(1, 0))
+    else
+        row.title.Position = UDim2.new(0, x, 0.5, -18)
+        row.title.Size = UDim2.new(textWidth, UDim.new(0, 18))
+    end
+    row.subtitle.Position = UDim2.new(0, x, 0.5, 2)
+    row.subtitle.Size = UDim2.new(textWidth, UDim.new(0, 14))
+    row.badgeHost.AnchorPoint = Vector2.new(1, 0.5)
+    row.badgeHost.Position = UDim2.new(1, -(right + 6), 0.5, 0)
+    row.badgeHost.Size = UDim2.fromOffset(badgeWidth, 20)
     for index, button in row.moves or {} do
+        local edge = self:_movesRight()
         button.Position = if narrow
-            then UDim2.new(1, -(if self.removable then 36 else 4), if index == 1 then 0.25 else 0.75, 0)
-            else UDim2.new(1, -(if self.removable then 36 else 4) - (2 - index) * 30, 0.5, 0)
-        button.Size = if narrow then UDim2.fromOffset(24, 22) else UDim2.fromOffset(26, 26)
+            then UDim2.new(1, -edge, if index == 1 then 0.27 else 0.73, 0)
+            else UDim2.new(1, -edge - (2 - index) * moveSize, 0.5, 0)
+        button.Size = UDim2.fromOffset(moveSize, if narrow then 22 else moveSize)
     end
 end
+
+-- How far the arrows stand off the row's right edge: past the switch and the remove button.
+function ReorderList:_movesRight(): number
+    return 6 + (if self.removable then removeRoom - 6 else 0) + (if self.switches then switchRoom + 4 else 0)
+end
+
 function ReorderList:_buildMoveButtons(row)
-    row.moves = {}
+    row.moves, row.moveGlyphs = {}, {}
     for index, delta in { -1, 1 } do
         local button = self.window:Create("TextButton", {
             Name = if delta < 0 then "MoveUp" else "MoveDown",
-            Text = if delta < 0 then "↑" else "↓",
-            TextSize = 17,
             AutoButtonColor = false,
-            Size = UDim2.fromOffset(28, 30),
+            Size = UDim2.fromOffset(moveSize, moveSize),
             AnchorPoint = Vector2.new(1, 0.5),
-            Position = UDim2.new(1, -(if self.removable then 36 else 4) - (2 - index) * 30, 0.5, 0),
+            Position = UDim2.new(1, -self:_movesRight() - (2 - index) * moveSize, 0.5, 0),
             BackgroundTransparency = 1,
+            Text = "",
             ZIndex = 5,
             Parent = row.frame,
-        }, { TextColor3 = "ContentColor", FontFace = "Font" })
-        self.window:Create("UICorner", { CornerRadius = UDim.new(0, 7), Parent = button })
+        })
+        local glyph = self.window:Create("ImageLabel", {
+            Size = UDim2.fromOffset(16, 16),
+            Position = UDim2.fromScale(0.5, 0.5),
+            AnchorPoint = Vector2.new(0.5, 0.5),
+            BackgroundTransparency = 1,
+            ImageTransparency = 1, -- In = 0.25, set by _layout
+            ZIndex = 5,
+            Parent = button,
+        }, { ImageColor3 = "ContentColor" })
+        image.assign(glyph, "Image", if delta < 0 then "lucide:chevron-up" else "lucide:chevron-down")
+        row.moveGlyphs[index] = glyph
+        self.window:Create("UICorner", { CornerRadius = UDim.new(0, 8), Parent = button })
         self:_rowConnect(row, button.MouseEnter, function()
             if row.entry.enabled ~= false and not self.locked then
                 button.BackgroundColor3 = self.window.theme.ContentColor
@@ -30461,9 +32227,6 @@ function ReorderList:_showDecorations(row, shown)
     end
     for _, badge in row.badges or {} do
         badge:Show(shown)
-    end
-    for _, button in row.moves or {} do
-        button.TextTransparency = if not shown then 1 elseif row.entry.enabled == false then 0.65 else 0.1
     end
 end
 function ReorderList:GetSelectedItem()
@@ -30504,6 +32267,7 @@ function ReorderList:SelectItem(id, silent)
     for _, row in self.rows do
         self:_applyRowVisual(row, "rest")
     end
+    self:_paintPlaces(true)
     if not silent then
         if self.onSelect then
             self.window:_runGuarded(self, self.onSelect, id)
@@ -30542,8 +32306,7 @@ function ReorderList:MoveItem(id, index)
     table.insert(self.rows, index, table.remove(self.rows, from))
     self:_syncValue()
     self:_layout(nil)
-    self.window:_runGuarded(self, self.callback, self:Get())
-    self.window:_persist(self)
+    self:_changed()
     return true
 end
 function ReorderList:_autoScroll(pointerY, dt, scale)
@@ -30591,10 +32354,11 @@ function ReorderList:_refreshTheme()
         self:_showDecorations(row, self._shown ~= false)
         self:_applyRowVisual(row, "rest")
     end
+    self:_paintPlaces(true)
 end
 
 function ReorderList:_slot(): number
-    return self.rowHeight + (if self.rich then 4 else rowGap)
+    return self.rowHeight + rowGap
 end
 
 function ReorderList:_build()
@@ -30639,7 +32403,7 @@ function ReorderList:_build()
         TextTransparency = 1, -- In = 0
 
         Parent = self.main,
-    }, { TextColor3 = "ContentColor", FontFace = "Font" })
+    }, { TextColor3 = "ContentColor", FontFace = "TitleFont" })
 
     -- The row stack. Deliberately layout-free (see this file's header): _layout writes every
     -- child's Position and nothing else ever touches it.
@@ -30651,36 +32415,41 @@ function ReorderList:_build()
         ClipsDescendants = true,
         ScrollingDirection = Enum.ScrollingDirection.Y,
         Name = "Stack",
-        Size = UDim2.new(1, -(sidePadding * 2), 0, 0),
-        Position = UDim2.new(0, sidePadding, 0, headerTop + headerHeight + headerGap),
+        -- wider by its own inset, so what is in it lines up with the title
+        Size = UDim2.new(1, -(sidePadding - rowInset) * 2, 0, 0),
+        Position = UDim2.new(0, sidePadding - rowInset, 0, headerTop + headerHeight + headerGap),
         BackgroundTransparency = 1,
         BorderSizePixel = 0,
 
         Parent = self.main,
     })
 
-    if self.rich then
-        self.dropTarget = window:Create("Frame", {
-            Name = "DropTarget",
-            Size = UDim2.new(1, -2 * rowInset, 0, 2),
+    if self.showIndex then
+        self.placeLine = window:Create("Frame", {
+            Name = "Line",
+            AnchorPoint = Vector2.new(0.5, 0),
             BorderSizePixel = 0,
-            Visible = false,
-            ZIndex = 35,
+
+            BackgroundTransparency = 1, -- In = 0.88
+
             Parent = self.stack,
-        }, { BackgroundColor3 = "AccentStroke" })
-        self.dropLabel = window:Create("TextLabel", {
-            Text = "",
-            TextSize = 11,
-            RichText = false,
-            AnchorPoint = Vector2.new(1, 0),
-            Position = UDim2.new(1, 0, 0, 4),
-            Size = UDim2.fromOffset(78, 18),
-            BorderSizePixel = 0,
-            ZIndex = 36,
-            Parent = self.dropTarget,
-        }, { BackgroundColor3 = "StatBackground", TextColor3 = "AccentStroke", FontFace = "Font" })
-        window:Create("UICorner", { CornerRadius = UDim.new(0, 5), Parent = self.dropLabel })
+        }, { BackgroundColor3 = "ContentColor" })
     end
+    -- the place a dragged row would land in, lit where the others have made room for it
+    self.dropTarget = window:Create("Frame", {
+        Name = "DropTarget",
+        Size = self:_rowSize(),
+        BorderSizePixel = 0,
+        BackgroundTransparency = 0.88,
+        Visible = false,
+        Parent = self.stack,
+    }, { BackgroundColor3 = "AccentColor" })
+    window:Create("UICorner", { Parent = self.dropTarget }, { CornerRadius = "FieldCornerRadius" })
+    window:Create(
+        "UIStroke",
+        { Transparency = 0.45, ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Parent = self.dropTarget },
+        { Color = "AccentStroke" }
+    )
     self.empty = window:_buildEmptyState(self.stack, {
         icon = self.emptyIcon,
         text = self.emptyText,
@@ -30703,6 +32472,81 @@ function ReorderList:_build()
             self:_endDrag()
         end
     end)
+end
+
+function ReorderList:_rowLeft(): number
+    return rowInset + (if self.showIndex then placeRoom else 0)
+end
+
+function ReorderList:_rowSize(): UDim2
+    return UDim2.new(1, -(self:_rowLeft() + rowInset), 0, self.rowHeight)
+end
+
+-- As many numbered places as there are rows, and the line that joins them.
+function ReorderList:_syncPlaces()
+    if not self.showIndex then
+        return
+    end
+    local window, count, slot = self.window, #self.rows, self:_slot()
+    for index = #self.places, count + 1, -1 do
+        window:DestroySubtree(self.places[index].disc)
+        self.places[index] = nil
+    end
+    for index = #self.places + 1, count do
+        local disc = window:Create("Frame", {
+            Name = "Place",
+            Size = UDim2.fromOffset(badgeSize, badgeSize),
+            Position = UDim2.fromOffset(rowInset, rowInset + (index - 1) * slot + (self.rowHeight - badgeSize) / 2),
+            BorderSizePixel = 0,
+
+            BackgroundTransparency = 1, -- In = 0
+
+            Parent = self.stack,
+        })
+        window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = disc })
+        local label = window:Create("TextLabel", {
+            Text = tostring(index),
+            Size = UDim2.fromScale(1, 1),
+            BackgroundTransparency = 1,
+            BorderSizePixel = 0,
+            TextSize = 12,
+
+            TextTransparency = 1, -- In = 0
+
+            Parent = disc,
+        }, { FontFace = "TitleFont" })
+        self.places[index] = { disc = disc, label = label }
+    end
+    self.placeLine.Visible = count > 1
+    self.placeLine.Position = UDim2.fromOffset(rowInset + badgeSize / 2, rowInset + self.rowHeight / 2)
+    self.placeLine.Size = UDim2.fromOffset(2, math.max(count - 1, 0) * slot)
+end
+
+-- The place being dragged to, or holding the chosen row, is lit.
+function ReorderList:_paintPlaces(animate: boolean?)
+    local theme, shown = self.window.theme, self._shown == true
+    for index, place in self.places do
+        local row = self.rows[index]
+        local lit = self._dragIndex == index or (row ~= nil and self.selectedId == row.entry.id)
+        local off = row ~= nil and self:_isOff(row.entry)
+        local fill = if lit then theme.AccentColor else theme.NeutralButton
+        self.window:_reveal(place.disc, {
+            BackgroundColor3 = fill,
+            BackgroundTransparency = if shown then 0 else 1,
+        }, animate)
+        self.window:_reveal(place.label, {
+            TextColor3 = if lit then colors.contrastText(fill) else theme.ContentColor,
+            TextTransparency = if not shown then 1 elseif off and not lit then 0.55 else 0,
+        }, animate)
+    end
+    if self.placeLine then
+        self.window:_reveal(self.placeLine, { BackgroundTransparency = if shown then 0.88 else 1 }, animate)
+    end
+end
+
+-- Out of the run: switched off by the player, or not available at all.
+function ReorderList:_isOff(entry): boolean
+    return entry.enabled == false or (self.switches and entry.on == false)
 end
 
 -- Six dots in two columns: the universally-read "grab me" affordance, drawn rather than an
@@ -30756,9 +32600,8 @@ function ReorderList:_buildRow(entry, index)
 
     row.frame = window:Create("Frame", {
         Name = entry.name,
-        Size = UDim2.new(1, -2 * rowInset, 0, self.rowHeight),
-        Position = UDim2.fromOffset(rowInset, rowInset + (index - 1) * self:_slot()),
-        BackgroundColor3 = Color3.fromRGB(255, 255, 255),
+        Size = self:_rowSize(),
+        Position = UDim2.fromOffset(self:_rowLeft(), rowInset + (index - 1) * self:_slot()),
         BorderSizePixel = 0,
 
         BackgroundTransparency = 1, -- In = rowRest
@@ -30766,56 +32609,20 @@ function ReorderList:_buildRow(entry, index)
         Parent = self.stack,
     })
 
-    window:Create("UICorner", { CornerRadius = UDim.new(0, 10), Parent = row.frame })
+    window:Create("UICorner", { Parent = row.frame }, { CornerRadius = "FieldCornerRadius" })
 
     row.stroke = window:Create("UIStroke", {
         Thickness = 1,
         ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
 
-        Transparency = 1, -- In = 0.85
+        Transparency = 1,
 
         Parent = row.frame,
-    }, { Color = "ElementStroke" })
+    })
 
     row.grip, row.gripDots = self:_buildGrip(row.frame)
 
     local contentX = 12 + gripDotSize * 2 + gripDotGap + 10
-
-    if self.showIndex then
-        row.badge = window:Create("Frame", {
-            Name = "Index",
-            Size = UDim2.fromOffset(badgeSize, badgeSize),
-            Position = UDim2.new(0, contentX, 0.5, 0),
-            AnchorPoint = Vector2.new(0, 0.5),
-            BackgroundColor3 = entry.color or Color3.fromRGB(255, 255, 255),
-            BorderSizePixel = 0,
-
-            BackgroundTransparency = 1, -- In = 0.88 (or 0.78 when the entry carries a colour)
-
-            Parent = row.frame,
-        })
-        window:Create("UICorner", { CornerRadius = UDim.new(0, 6), Parent = row.badge })
-
-        row.badgeLabel = window:Create("TextLabel", {
-            Text = tostring(index),
-            Size = UDim2.fromScale(1, 1),
-            BackgroundTransparency = 1,
-            BorderSizePixel = 0,
-            TextSize = 13,
-
-            TextTransparency = 1, -- In = 0.25
-
-            Parent = row.badge,
-        }, {
-            TextColor3 = if entry.color then nil else "ContentColor",
-            FontFace = "Font",
-        })
-        if entry.color then
-            row.badgeLabel.TextColor3 = entry.color
-        end
-
-        contentX += badgeSize + 10
-    end
 
     if entry.icon then
         row.iconLabel = window:Create("ImageLabel", {
@@ -30829,11 +32636,34 @@ function ReorderList:_buildRow(entry, index)
             ImageTransparency = 1, -- In = 0.15
 
             Parent = row.frame,
-        }, { ImageColor3 = "ContentColor" })
-        contentX += 22
+        }, { ImageColor3 = if entry.color then nil else "ContentColor" })
+        contentX += 24
+    end
+    if entry.color then
+        if row.iconLabel then
+            row.iconLabel.ImageColor3 = entry.color
+        elseif not (self.rich and entry.image) then
+            row.colorDot = window:Create("Frame", {
+                Name = "Colour",
+                Size = UDim2.fromOffset(8, 8),
+                Position = UDim2.new(0, contentX, 0.5, 0),
+                AnchorPoint = Vector2.new(0, 0.5),
+                BackgroundColor3 = entry.color,
+                BorderSizePixel = 0,
+
+                BackgroundTransparency = 1, -- In = 0
+
+                Parent = row.frame,
+            })
+            window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = row.colorDot })
+            contentX += 16
+        end
     end
 
-    local rightInset = (if self.removable then 38 else 12) + (if self.showMoveButtons then 62 else 0)
+    local rightInset = 12
+        + (if self.removable then removeRoom - 8 else 0)
+        + (if self.switches then switchRoom else 0)
+        + (if self.showMoveButtons then moveSize * 2 + 2 else 0)
 
     row.title = window:Create("TextLabel", {
         Text = locale.t(entry.name),
@@ -30841,11 +32671,11 @@ function ReorderList:_buildRow(entry, index)
         Position = UDim2.new(0, contentX, 0, 0),
         BackgroundTransparency = 1,
         BorderSizePixel = 0,
-        TextSize = 15,
+        TextSize = 14,
         TextXAlignment = Enum.TextXAlignment.Left,
         TextTruncate = Enum.TextTruncate.AtEnd,
 
-        TextTransparency = 1, -- In = 0.1
+        TextTransparency = 1, -- In = 0
 
         Parent = row.frame,
     }, { TextColor3 = "ContentColor", FontFace = "Font" })
@@ -30854,8 +32684,8 @@ function ReorderList:_buildRow(entry, index)
         row.removeButton = window:Create("TextButton", {
             Name = "Remove",
             Text = "",
-            Size = UDim2.fromOffset(22, 22),
-            Position = UDim2.new(1, -10, 0.5, 0),
+            Size = UDim2.fromOffset(28, 28),
+            Position = UDim2.new(1, -5, 0.5, 0),
             AnchorPoint = Vector2.new(1, 0.5),
             BackgroundTransparency = 1,
             BorderSizePixel = 0,
@@ -30863,25 +32693,30 @@ function ReorderList:_buildRow(entry, index)
 
             Parent = row.frame,
         })
-        window:Create("UICorner", { CornerRadius = UDim.new(0, 6), Parent = row.removeButton })
 
-        row.removeGlyph = window:Create("TextLabel", {
-            Text = "\u{00D7}",
-            Size = UDim2.fromScale(1, 1),
+        row.removeGlyph = window:Create("ImageLabel", {
+            Size = UDim2.fromOffset(14, 14),
+            Position = UDim2.fromScale(0.5, 0.5),
+            AnchorPoint = Vector2.new(0.5, 0.5),
             BackgroundTransparency = 1,
             BorderSizePixel = 0,
-            TextSize = 18,
 
-            TextTransparency = 1, -- In = 0.55
+            ImageTransparency = 1, -- In = 0.5
 
             Parent = row.removeButton,
-        }, { TextColor3 = "ContentColor", FontFace = "Font" })
+        }, { ImageColor3 = "ContentColor" })
+        image.assign(row.removeGlyph, "Image", "lucide:x")
 
+        -- it is the one thing on the row that cannot be undone, so it turns red under the pointer
         self:_rowConnect(row, row.removeButton.MouseEnter, function()
-            variables.tweenService:Create(row.removeGlyph, liftInfo, { TextTransparency = 0.1 }):Play()
+            variables.tweenService
+                :Create(row.removeGlyph, liftInfo, { ImageTransparency = 0, ImageColor3 = window.theme.DangerText })
+                :Play()
         end)
         self:_rowConnect(row, row.removeButton.MouseLeave, function()
-            variables.tweenService:Create(row.removeGlyph, liftInfo, { TextTransparency = 0.55 }):Play()
+            variables.tweenService
+                :Create(row.removeGlyph, liftInfo, { ImageTransparency = 0.5, ImageColor3 = window.theme.ContentColor })
+                :Play()
         end)
         self:_rowConnect(row, row.removeButton.MouseButton1Click, function()
             if self.locked then
@@ -30889,6 +32724,10 @@ function ReorderList:_buildRow(entry, index)
             end
             self:RemoveItem(entry.id)
         end)
+    end
+
+    if self.switches then
+        self:_buildRowSwitch(row)
     end
 
     if self.rich then
@@ -30906,6 +32745,9 @@ function ReorderList:_buildRow(entry, index)
 
         Parent = row.frame,
     })
+    if row.switch then
+        row.switch.interact.ZIndex = row.interact.ZIndex + 1
+    end
     if row.removeButton then
         row.removeButton.ZIndex = row.interact.ZIndex + 1
         row.removeGlyph.ZIndex = row.removeButton.ZIndex
@@ -30961,43 +32803,161 @@ function ReorderList:_buildRow(entry, index)
     return row
 end
 
--- rest / hover / lift, as one place so a drag never leaves a row half-styled.
-function ReorderList:_applyRowVisual(row, state)
+-- rest / hover / lift, and hidden, as one place so nothing ever leaves a row half-styled.
+function ReorderList:_applyRowVisual(row, state, animate: boolean?)
     if not row.frame or not row.frame.Parent then
         return
     end
-    local ts = variables.tweenService
-    local selected = self.rich and self.selectedId == row.entry.id
-    local background = if state == "lift"
-        then rowLift
-        elseif selected then 0.89
-        elseif state == "hover" then rowHover
-        else rowRest
-    local stroke = if state == "lift" then 0.25 elseif selected then 0.35 elseif state == "hover" then 0.7 else 0.85
-    if self.rich then
-        row.frame.BackgroundColor3 = self.window.theme.ContentColor
-        background = if state == "lift" then 0.88 elseif selected then 0.94 elseif state == "hover" then 0.95 else 0.98
-        stroke = if state == "lift" then 0.25 elseif selected then 0.45 elseif state == "hover" then 0.8 else 1
+    local w, theme = self.window, self.window.theme
+    local entry, shown = row.entry, self._shown == true
+    local selected = self.selectedId == entry.id
+    local lifted = state == "lift"
+    local faded = self:_isOff(entry) and not lifted
+    local outlined = (theme.ElementStrokeTransparency or 1) < 0.5
+    animate = animate ~= false
+    local function visible(transparency: number): number
+        return if shown then transparency else 1
+    end
+    local function paint(instance, properties)
+        if instance then
+            w:_reveal(instance, properties, animate, liftInfo)
+        end
     end
 
-    ts:Create(row.frame, liftInfo, { BackgroundTransparency = background }):Play()
-    ts:Create(row.stroke, liftInfo, {
-        Transparency = stroke,
-        Color = if state == "lift" or self.selectedId == row.entry.id
-            then self.window.theme.AccentStroke
-            else self.window.theme.ElementStroke,
-    }):Play()
-
-    if row.badgeLabel and self.rich then
-        row.badge.BackgroundTransparency = 1
-        row.badgeLabel.FontFace = self.window.theme.TitleFont
-        row.badgeLabel.TextColor3 = row.entry.color
-            or (if selected then self.window.theme.AccentStroke else self.window.theme.ContentColor)
-    end
-    local dotTransparency = if state == "rest" then 0.65 else 0.25
+    local fill = if state == "hover" then rowHover else rowRest
+    paint(row.frame, {
+        BackgroundColor3 = if lifted
+            then theme.NeutralButtonHover
+            elseif selected then theme.AccentColor
+            else theme.ContentColor,
+        BackgroundTransparency = visible(if lifted then 0 elseif selected then fill - 0.1 else fill),
+    })
+    paint(row.stroke, {
+        Color = if lifted or selected then theme.AccentStroke else theme.ElementStroke,
+        Transparency = visible(
+            if lifted or selected then 0 elseif outlined then theme.ElementStrokeTransparency else 1
+        ),
+    })
+    paint(row.title, { TextTransparency = visible(if faded then 0.5 else 0) })
+    paint(row.iconLabel, { ImageTransparency = visible(if faded then 0.6 else 0.1) })
+    paint(row.colorDot, { BackgroundTransparency = visible(if faded then 0.6 else 0) })
+    paint(row.removeGlyph, { ImageTransparency = visible(0.5) })
+    -- a row that cannot be moved has nothing to grab
+    local grab = if entry.enabled == false then 0.9 elseif state == "rest" then 0.6 else 0.2
     for _, dot in row.gripDots do
-        ts:Create(dot, liftInfo, { BackgroundTransparency = dotTransparency }):Play()
+        paint(dot, { BackgroundTransparency = visible(grab) })
     end
+    if row.switch then
+        local track, trackFade, knob, knobFade = colors.switchLook(theme, entry.on ~= false)
+        paint(row.switch.track, { BackgroundColor3 = track, BackgroundTransparency = visible(trackFade) })
+        paint(row.switch.knob, {
+            BackgroundColor3 = knob,
+            BackgroundTransparency = visible(knobFade),
+            Position = UDim2.new(
+                if entry.on ~= false then 1 else 0,
+                if entry.on ~= false then -(switchKnob + 2) else 2,
+                0.5,
+                0
+            ),
+        })
+    end
+end
+
+function ReorderList:_buildRowSwitch(row)
+    local window = self.window
+    local track = window:Create("Frame", {
+        Name = "Switch",
+        Size = UDim2.fromOffset(switchWidth, switchHeight),
+        Position = UDim2.new(1, -(12 + (if self.removable then removeRoom - 8 else 0)), 0.5, 0),
+        AnchorPoint = Vector2.new(1, 0.5),
+        BorderSizePixel = 0,
+
+        BackgroundTransparency = 1,
+
+        Parent = row.frame,
+    })
+    window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = track })
+    local knob = window:Create("Frame", {
+        Name = "Knob",
+        Size = UDim2.fromOffset(switchKnob, switchKnob),
+        Position = UDim2.new(0, 2, 0.5, 0),
+        AnchorPoint = Vector2.new(0, 0.5),
+        BorderSizePixel = 0,
+
+        BackgroundTransparency = 1,
+
+        Parent = track,
+    })
+    window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = knob })
+    local interact = window:Create("TextButton", {
+        Name = "SwitchHit",
+        Text = "",
+        Size = UDim2.new(1, 10, 1, 12),
+        Position = UDim2.fromScale(0.5, 0.5),
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        BackgroundTransparency = 1,
+        AutoButtonColor = false,
+        Parent = track,
+    })
+    row.switch = { track = track, knob = knob, interact = interact }
+    self:_rowConnect(row, interact.MouseButton1Click, function()
+        if self.locked or self._busy or row.entry.enabled == false then
+            return
+        end
+        hapticEngine.click()
+        soundEngine.click()
+        self:SetItemOn(row.entry.id, row.entry.on == false)
+    end)
+end
+
+-- Switch one item on or off, keeping its place. False for an id the list does not hold.
+function ReorderList:SetItemOn(id, on: boolean, skipCallback: boolean?): boolean
+    id = tostring(id)
+    for index, entry in self.entries do
+        if entry.id == id then
+            on = on ~= false
+            if (entry.on ~= false) == on then
+                return true
+            end
+            entry.on = on
+            local row = self.rows[index]
+            if row then
+                self:_applyRowVisual(row, if row.hovered then "hover" else "rest")
+            end
+            self:_paintPlaces(true)
+            if not skipCallback then
+                self:_changed()
+            end
+            return true
+        end
+    end
+    return false
+end
+
+function ReorderList:IsItemOn(id): boolean
+    id = tostring(id)
+    for _, entry in self.entries do
+        if entry.id == id then
+            return not self:_isOff(entry)
+        end
+    end
+    return false
+end
+
+-- The order without what is switched off or unavailable: what there is to run.
+function ReorderList:GetActive(): { string }
+    local ids = {}
+    for _, entry in self.entries do
+        if not self:_isOff(entry) then
+            table.insert(ids, entry.id)
+        end
+    end
+    return ids
+end
+
+function ReorderList:_changed()
+    self.window:_runGuarded(self, self.callback, self:Get(), self:GetActive())
+    self.window:_persist(self)
 end
 
 -- Write every row's Position from its index. `skip` is the row the cursor owns: its position is
@@ -31005,11 +32965,20 @@ end
 function ReorderList:_layout(skip, instant)
     local slot = self:_slot()
     for index, row in self.rows do
-        if row.badgeLabel then
-            row.badgeLabel.Text = tostring(index)
+        local place = self.places[index]
+        if place then
+            row.badge, row.badgeLabel = place.disc, place.label
+        end
+        for direction, glyph in row.moveGlyphs or {} do
+            -- nothing above the first, nothing below the last
+            local ends = if direction == 1 then index == 1 else index == #self.rows
+            glyph.ImageTransparency = if self._shown ~= true
+                then 1
+                elseif ends or row.entry.enabled == false then 0.8
+                else 0.25
         end
         if row ~= skip then
-            local goal = UDim2.fromOffset(rowInset, rowInset + (index - 1) * slot)
+            local goal = UDim2.fromOffset(self:_rowLeft(), rowInset + (index - 1) * slot)
             if instant then
                 row.frame.Position = goal
             else
@@ -31017,6 +32986,7 @@ function ReorderList:_layout(skip, instant)
             end
         end
     end
+    self:_paintPlaces(not instant)
 end
 
 function ReorderList:_syncHeight()
@@ -31032,7 +33002,7 @@ function ReorderList:_syncHeight()
     local height = if self.maxHeight
         then math.min(stackHeight, math.max(self.maxHeight, self.rowHeight + 2 * rowInset))
         else stackHeight
-    self.stack.Size = UDim2.new(1, -(sidePadding * 2), 0, height)
+    self.stack.Size = UDim2.new(1, -(sidePadding - rowInset) * 2, 0, height)
     self.stack.CanvasSize = UDim2.fromOffset(0, stackHeight)
     self.main.Size = UDim2.new(1, -20, 0, headerTop + headerHeight + headerGap + height + sidePadding)
     self.empty.frame.Visible = count == 0 and not placeholders
@@ -31065,6 +33035,7 @@ function ReorderList:_rebuildRows()
     end
 
     self:_syncValue()
+    self:_syncPlaces()
     self:_syncHeight()
     self:_layout(nil, true)
 
@@ -31072,7 +33043,7 @@ function ReorderList:_rebuildRows()
     -- transparent, the same way a late element does. Not on the construction pass though: the
     -- container reveals the whole element itself once it has registered it, and revealing here
     -- first would race that with a second tween on the same properties.
-    if self._built and not self.window.hidden then
+    if self._built and not self.window:_asleep(self) then
         self:_setShown(true, true)
     end
     self._built = true
@@ -31092,15 +33063,22 @@ function ReorderList:_pointerY(): number
 end
 
 function ReorderList:_showDropTarget(index)
-    if not self.dropTarget then
-        return
-    end
-    self.dropTarget.Visible = index ~= nil and self._shown ~= false and not self.window.hidden
+    self.dropTarget.Visible = index ~= nil and self._shown ~= false and not self.window:_asleep(self)
     if index then
-        self.dropTarget.Position = UDim2.fromOffset(rowInset, rowInset + (index - 1) * self:_slot() + 1)
-        self.dropLabel.Text = "Move to #" .. tostring(index)
+        self.dropTarget.Position = UDim2.fromOffset(self:_rowLeft(), rowInset + (index - 1) * self:_slot())
     end
 end
+-- Move a row and everything on it through the layers: the dragged one passes over the others. The
+-- gui orders by ZIndex alone, so raising just the frame would put it over its own text.
+function ReorderList:_raiseRow(row, by: number)
+    row.frame.ZIndex += by
+    for _, descendant in row.frame:GetDescendants() do
+        if descendant:IsA("GuiObject") then
+            descendant.ZIndex += by
+        end
+    end
+end
+
 function ReorderList:_beginDrag(row, input)
     if self.locked or self._busy or self._removed or row.entry.enabled == false or self._dragIndex then
         return
@@ -31123,19 +33101,9 @@ function ReorderList:_beginDrag(row, input)
     -- grab offset, so the row doesn't jump its centre to the cursor on pickup
     self._grabOffset = self:_pointerY() - row.frame.AbsolutePosition.Y
 
-    -- above every other row, so the dragged one passes over them rather than under
-    row.frame.ZIndex = 30
-    for _, button in row.moves or {} do
-        button.ZIndex = 32
-    end
-    if row.dragHandle then
-        row.dragHandle.ZIndex = 32
-    end
-    if row.removeButton then
-        row.removeButton.ZIndex = 32
-        row.removeGlyph.ZIndex = 32
-    end
+    self:_raiseRow(row, liftLayers)
     self:_applyRowVisual(row, "lift")
+    self:_paintPlaces(true)
 
     if self._dragConnection then
         self._dragConnection:Disconnect()
@@ -31170,7 +33138,7 @@ function ReorderList:_follow(dt)
 
     -- written, never tweened: a tween here trails the cursor by its own duration, which reads as
     -- the row being on a rubber band
-    row.frame.Position = UDim2.fromOffset(rowInset, rowInset + top)
+    row.frame.Position = UDim2.fromOffset(self:_rowLeft(), rowInset + top)
 
     local target = math.clamp(math.floor(top / slot + 0.5) + 1, 1, count)
     self:_showDropTarget(target)
@@ -31214,17 +33182,7 @@ function ReorderList:_endDrag(cancelled)
         end
     end
     self._dragOrigin = nil
-    row.frame.ZIndex = 1
-    for _, button in row.moves or {} do
-        button.ZIndex = 5
-    end
-    if row.dragHandle then
-        row.dragHandle.ZIndex = 4
-    end
-    if row.removeButton then
-        row.removeButton.ZIndex = 3
-        row.removeGlyph.ZIndex = 3
-    end
+    self:_raiseRow(row, -liftLayers)
     self:_applyRowVisual(row, if row.hovered then "hover" else "rest")
     self:_layout(nil)
 
@@ -31247,8 +33205,7 @@ function ReorderList:_endDrag(cancelled)
     end
 
     if changed then
-        self.window:_runGuarded(self, self.callback, self:Get())
-        self.window:_persist(self)
+        self:_changed()
     end
 end
 
@@ -31300,6 +33257,17 @@ function ReorderList:_deserialize(value)
     if type(value) ~= "table" then
         return
     end
+    -- a list with switches saves which are off beside the order
+    if type(value.order) == "table" then
+        self._savedOff = {}
+        for _, id in if type(value.off) == "table" then value.off else {} do
+            self._savedOff[tostring(id)] = true
+        end
+        for _, entry in self.entries do
+            entry.on = not self._savedOff[entry.id]
+        end
+        value = value.order
+    end
     local order = {}
     for _, id in value do
         id = tostring(id)
@@ -31336,7 +33304,24 @@ function ReorderList:_withWaiting(current: { string }): { string }
 end
 
 function ReorderList:_serialize()
-    return self:_withWaiting(self:Get())
+    local order = self:_withWaiting(self:Get())
+    if not self.switches then
+        return order
+    end
+    local off, listed = {}, {}
+    for _, entry in self.entries do
+        listed[entry.id] = true
+        if entry.on == false then
+            table.insert(off, entry.id)
+        end
+    end
+    -- an item that has not arrived yet keeps the state it was saved in
+    for _, id in order do
+        if not listed[id] and self._savedOff and self._savedOff[id] then
+            table.insert(off, id)
+        end
+    end
+    return { order = order, off = off }
 end
 
 -- Reorder to match `order`. Ids not in the list are ignored; entries the order doesn't mention
@@ -31373,8 +33358,7 @@ function ReorderList:Set(order, skipCallback)
     self:_rebuildRows()
 
     if not skipCallback then
-        self.window:_runGuarded(self, self.callback, self:Get())
-        self.window:_persist(self)
+        self:_changed()
     end
 end
 
@@ -31398,8 +33382,7 @@ function ReorderList:Add(entry, skipCallback)
     self:_rebuildRows()
 
     if not skipCallback then
-        self.window:_runGuarded(self, self.callback, self:Get())
-        self.window:_persist(self)
+        self:_changed()
     end
     return true
 end
@@ -31425,8 +33408,7 @@ function ReorderList:RemoveItem(id, skipCallback)
                 self.window:_runGuarded(self, self.onRemove, id)
             end
             if not skipCallback then
-                self.window:_runGuarded(self, self.callback, self:Get())
-                self.window:_persist(self)
+                self:_changed()
             end
             return true
         end
@@ -31555,8 +33537,7 @@ function ReorderList:Refresh(items, skipCallback)
     functions.restoreScrollAnchor(anchor, self.entries, self.stack, self:_slot())
 
     if not skipCallback then
-        self.window:_runGuarded(self, self.callback, self:Get())
-        self.window:_persist(self)
+        self:_changed()
     end
 end
 
@@ -31572,67 +33553,33 @@ function ReorderList:_setShown(shown, animate)
         w:_revealCommon(self, animate)
         w:_reveal(self.emptyLabel, { TextTransparency = 0.55 }, animate)
         w:_reveal(self.empty.icon, { ImageTransparency = 0.65 }, animate)
-        for _, row in self.rows do
-            self:_showDecorations(row, true)
-            local entry = row.entry
-            w:_reveal(row.frame, { BackgroundTransparency = if row.hovered then rowHover else rowRest }, animate)
-            w:_reveal(row.stroke, { Transparency = if row.hovered then 0.7 else 0.85 }, animate)
-            w:_reveal(row.title, { TextTransparency = 0.1 }, animate)
-            if row.badge then
-                w:_reveal(row.badge, { BackgroundTransparency = if entry.color then 0.78 else 0.88 }, animate)
-                w:_reveal(row.badgeLabel, { TextTransparency = 0.25 }, animate)
-            end
-            if row.iconLabel then
-                w:_reveal(row.iconLabel, { ImageTransparency = 0.15 }, animate)
-            end
-            if row.removeGlyph then
-                w:_reveal(row.removeGlyph, { TextTransparency = 0.55 }, animate)
-            end
-            for _, dot in row.gripDots do
-                w:_reveal(dot, { BackgroundTransparency = if row.hovered then 0.15 else 0.45 }, animate)
-            end
-            if self.rich then
-                self:_applyRowVisual(row, if row.hovered then "hover" else "rest")
-            end
-        end
     else
         w:_hideCommon(self, animate)
         w:_reveal(self.emptyLabel, { TextTransparency = 1 }, animate)
         w:_reveal(self.empty.icon, { ImageTransparency = 1 }, animate)
-        for _, row in self.rows do
-            self:_showDecorations(row, false)
-            w:_reveal(row.frame, { BackgroundTransparency = 1 }, animate)
-            w:_reveal(row.stroke, { Transparency = 1 }, animate)
-            w:_reveal(row.title, { TextTransparency = 1 }, animate)
-            if row.badge then
-                w:_reveal(row.badge, { BackgroundTransparency = 1 }, animate)
-                w:_reveal(row.badgeLabel, { TextTransparency = 1 }, animate)
-            end
-            if row.iconLabel then
-                w:_reveal(row.iconLabel, { ImageTransparency = 1 }, animate)
-            end
-            if row.removeGlyph then
-                w:_reveal(row.removeGlyph, { TextTransparency = 1 }, animate)
-            end
-            for _, dot in row.gripDots do
-                w:_reveal(dot, { BackgroundTransparency = 1 }, animate)
-            end
-        end
     end
+    for _, row in self.rows do
+        self:_showDecorations(row, shown)
+        self:_applyRowVisual(row, if row.hovered then "hover" else "rest", animate == true)
+    end
+    self:_layout(self._dragRow, true)
 end
 
 -- Room for the grip, the badge, the longest row title, and the remove button.
 function ReorderList:_minWidth()
     local widest = functions.textWidth(self.window.theme.Font, 16, self.name)
     for _, entry in self.entries do
-        widest = math.max(widest, functions.textWidth(self.window.theme.Font, 15, entry.name))
+        widest = math.max(widest, functions.textWidth(self.window.theme.Font, 14, entry.name))
     end
     local chrome = sidePadding * 2 + 12 + gripDotSize * 2 + gripDotGap + 10
     if self.showIndex then
-        chrome += badgeSize + 10
+        chrome += placeRoom
     end
     if self.removable then
-        chrome += 38
+        chrome += removeRoom
+    end
+    if self.switches then
+        chrome += switchRoom
     end
     return math.min(chrome + widest, 320)
 end
@@ -32344,6 +34291,7 @@ local lockable = require(utility.lockable)
 local locale = require(utility.locale)
 local hapticEngine = require(utility.HapticEngine)
 local soundEngine = require(utility.sound)
+local core = require(script.Parent.windowCore)
 
 function RippleButton.new(tab, properties)
     properties = if typeof(properties) == "table" then properties else {}
@@ -32356,6 +34304,7 @@ function RippleButton.new(tab, properties)
         description = properties.description or properties.Description,
         tooltip = properties.tooltip or properties.Tooltip,
         compact = tab.compact or false,
+        style = core.buttonStyle(properties),
 
         callback = properties.callback or properties.Callback or function() end,
     }, RippleButton)
@@ -32392,9 +34341,12 @@ function RippleButton:_buildRippleLayer(parent)
         Parent = parent,
     })
 
-    self.window:Create("UICorner", {
-        Parent = self.rippleClip,
-    }, { CornerRadius = "ElementCornerRadius" })
+    self.window:_trackCorner(
+        self.main,
+        self.window:Create("UICorner", {
+            Parent = self.rippleClip,
+        }, { CornerRadius = "ElementCornerRadius" })
+    )
 
     return self.rippleClip
 end
@@ -32527,7 +34479,7 @@ function RippleButton:_buildFull()
         TextTransparency = 1, -- In = 0
 
         Parent = self.container,
-    }, { TextColor3 = "ContentColor", FontFace = "Font" })
+    }, { TextColor3 = "ContentColor", FontFace = "TitleFont" })
 
     self.interact = self.window:Create("TextButton", {
         BackgroundTransparency = 1,
@@ -32541,6 +34493,7 @@ function RippleButton:_buildFull()
     })
 
     self.window:_fitRowTitle(self, constants.elementInset) -- nothing on the right but the row's own padding
+    self.window:_styleButton(self)
     self.window:_wireElementHover(self)
     self:_wireRipple()
 end
@@ -32554,8 +34507,8 @@ function RippleButton:_buildCompact()
     self:_buildRippleLayer(self.interact)
 
     window:Create("UIPadding", {
-        PaddingLeft = UDim.new(0, 16),
-        PaddingRight = UDim.new(0, 16),
+        PaddingLeft = UDim.new(0, constants.elementInset),
+        PaddingRight = UDim.new(0, constants.elementInset),
 
         Parent = self.interact,
     })
@@ -32598,13 +34551,14 @@ function RippleButton:_buildCompact()
         TextTransparency = 1, -- In = 0
 
         Parent = self.interact,
-    }, { TextColor3 = "ContentColor", FontFace = "Font" })
+    }, { TextColor3 = "ContentColor", FontFace = "TitleFont" })
 
     window:Create("UIFlexItem", {
         FlexMode = Enum.UIFlexMode.Shrink,
         Parent = self.title,
     })
 
+    self.window:_styleButton(self)
     self.window:_wireElementHover(self)
     self:_wireRipple()
 end
@@ -32620,11 +34574,11 @@ end
 -- Room the compact ripple button needs before its label would clip: side padding + icon
 -- (and its gap) if shown + the title text.
 function RippleButton:_minWidth()
-    local w = 32 -- interact padding, 16 each side
+    local w = constants.elementInset * 2 -- interact padding
     if self.icon then
         w += constants.elementIconSize + 6 -- the icon, and the 6px gap to the title
     end
-    w += functions.textWidth(self.window.theme.Font, 16, self.name)
+    w += functions.textWidth(self.window.theme.TitleFont, 16, self.name)
     return w
 end
 
@@ -32716,7 +34670,7 @@ function ScrollHint:_build()
         AutomaticSize = Enum.AutomaticSize.X,
         BackgroundTransparency = 1,
         BorderSizePixel = 0,
-        TextSize = 15,
+        TextSize = 14,
         LayoutOrder = 0,
 
         TextTransparency = 1, -- In = 0
@@ -33061,6 +35015,16 @@ local function gatherPage(window, tab)
         if not main then
             continue
         end
+        local popout = element._ownPopout
+        if element._popout then
+            -- out on the screen: the page has a slot where it was, found by what is on the panel
+            if popout then
+                local slot = { unit = popout.slot, text = normalized(unitText(element)), wasVisible = true }
+                slot.section = section
+                table.insert(window._searchUnits, slot)
+            end
+            continue
+        end
         local entry = {
             unit = element,
             text = normalized(unitText(element)),
@@ -33074,6 +35038,14 @@ local function gatherPage(window, tab)
             entry.section = section
         end
         table.insert(window._searchUnits, entry)
+        if popout then
+            local texts = {}
+            for _, row in popout.rows do
+                table.insert(texts, unitText(row))
+            end
+            local text = normalized(table.concat(texts, " "))
+            table.insert(window._searchUnits, { unit = popout.slot, text = text, wasVisible = true, section = entry })
+        end
     end
 end
 
@@ -33163,10 +35135,10 @@ local function renderResults(window)
                 BorderSizePixel = 0,
                 Parent = window.searchPage,
             }, { BackgroundColor3 = "StatBackground" })
-            window:Create("UICorner", { CornerRadius = UDim.new(0, 10), Parent = row.button })
+            window:Create("UICorner", { CornerRadius = UDim.new(0, 8), Parent = row.button })
             row.title = window:Create("TextLabel", {
                 Text = "",
-                TextSize = 15,
+                TextSize = 14,
                 TextXAlignment = Enum.TextXAlignment.Left,
                 TextTruncate = Enum.TextTruncate.AtEnd,
                 BackgroundTransparency = 1,
@@ -33400,7 +35372,7 @@ function search.build(window)
         Name = "NoResults",
         Text = locale.t("No results"),
         FontFace = variables.brandFont(Enum.FontWeight.Medium),
-        TextSize = 15,
+        TextSize = 14,
         TextTransparency = 0.6,
         BackgroundTransparency = 1,
         AnchorPoint = Vector2.new(0.5, 0.5),
@@ -33453,7 +35425,7 @@ function search._buildField(window)
         Parent = slot,
     }, { BackgroundColor3 = "StatBackground" })
     window.searchPill = field
-    window:Create("UICorner", { CornerRadius = UDim.new(0, 7), Parent = field })
+    window:Create("UICorner", { CornerRadius = UDim.new(0, 8), Parent = field })
     window.searchStroke = window:Create("UIStroke", {
         Thickness = 1,
         ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
@@ -33473,7 +35445,6 @@ function search._buildField(window)
         Parent = field,
     }, { ImageColor3 = "ContentColor" })
     image.assign(window.searchIcon, "Image", "lucide:search")
-    window:_iconGlow(window.searchIcon, 0.18)
 
     window.searchInput = window:Create("TextBox", {
         Text = "",
@@ -33546,6 +35517,8 @@ Section.__type = "Section"
 
 local moveable = require(script.Parent.Parent.utility.moveable)
 local locale = require(script.Parent.Parent.utility.locale)
+local constants = require(script.Parent.Parent.utility.constants)
+local functions = require(script.Parent.Parent.utility.functions)
 
 function Section.new(tab, properties)
     properties = if typeof(properties) == "table" then properties else {}
@@ -33555,6 +35528,7 @@ function Section.new(tab, properties)
         window = tab.window,
         name = properties.name or properties.Name or "Section",
         icon = properties.icon or properties.Icon,
+        popout = functions.readBool(properties, "popout", true), -- can be pulled out of the window
     }, Section)
 
     -- first element in a tab shouldn't get extra space above it, only sections that
@@ -33562,7 +35536,7 @@ function Section.new(tab, properties)
     local topSpace = if #self.tab.elements == 0 then 0 else 13
 
     self.main = self.window:Create("Frame", {
-        Size = UDim2.new(1, -40, 0, 20 + topSpace),
+        Size = UDim2.new(1, -(20 + constants.elementInset * 2), 0, 20 + topSpace), -- lined up with the names in the cards
         BorderSizePixel = 0,
         Name = self.name,
         BackgroundTransparency = 1,
@@ -33626,7 +35600,28 @@ function Section.new(tab, properties)
         },
     })
 
+    self.window:_wirePopout(self, self.main, self.main, function(button)
+        button.LayoutOrder = 2 -- after the name
+        button.Parent = self.main
+    end)
+
     return self
+end
+
+-- Out of the window as a panel of its own, and back (see windowPopouts.luau). PopOut returns whether
+-- it left; `position` is where its corner goes, beside the window by default.
+function Section:PopOut(position: UDim2?): boolean
+    return self.window:PopOut(self, position) ~= nil
+end
+
+function Section:Dock()
+    if self._ownPopout then
+        self._ownPopout:Dock()
+    end
+end
+
+function Section:IsPoppedOut(): boolean
+    return self._ownPopout ~= nil
 end
 
 function Section:_setShown(shown, animate)
@@ -33636,6 +35631,7 @@ function Section:_setShown(shown, animate)
     if self.iconLabel then
         w:_reveal(self.iconLabel, { ImageTransparency = if shown then 0.65 else 1 }, animate)
     end
+    w:_revealPopButton(self, shown, animate)
 end
 
 moveable(Section)
@@ -33651,7 +35647,7 @@ sources["components/segmentedpicker"] = [=====[
 -- License, v. 2.0. If a copy of the MPL was not distributed with this
 -- file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
--- A pill bar split into equal segments, with a white indicator that slides to whichever one is
+-- A pill bar split into equal segments, with an accent indicator that slides to whichever one is
 -- active. A segment can itself hold a couple of nested options (e.g. "Premium" holding "Monthly"
 -- / "Annual") - picking it expands those inline, sharing the same slot the collapsed label sat
 -- in, rather than growing the bar. Every segment's own width comes from HorizontalFlex.Fill, so
@@ -33673,15 +35669,14 @@ local lockable = require(utility.lockable)
 local locale = require(utility.locale)
 local hapticEngine = require(utility.HapticEngine)
 local soundEngine = require(utility.sound)
+local colors = require(utility.colors)
+local constants = require(utility.constants)
 
 local fadeInfo = TweenInfo.new(0.18, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
-local barHeight = 40
--- text sitting directly on the white indicator (a selected top-level segment, or an inactive
--- child once expanded - the outer white shows through behind it) needs dark ink to read; text
--- on the dark bar itself, or on the childIndicator's own dark inset, needs the theme's light one
-local darkTextColor = Color3.fromRGB(20, 20, 20)
-local childIndicatorColor = Color3.fromRGB(20, 20, 20)
-local childIndicatorInset = 6 -- px of white margin left showing around the childIndicator
+local barHeight = constants.elementHeight
+local barInset = 4 -- the track showing around the selected segment
+local childIndicatorInset = 3 -- and the accent showing around the picked child inside it
+local idleTransparency = 0.3 -- an unselected segment's label
 
 -- Squish & stretch, in two tweens rather than one: a quick stretch into a shape spanning both
 -- the old and new bounds (so the pill briefly smears in the direction of travel, like it's
@@ -33822,45 +35817,32 @@ function SegmentedPicker:_find(text)
     return nil
 end
 
+-- The selected segment's corner: the track's own, less the inset it sits at, so the two curves
+-- run parallel.
+local function innerRadius(radius: UDim): UDim
+    return UDim.new(0, math.max(radius.Offset - barInset, 0))
+end
+
 function SegmentedPicker:_build()
     local window = self.window
 
-    -- self.main is the outer, tabPage-parented frame - assignOrder (shared by every Tab/Group)
-    -- sets element.main.LayoutOrder directly, so this has to be the actual tabPage child or the
-    -- picker's position among the tab's other elements would silently stop tracking creation
-    -- order. A darker frame here, the same idea as the icon well behind PinnedList's icons - a
-    -- dedicated background specifically surrounding this element rather than just the ordinary
-    -- card treatment every other element gets, for a more "premium" look. self.bar (below) is
-    -- the actual pill everything else in this file already assumes "main" means.
+    -- self.main is the tabPage child: assignOrder (shared by every Tab/Group) sets
+    -- element.main.LayoutOrder directly. It is a bare holder - the track inside it is the whole
+    -- control. It used to be a second card around the pill, 74px tall for one row of words.
     self.main = window:Create("Frame", {
-        Size = UDim2.new(1, -20, 0, barHeight + 34),
+        Size = UDim2.new(1, -20, 0, barHeight),
         BorderSizePixel = 0,
         Name = "SegmentedPicker",
-        BackgroundColor3 = Color3.fromRGB(24, 24, 24),
-
-        BackgroundTransparency = 1, -- In = 0.5
+        BackgroundTransparency = 1,
 
         Parent = self.tab.tabPage,
     })
 
-    -- rounder than the standard ElementCornerRadius on purpose - this card is taller than a
-    -- normal element body, so the usual radius reads as barely-rounded next to the fully
-    -- pill-shaped bar sitting inside it.
-    window:Create("UICorner", {
-        CornerRadius = UDim.new(0, 18),
-        Parent = self.main,
-    })
-
     self.bar = window:Create("Frame", {
-        Size = UDim2.new(1, -16, 0, barHeight),
-        Position = UDim2.fromScale(0.5, 0.5),
-        AnchorPoint = Vector2.new(0.5, 0.5),
+        Size = UDim2.fromScale(1, 1),
         BorderSizePixel = 0,
         Name = "Bar",
         BackgroundColor3 = Color3.fromRGB(255, 255, 255),
-        -- lets _indicatorGoal below overize the sliding pill by a couple px on every edge without
-        -- it ever actually poking out past the bar's own rounded silhouette - see that comment
-        ClipsDescendants = true,
 
         BackgroundTransparency = 1, -- In = ElementTransparency
 
@@ -33869,12 +35851,9 @@ function SegmentedPicker:_build()
 
     self.stroke = window:StyleElementBody(self.bar)
 
-    window:Create("UICorner", {
-        Parent = self.bar,
-    }, { CornerRadius = "PillCornerRadius" })
-
     self.row = window:Create("Frame", {
-        Size = UDim2.fromScale(1, 1),
+        Size = UDim2.new(1, -barInset * 2, 1, -barInset * 2),
+        Position = UDim2.fromOffset(barInset, barInset),
         BackgroundTransparency = 1,
         BorderSizePixel = 0,
 
@@ -33895,20 +35874,19 @@ function SegmentedPicker:_build()
         BackgroundTransparency = 1, -- In = 0
 
         Parent = self.row,
-    }, { BackgroundColor3 = "FieldGlow" })
+    }, { BackgroundColor3 = "AccentColor" })
 
     window:Create("UICorner", {
         Parent = self.indicator,
-    }, { CornerRadius = "PillCornerRadius" })
+    }, { CornerRadius = { "ElementCornerRadius", innerRadius } })
 
-    -- the dark inset pill marking the active child while a nested segment is expanded - sits on
-    -- top of self.indicator's white (which, expanded, just stays at the whole segment's size and
-    -- reads as that pair's shared background) with a few px of inset on every side so the white
-    -- shows through as a thin ring around it, same as the reference. Shared across every nested
-    -- segment since only one can ever be expanded at a time.
+    -- the inset marking the active child while a nested segment is expanded - sits on top of
+    -- self.indicator's accent (which, expanded, just stays at the whole segment's size and reads
+    -- as that pair's shared background) with a few px of inset on every side so the accent shows
+    -- through as a thin ring around it. Shared across every nested segment since only one can
+    -- ever be expanded at a time. Its colour comes from _paintColors.
     self.childIndicator = window:Create("Frame", {
         BorderSizePixel = 0,
-        BackgroundColor3 = childIndicatorColor,
         Visible = false,
 
         BackgroundTransparency = 1,
@@ -33918,7 +35896,14 @@ function SegmentedPicker:_build()
 
     window:Create("UICorner", {
         Parent = self.childIndicator,
-    }, { CornerRadius = "PillCornerRadius" })
+    }, {
+        CornerRadius = {
+            "ElementCornerRadius",
+            function(radius)
+                return UDim.new(0, math.max(innerRadius(radius).Offset - childIndicatorInset, 0))
+            end,
+        },
+    })
 
     self.segmentsRow = window:Create("Frame", {
         Size = UDim2.fromScale(1, 1),
@@ -33926,15 +35911,6 @@ function SegmentedPicker:_build()
         BorderSizePixel = 0,
 
         Parent = self.row,
-    })
-
-    window:Create("UIPadding", {
-        PaddingLeft = UDim.new(0, 4),
-        PaddingRight = UDim.new(0, 4),
-        PaddingTop = UDim.new(0, 4),
-        PaddingBottom = UDim.new(0, 4),
-
-        Parent = self.segmentsRow,
     })
 
     window:Create("UIListLayout", {
@@ -33980,10 +35956,13 @@ function SegmentedPicker:_buildSegment(option, index)
             Text = locale.t(option.text),
             BackgroundTransparency = 1,
             BorderSizePixel = 0,
-            TextSize = 15,
+            TextSize = 14,
+            -- painted by _render, never bound to the theme: the binding's own tween put the theme's
+            -- colour back over the selected label a moment after a theme change
+            TextColor3 = window.theme.ContentColor,
 
             Parent = slot,
-        }, { TextColor3 = "ContentColor", FontFace = "Font" })
+        }, { FontFace = "TitleFont" })
 
         window:ConnectFor(self, segment.button.MouseButton1Click, function()
             self:_pick(index, nil)
@@ -34003,10 +35982,11 @@ function SegmentedPicker:_buildSegment(option, index)
         Text = locale.t(self:_childText(index, 1)),
         BackgroundTransparency = 1,
         BorderSizePixel = 0,
-        TextSize = 15,
+        TextSize = 14,
+        TextColor3 = window.theme.ContentColor,
 
         Parent = slot,
-    }, { TextColor3 = "ContentColor", FontFace = "Font" })
+    }, { FontFace = "TitleFont" })
 
     -- selecting this segment (from the collapsed label, only ever shown/clickable while it
     -- isn't the active one) is what reveals its siblings - _render expands it automatically
@@ -34042,11 +36022,12 @@ function SegmentedPicker:_buildSegment(option, index)
             Text = locale.t(childText),
             BackgroundTransparency = 1,
             BorderSizePixel = 0,
-            TextSize = 15,
+            TextSize = 14,
+            TextColor3 = window.theme.ContentColor,
             LayoutOrder = j,
 
             Parent = segment.expandedRow,
-        }, { TextColor3 = "ContentColor", FontFace = "Font" })
+        }, { FontFace = "TitleFont" })
 
         window:ConnectFor(self, childButton.MouseButton1Click, function()
             self:_pick(index, j)
@@ -34058,26 +36039,17 @@ function SegmentedPicker:_buildSegment(option, index)
     return segment
 end
 
--- Where the outer (white) indicator belongs for a top-level segment: plain fraction-of-the-bar
+-- Where the outer (accent) indicator belongs for a top-level segment: plain fraction-of-the-bar
 -- math, since HorizontalFlex.Fill already guarantees every slot is exactly 1/count of the row -
 -- nothing here needs to read anything back off an actual Instance to be correct. Always the full
 -- segment width, expanded or not.
 function SegmentedPicker:_indicatorGoal(index)
     local segmentScale = 1 / #self.options
-    -- overized by a couple px on every edge on purpose: Scale-based Position/Size rounds to the
-    -- nearest pixel independently for the indicator and for self.bar underneath it, so even
-    -- identical fraction math can land them a pixel apart - right at a rounded end (only the
-    -- first/last segment has one), that shows as a hairline of the bar's own background peeking
-    -- through the corner. self.bar's own ClipsDescendants (see its Create() call) trims this
-    -- margin back to the bar's exact pill silhouette, so the overize only ever closes the gap,
-    -- never actually pokes out past the true edge.
-    local edgeBleed = 2
-    return UDim2.new((index - 1) * segmentScale, -edgeBleed, 0, -edgeBleed),
-        UDim2.new(segmentScale, edgeBleed * 2, 1, edgeBleed * 2)
+    return UDim2.fromScale((index - 1) * segmentScale, 0), UDim2.fromScale(segmentScale, 1)
 end
 
 -- Where the inset childIndicator belongs: the same sub-fraction math as the old single-indicator
--- version used, but pulled in by childIndicatorInset on every side so the outer white shows
+-- version used, but pulled in by childIndicatorInset on every side so the accent shows
 -- through as a thin ring around it.
 function SegmentedPicker:_childIndicatorGoal(index, childIndex)
     local segmentScale = 1 / #self.options
@@ -34100,14 +36072,28 @@ function SegmentedPicker:_select(index, childIndex, skipAnimation)
     self:_render(skipAnimation)
 end
 
+-- The three inks of the control: on the accent (the selected segment), on the inset inside it
+-- (the picked child), and on the bare track. Worked out from the theme on every render, because
+-- which one a label wears depends on the selection, not on the label.
+function SegmentedPicker:_colors()
+    local theme = self.window.theme
+    local onAccent = colors.contrastText(theme.AccentColor)
+    -- the inset is the accent pushed towards its own text's opposite, so that text gains contrast
+    local inset = theme.AccentColor:Lerp(colors.contrastText(onAccent), 0.35)
+    return onAccent, inset, colors.contrastText(inset), theme.ContentColor
+end
+
 function SegmentedPicker:_render(skipAnimation)
     local index, childIndex = self.selectedIndex, self.selectedChildIndex
+    local onAccent, inset, onInset, onTrack = self:_colors()
+    self.childIndicator.BackgroundColor3 = inset
 
     for i, segment in self.segments do
         local active = i == index
         if segment.button then
             self.window:_reveal(segment.button, {
-                TextColor3 = active and darkTextColor or self.window.theme.ContentColor,
+                TextColor3 = if active then onAccent else onTrack,
+                TextTransparency = if active then 0 else idleTransparency,
             }, not skipAnimation, fadeInfo)
         else
             local expanded = active
@@ -34115,16 +36101,16 @@ function SegmentedPicker:_render(skipAnimation)
                 segment.expandedRow.Visible = true
             end
             self.window:_reveal(segment.collapsedLabel, {
-                TextTransparency = expanded and 1 or 0,
+                TextColor3 = onTrack,
+                TextTransparency = if expanded then 1 else idleTransparency,
             }, not skipAnimation, fadeInfo)
             for j, childButton in segment.children do
                 local childActive = expanded and childIndex == j
-                -- expanded, the outer white indicator becomes this pair's shared background - an
-                -- inactive child sits right on that white, so it needs dark text now; the active
-                -- one sits on the dark childIndicator inset instead, so it flips to light
+                -- expanded, the accent indicator becomes this pair's shared background: the
+                -- active child sits on the childIndicator inset, the others right on the accent
                 self.window:_reveal(childButton, {
                     TextTransparency = expanded and 0 or 1,
-                    TextColor3 = childActive and self.window.theme.ContentColor or darkTextColor,
+                    TextColor3 = if childActive then onInset else onAccent,
                 }, not skipAnimation, fadeInfo)
             end
             if not expanded then
@@ -34142,9 +36128,8 @@ function SegmentedPicker:_render(skipAnimation)
         end
     end
 
-    -- the outer white indicator always sits at the whole top-level segment's size, expanded or
-    -- not - expanded, that's exactly the shared white background the reference shows behind both
-    -- children; the childIndicator (below) is what actually marks which one is picked
+    -- the accent indicator always sits at the whole top-level segment's size, expanded or not;
+    -- the childIndicator (below) is what actually marks which child is picked
     local goalPosition, goalSize = self:_indicatorGoal(index)
     slideIndicator(self.indicator, goalPosition, goalSize, skipAnimation)
 
@@ -34227,7 +36212,6 @@ end
 function SegmentedPicker:_setShown(shown, animate)
     local w = self.window
     if shown then
-        w:_reveal(self.main, { BackgroundTransparency = 0.5 }, animate)
         w:_reveal(self.stroke, { Transparency = w.theme.ElementStrokeTransparency }, animate)
         w:_reveal(self.bar, { BackgroundTransparency = w.theme.ElementTransparency or 0 }, animate)
         w:_reveal(self.indicator, { BackgroundTransparency = 0 }, animate)
@@ -34235,13 +36219,19 @@ function SegmentedPicker:_setShown(shown, animate)
             w:_reveal(self.descriptor.titleLabel, { TextTransparency = w.theme.SecondaryTextTransparency }, animate)
         end
     else
-        w:_reveal(self.main, { BackgroundTransparency = 1 }, animate)
         w:_reveal(self.stroke, { Transparency = 1 }, animate)
         w:_reveal(self.bar, { BackgroundTransparency = 1 }, animate)
         w:_reveal(self.indicator, { BackgroundTransparency = 1 }, animate)
         if self.descriptor then
             w:_reveal(self.descriptor.titleLabel, { TextTransparency = 1 }, animate)
         end
+    end
+end
+
+-- The labels' colours follow the selection, so they are repainted here rather than bound.
+function SegmentedPicker:_refreshTheme()
+    if self.selectedIndex and self.segments[self.selectedIndex] then
+        self:_render(true)
     end
 end
 
@@ -34625,7 +36615,7 @@ function SkinPreview:_build()
     local function label(parent, text, position, size)
         return w:Create("TextLabel", {
             Text = text,
-            TextSize = 13,
+            TextSize = 14,
             TextTruncate = Enum.TextTruncate.AtEnd,
             BackgroundTransparency = 1,
             Position = position,
@@ -34722,7 +36712,7 @@ function SkinPreview:_buildModeSwitch()
             self:SetMode(mode)
         end)
         w:ConnectFor(self, button.MouseEnter, function()
-            if w:_interactive() then
+            if w:_interactive(self) then
                 self.modeHover[mode] = true
                 self:_paintModeLabel(mode, true)
             end
@@ -34776,7 +36766,7 @@ function SkinPreview:_buildArrow(step)
         BorderSizePixel = 0,
         Parent = hit,
     }, { BackgroundColor3 = "StatBackground" })
-    w:Create("UICorner", { CornerRadius = UDim.new(0, 9), Parent = face })
+    w:Create("UICorner", { CornerRadius = UDim.new(0, 8), Parent = face })
     local stroke = w:Create("UIStroke", {
         ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
         Thickness = 1,
@@ -34808,7 +36798,7 @@ function SkinPreview:_syncChrome()
     self:_syncModeSwitch()
     local entry = self.items[self.index]
     self.picker.Visible = entry ~= nil
-    self.itemLabel.Text = if entry then ("%s  ·  %d / %d"):format(entry.item.name, self.index, #self.items) else ""
+    self.itemLabel.Text = if entry then ("%s, %d of %d"):format(entry.item.name, self.index, #self.items) else ""
     self.main.Size = UDim2.new(1, -20, 0, self.height + target + inset + (if entry then target + 4 else 0))
     self:_syncRenderLoop()
 end
@@ -35177,6 +37167,7 @@ function Slider.new(tab, properties)
         name = properties.name or properties.Name or "Slider",
         icon = properties.icon or properties.Icon,
         description = properties.description or properties.Description,
+        descriptionPull = 5, -- the track fills the card's foot, so its description only climbs so far
         tooltip = properties.tooltip or properties.Tooltip,
         forgetState = functions.readBool(properties, "forgetState", tab.forgetState == true),
 
@@ -35334,7 +37325,7 @@ function Slider.new(tab, properties)
 
     -- Subtle hover on the slider track itself, not the whole element row
     self.window:ConnectFor(self, self.main.MouseEnter, function()
-        if not self.window:_interactive() then
+        if not self.window:_interactive(self) then
             return -- window still revealing/hiding: dont light up mid-animation
         end
         variables.tweenService
@@ -35412,7 +37403,7 @@ function Slider.new(tab, properties)
         -- The one time we DO want a hidden-window reflow is the initial layout pass before the
         -- first open (the element sizes to its real/column width while the window's still
         -- hidden) - so only block hidden reflows once the window has been shown at least once.
-        if self.window.animating or (self.window.hidden and self.window.hasShownOnce) then
+        if self.window:_sweeping(self) then
             return
         end
         self:_applyLayout()
@@ -35533,7 +37524,7 @@ function Slider:_buildLabel()
     })
 
     self.valueOdo = odometer.new(self.window, self.valueHost, {
-        textSize = 13,
+        textSize = 14,
         alignment = Enum.HorizontalAlignment.Left,
         transparency = 1, -- revealed to 0.3 on show
         duration = 0.28, -- snappy roll on :Set; drag snaps instead (stays glued to the handle)
@@ -35726,7 +37717,7 @@ function Slider:_minWidth()
     end
     w += functions.textWidth(self.title.FontFace, 16, self.name)
     w += 12 -- gap before the value
-    w += functions.textWidth(self.window.theme.Font, 15, self:_format(self.value))
+    w += functions.textWidth(self.window.theme.Font, 14, self:_format(self.value))
     return math.max(w, 160)
 end
 
@@ -35844,7 +37835,7 @@ local locale = require(utility.locale)
 local image = require(utility.image)
 local moveable = require(utility.moveable)
 
-local sidePadding = 17
+local sidePadding = constants.elementInset
 local headerTop = 13
 local headerHeight = 18
 local legendTop = 42
@@ -36530,9 +38521,9 @@ function StackedChart:_setHover(key)
     local name = self.series[key[2]] or ""
     self.tagDot.BackgroundColor3 = self:_colorOf(key[2])
     self.tagText.Text = string.format(
-        '%s%s  <b>%s</b>  <font transparency="0.45">%d%%</font>',
+        '%s%s<b>%s</b>  <font transparency="0.45">%d%%</font>',
         richtext.escape(name),
-        if name ~= "" then " ·" else "",
+        if name ~= "" then "  " else "",
         richtext.escape(self:_readable(value)),
         share
     )
@@ -36686,7 +38677,6 @@ Statistic.__type = "Statistic"
 local utility = script.Parent.Parent.utility
 
 -- Variables
-local variables = require(utility.variables)
 local functions = require(utility.functions)
 local odometer = require(utility.odometer)
 local sparkline = require(utility.sparkline)
@@ -36694,82 +38684,15 @@ local moveable = require(utility.moveable)
 local constants = require(utility.constants)
 local locale = require(utility.locale)
 local log = require(utility.log)
-
--- Accent gradients per direction (fill drives the card + glow, stroke is the brighter edge)
-local accents = constants.statAccents
-
-local accentTransparency = NumberSequence.new({
-    NumberSequenceKeypoint.new(0, 0.85),
-    NumberSequenceKeypoint.new(1, 0),
-})
+local richtext = require(utility.richtext)
 
 local compactHeight = constants.compactElementHeight
 
--- The card itself: the Gen 3 Concept's stat - an opaque diagonal gradient, light in the top-left
--- corner through to deep in the bottom-right, near-white text on it. Three stops at the Concept's
--- saturation and brightness, in the hue of the direction: its own green going up, red going down,
--- and the theme's accent while there is no trend yet (the default accent lands on the Concept's green).
-local cardRotation = 165
-local cardStops = { { 0.42, 0.60 }, { 0.51, 0.37 }, { 0.54, 0.20 } } -- saturation, value
-local conceptGreen = ColorSequence.new({
-    ColorSequenceKeypoint.new(0, Color3.fromRGB(88, 152, 122)),
-    ColorSequenceKeypoint.new(0.5, Color3.fromRGB(46, 94, 75)),
-    ColorSequenceKeypoint.new(1, Color3.fromRGB(24, 52, 42)),
-})
-local titleColor = Color3.fromRGB(242, 252, 247)
-local valueColor = Color3.fromRGB(255, 255, 255)
-local iconColor = Color3.fromRGB(238, 252, 245)
-
-local function cardPalette(hue: number, saturation: number)
-    local keypoints = {}
-    for index, stop in cardStops do
-        keypoints[index] = ColorSequenceKeypoint.new(
-            (index - 1) / (#cardStops - 1),
-            Color3.fromHSV(hue, math.min(stop[1], saturation), stop[2])
-        )
-    end
-    return {
-        card = ColorSequence.new(keypoints),
-        -- the change readout: the direction's hue, washed nearly to white
-        delta = Color3.fromHSV(hue, math.min(0.17, saturation), 0.95),
-    }
-end
-
-local palettes = {
-    positive = { card = conceptGreen, delta = Color3.fromRGB(202, 242, 221) },
-    negative = cardPalette(0, 1),
-}
-
-local function paletteFor(key: string, theme)
-    if key == "neutral" then
-        local hue, saturation = theme.AccentColor:ToHSV()
-        return cardPalette(hue, saturation)
-    end
-    return palettes[key]
-end
-
-local accentTweenInfo = TweenInfo.new(0.6, Enum.EasingStyle.Exponential)
-
--- UIShadow glows take one colour, so the halo uses the brightest stop of the direction's fill.
-local function glowColor(accent)
-    return accent.fill.Keypoints[1].Value
-end
-
--- "Neutral" (no established trend yet - see _hasValue) used to be the same hardcoded green as
--- "positive" regardless of theme, which read as "why is this a KPI colour" on any hub whose theme
--- wasn't that particular green (live-reported: "os bgl que ta verde ia seguir a cor do theme").
--- Positive/negative stay their own fixed semantic green/red on purpose - those convey a real
--- direction, and diluting that into "whatever colour the theme happens to be" would make a stat
--- that's visibly gone up or down harder to read at a glance, not easier. Derived fresh from the
--- theme's own AccentColor rather than looked up once and cached, so a live Settings > Color theme
--- swap reaches it the next time this stat updates (every Set() call re-derives it).
-local function themeNeutralAccent(theme)
-    local accent = theme.AccentColor
-    return {
-        fill = ColorSequence.new(accent, accent:Lerp(Color3.new(0, 0, 0), 0.25)),
-        stroke = ColorSequence.new(accent:Lerp(Color3.new(1, 1, 1), 0.2), accent),
-    }
-end
+-- The card is an ordinary one: the number is what it is for, so the number is what is large. It
+-- used to be painted corner to corner in the hue of the last change, which put a wall of green or
+-- red behind a value that is read far more often than its change.
+local fullHeight = 88
+local valueSize = 28
 
 local function formatPct(pct)
     if pct > 0 then
@@ -36856,10 +38779,11 @@ function Statistic.new(tab, properties)
 
     self.window:_wireTooltip(self)
 
-    -- with no trend yet the card is in the theme's accent, so a theme change repaints it
+    self:_setTrend(0)
+    -- the readouts are drawn by the odometer, which knows a colour and not a theme key
     self.window:OnThemeChanged(function()
-        if (self._accentKey or "neutral") == "neutral" and self.main.Parent then
-            self:_setAccent("neutral", 0)
+        if self.main.Parent then
+            self:_paint()
         end
     end)
 
@@ -36874,50 +38798,27 @@ function Statistic.new(tab, properties)
     return self
 end
 
--- full 90px card: title, value bottom-left, % change bottom-right
+-- full card: title, value bottom-left, % change bottom-right
 function Statistic:_buildFull()
     local window = self.window
 
     self.main = window:Create("Frame", {
-        Size = UDim2.new(1, -20, 0, 96),
+        Size = UDim2.new(1, -20, 0, fullHeight),
         BorderSizePixel = 0,
         Name = self.name,
         ZIndex = 5,
-        -- Devlog 7 fix: stays clickable even at ElementTransparency 1 (a fully "glass" window) -
-        -- see Window:StyleElementBody's own comment on the same fix for why. stat.luau styles
-        -- its own card instead of going through that helper, so it needs this directly.
-        Active = true,
+        BackgroundColor3 = Color3.fromRGB(255, 255, 255),
 
         BackgroundTransparency = 1,
 
         Parent = self.tab.tabPage,
-    }, { BackgroundColor3 = "StatBackground", BackgroundTransparency = "ElementTransparency" })
+    }, { BackgroundTransparency = "ElementTransparency" })
 
-    window:Create("UICorner", {
-        Parent = self.main,
-    }, { CornerRadius = "ElementCornerRadius" })
-
-    self.stroke = window:Create("UIStroke", {
-        Transparency = 1, -- Animation In = 0
-        Color = Color3.fromRGB(255, 255, 255),
-
-        Parent = self.main,
-    }, { Transparency = "ElementStrokeTransparency" })
-
-    local neutralAccent = themeNeutralAccent(window.theme)
-
-    self.strokeGradient = window:Create("UIGradient", {
-        Rotation = 2,
-        Offset = Vector2.new(0, 0.5),
-        Color = neutralAccent.stroke,
-        Transparency = accentTransparency,
-
-        Parent = self.stroke,
-    })
+    self.stroke = window:StyleElementBody(self.main)
 
     self.titleContainer = window:Create("Frame", {
-        Size = UDim2.new(1, -32, 0, 22),
-        Position = UDim2.fromOffset(16, 14),
+        Size = UDim2.new(1, -constants.elementInset * 2, 0, 18),
+        Position = UDim2.fromOffset(constants.elementInset, 13),
         BorderSizePixel = 0,
         LayoutOrder = -1,
         BackgroundTransparency = 1,
@@ -36926,67 +38827,39 @@ function Statistic:_buildFull()
         Parent = self.main,
     })
 
-    self.gradientContainer = window:Create("Frame", {
-        Size = UDim2.fromScale(1, 1),
-        Position = UDim2.fromOffset(0, 0),
-        BorderSizePixel = 0,
-        BackgroundTransparency = 1, -- In 0
-        BackgroundColor3 = Color3.fromRGB(255, 255, 255),
-        ZIndex = 5,
-
-        Parent = self.main,
-    })
-
-    -- Soft accent halo behind the card. UIShadow (no image) is our glow standard; its colour
-    -- follows the stat direction and it reveals from hidden to 0.7 like the rest of the card.
-    self.glow = window:CreateGlow(self.main, glowColor(neutralAccent), 13, 1)
-
     self.title = window:Create("TextLabel", {
         Text = locale.t(self.name),
 
-        Size = UDim2.fromOffset(300, 20),
+        Size = UDim2.fromOffset(300, 18),
         BorderSizePixel = 0,
         BackgroundTransparency = 1,
-        TextSize = 17,
-        TextColor3 = titleColor,
+        TextSize = 14,
         TextXAlignment = Enum.TextXAlignment.Left,
         TextWrapped = true,
         LayoutOrder = 1,
         ZIndex = 10,
 
-        TextTransparency = 1, -- In = 0
+        TextTransparency = 1, -- In = SecondaryTextTransparency
 
         Parent = self.titleContainer,
-    }, { FontFace = "TitleFont" })
-
-    self.mainGradient = window:Create("UIGradient", {
-        Rotation = cardRotation,
-        Color = paletteFor("neutral", window.theme).card,
-
-        Parent = self.gradientContainer,
-    })
-
-    window:Create("UICorner", {
-        Parent = self.gradientContainer,
-    }, { CornerRadius = "ElementCornerRadius" })
+    }, { TextColor3 = "ContentColor", FontFace = "TitleFont" })
 
     if self.icon then
         self.iconLabel = window:Create("ImageLabel", {
             Image = self.icon,
-            Size = UDim2.fromOffset(21, 21),
+            Size = UDim2.fromOffset(constants.elementIconSize, constants.elementIconSize),
             BorderSizePixel = 0,
             BackgroundTransparency = 1,
-            ImageColor3 = iconColor,
             ZIndex = 10,
 
-            ImageTransparency = 1, -- In = 0
+            ImageTransparency = 1, -- In = SecondaryTextTransparency
 
             Parent = self.titleContainer,
-        })
+        }, { ImageColor3 = "ContentColor" })
     end
 
     self.containerLayout = window:Create("UIListLayout", {
-        Padding = UDim.new(0, 9),
+        Padding = UDim.new(0, constants.elementIconGap),
         FillDirection = Enum.FillDirection.Horizontal,
         VerticalAlignment = Enum.VerticalAlignment.Center,
         HorizontalAlignment = Enum.HorizontalAlignment.Left,
@@ -36995,34 +38868,26 @@ function Statistic:_buildFull()
         Parent = self.titleContainer,
     })
 
-    -- The trace sits in the card's own right half, under the change readout and behind nothing:
-    -- the value is on the left, so the shape has that side to itself.
+    -- The trace sits in the card's top right, over the change readout: the value is on the left, so
+    -- the shape has that side to itself.
     if self.sparkline then
         self.sparkHost = window:Create("Frame", {
             Name = "Trace",
             AnchorPoint = Vector2.new(1, 1),
-            Position = UDim2.new(1, -20, 1, -34),
+            Position = UDim2.new(1, -constants.elementInset, 1, -38),
             Size = UDim2.new(0.42, 0, 0, 26),
             BackgroundTransparency = 1,
             BorderSizePixel = 0,
 
             Parent = self.main,
         })
-        -- Drawn in the text colour, not the change accent. The card behind it is already painted
-        -- in that accent, so an accent-coloured trace was green on green - measured live, all
-        -- thirteen segments drawn and not one of them visible.
         self.spark = sparkline.new(window, self.sparkHost, {
             thickness = 2,
             maxPoints = self.sparkPoints,
-            -- above the card painted fill (5), below the value and change readouts (10)
+            -- above the card (5), below the value and change readouts (10)
             zIndex = 7,
-            color = window.theme.TitlingColor or Color3.fromRGB(255, 255, 255),
+            color = window.theme.AccentColor,
         })
-        window:OnThemeChanged(function(theme)
-            if self.spark and theme.TitlingColor then
-                self.spark:SetColor(theme.TitlingColor)
-            end
-        end)
         if self._hasValue then
             self.spark:Push(self.value)
         end
@@ -37034,8 +38899,8 @@ function Statistic:_buildFull()
     -- Value (bottom-left) + change (bottom-right) odometer readouts.
     self.valueHost = window:Create("Frame", {
         AnchorPoint = Vector2.new(0, 1),
-        Position = UDim2.new(0, 17, 1, -14),
-        Size = UDim2.fromOffset(200, 25),
+        Position = UDim2.new(0, constants.elementInset, 1, -12),
+        Size = UDim2.fromOffset(200, valueSize),
         BackgroundTransparency = 1,
         BorderSizePixel = 0,
         ZIndex = 10,
@@ -37045,7 +38910,7 @@ function Statistic:_buildFull()
 
     self.changeHost = window:Create("Frame", {
         AnchorPoint = Vector2.new(1, 1),
-        Position = UDim2.new(1, -17, 1, -16),
+        Position = UDim2.new(1, -constants.elementInset, 1, -16),
         Size = UDim2.fromOffset(200, 14),
         BackgroundTransparency = 1,
         BorderSizePixel = 0,
@@ -37055,10 +38920,10 @@ function Statistic:_buildFull()
     })
 
     self.valueOdo = odometer.new(window, self.valueHost, {
-        textSize = 25,
+        textSize = valueSize,
         alignment = Enum.HorizontalAlignment.Left,
         transparency = 1, -- revealed to 0 on show
-        color = valueColor,
+        color = window.theme.ContentColor,
         font = "TitleFont",
     })
     self.valueOdo:snap(self:_formatValue(self.value))
@@ -37067,14 +38932,13 @@ function Statistic:_buildFull()
         textSize = 14,
         alignment = Enum.HorizontalAlignment.Right,
         transparency = 1,
-        color = paletteFor("neutral", window.theme).delta,
+        color = window.theme.ContentColor,
         font = "TitleFont",
     })
     self.changeOdo:snap(self:_formatChange(0))
 end
 
--- compact 41px card: icon+title left, one readout right. accent gradient sits on
--- the card (the flexed child), not a separate overlay
+-- compact card, as tall as the rest of its row: icon+title left, one readout right
 function Statistic:_buildCompact()
     local window = self.window
 
@@ -37088,34 +38952,14 @@ function Statistic:_buildCompact()
         ClipsDescendants = true,
         BorderSizePixel = 0,
         ZIndex = 5,
-        Active = true, -- Devlog 7 fix - see the other _build's own main creation for why
+        BackgroundColor3 = Color3.fromRGB(255, 255, 255),
 
         BackgroundTransparency = 1, -- In = ElementTransparency
 
         Parent = self.tab.tabPage,
-    }, { BackgroundColor3 = "StatBackground", BackgroundTransparency = "ElementTransparency" })
+    }, { BackgroundTransparency = "ElementTransparency" })
 
-    window:Create("UICorner", {
-        Parent = self.main,
-    }, { CornerRadius = "ElementCornerRadius" })
-
-    self.stroke = window:Create("UIStroke", {
-        Transparency = 1, -- In = ElementStrokeTransparency
-        Color = Color3.fromRGB(255, 255, 255),
-
-        Parent = self.main,
-    }, { Transparency = "ElementStrokeTransparency" })
-
-    local neutralAccent = themeNeutralAccent(window.theme)
-
-    self.strokeGradient = window:Create("UIGradient", {
-        Rotation = 2,
-        Offset = Vector2.new(0, 0.5),
-        Color = neutralAccent.stroke,
-        Transparency = accentTransparency,
-
-        Parent = self.stroke,
-    })
+    self.stroke = window:StyleElementBody(self.main)
 
     if inRow then
         window:Create("UIFlexItem", {
@@ -37133,33 +38977,20 @@ function Statistic:_buildCompact()
         Parent = self.main,
     })
 
-    -- accent surface + content: white base + accent gradient, title left, readout right
+    -- the content: title left, readout right
     self.card = window:Create("Frame", {
         AutomaticSize = Enum.AutomaticSize.X,
         Size = UDim2.fromOffset(0, compactHeight),
-        BackgroundColor3 = Color3.fromRGB(255, 255, 255),
         BorderSizePixel = 0,
         ZIndex = 5,
-
-        BackgroundTransparency = 1, -- In = 0
+        BackgroundTransparency = 1,
 
         Parent = self.main,
     })
 
-    window:Create("UICorner", {
-        Parent = self.card,
-    }, { CornerRadius = "ElementCornerRadius" })
-
-    self.mainGradient = window:Create("UIGradient", {
-        Rotation = cardRotation,
-        Color = paletteFor("neutral", window.theme).card,
-
-        Parent = self.card,
-    })
-
     window:Create("UIPadding", {
-        PaddingLeft = UDim.new(0, 16),
-        PaddingRight = UDim.new(0, 16),
+        PaddingLeft = UDim.new(0, constants.elementInset),
+        PaddingRight = UDim.new(0, constants.elementInset),
 
         Parent = self.card,
     })
@@ -37208,14 +39039,13 @@ function Statistic:_buildCompact()
             Size = UDim2.fromOffset(constants.elementIconSize, constants.elementIconSize),
             BorderSizePixel = 0,
             BackgroundTransparency = 1,
-            ImageColor3 = iconColor,
             LayoutOrder = 0,
             ZIndex = 6,
 
             ImageTransparency = 1, -- In = 0
 
             Parent = self.titleContainer,
-        })
+        }, { ImageColor3 = "ContentColor" })
     end
 
     self.title = window:Create("TextLabel", {
@@ -37225,7 +39055,6 @@ function Statistic:_buildCompact()
         BorderSizePixel = 0,
         BackgroundTransparency = 1,
         TextSize = 16,
-        TextColor3 = titleColor,
         TextXAlignment = Enum.TextXAlignment.Left,
         TextTruncate = Enum.TextTruncate.AtEnd,
         LayoutOrder = 1,
@@ -37234,7 +39063,7 @@ function Statistic:_buildCompact()
         TextTransparency = 1, -- In = 0
 
         Parent = self.titleContainer,
-    }, { FontFace = "TitleFont" })
+    }, { TextColor3 = "ContentColor", FontFace = "TitleFont" })
 
     -- grows to its text, shrinks + ellipsizes when tight
     window:Create("UIFlexItem", {
@@ -37258,39 +39087,47 @@ function Statistic:_buildCompact()
         textSize = 16,
         alignment = Enum.HorizontalAlignment.Right,
         transparency = 1,
-        color = valueColor,
+        color = window.theme.ContentColor,
         font = "TitleFont",
     })
     self.readoutOdo:snap(self.display == "change" and self:_formatChange(0) or self:_formatValue(self.value))
 end
 
-function Statistic:_setAccent(key, direction)
-    -- "neutral" isn't in the static table any more - see themeNeutralAccent's own comment on why -
-    -- re-derived here so a theme swapped since construction is picked up the next time a value
-    -- actually changes, rather than only once at build time.
-    local accent = if key == "neutral" then themeNeutralAccent(self.window.theme) else accents[key]
-    local palette = paletteFor(key, self.window.theme)
-    self._accentKey = key
-    self.strokeGradient.Color = accent.stroke
-    self.mainGradient.Color = palette.card
-    if self.changeOdo then
-        self.changeOdo:SetColor(palette.delta)
-    end
-    if self.glow then
-        self.glow.Color = glowColor(accent)
-    end
+-- Which way the last change went: 1 up, -1 down, 0 for no change to speak of.
+function Statistic:_setTrend(direction: number)
+    self._trend = direction
+    self:_paint()
+end
 
-    -- Subtle rotation + offset shift to give the gradients a bit of life: the stroke's sweep, and
-    -- the card's diagonal leaning a few degrees towards the direction
-    local rotation = if direction == 1 then 14 elseif direction == -1 then -10 else 2
-    local offset = if direction == 1
-        then Vector2.new(0.04, 0.5)
-        elseif direction == -1 then Vector2.new(-0.04, 0.5)
-        else Vector2.new(0, 0.5)
-    variables.tweenService:Create(self.strokeGradient, accentTweenInfo, { Rotation = rotation, Offset = offset }):Play()
-    variables.tweenService
-        :Create(self.mainGradient, accentTweenInfo, { Rotation = cardRotation + direction * 6 })
-        :Play()
+-- The readouts and the trace, in the theme's colours. A change is green or red whatever the theme:
+-- that colour says which way it went, and no other colour on the card says anything.
+function Statistic:_paint()
+    local theme = self.window.theme
+    local content = theme.ContentColor
+    local trend = content
+    if self._trend ~= 0 then
+        trend = richtext.color(if self._trend > 0 then "success" else "error", {
+            theme = theme,
+            light = richtext.isLight(theme.ElementColor or theme.StatBackground),
+        })
+    end
+    if self.compact then
+        self.readoutOdo:SetColor(if self.display == "change" then trend else content)
+        return
+    end
+    self.valueOdo:SetColor(content)
+    self.changeOdo:SetColor(trend)
+    if self._shown then
+        self.changeOdo:reveal(self:_changeTransparency(), true)
+    end
+    if self.spark then
+        self.spark:SetColor(theme.AccentColor)
+    end
+end
+
+-- "0%" says nothing, so a card with no change on it shows none.
+function Statistic:_changeTransparency(): number
+    return if self._trend == 0 then 1 else 0
 end
 
 function Statistic:_formatValue(value)
@@ -37364,29 +39201,25 @@ function Statistic:Set(value)
     local refValue = if self.changeBaseline == "initial" then self._initialValue else previousValue
     local noChange = hasNoHistory or refValue == value
 
-    -- Determine target change, accent, and direction
-    local targetChange, infinityText, accentKey, direction
+    -- Determine target change and direction
+    local targetChange, infinityText, direction
     if noChange then
         targetChange = 0
-        accentKey = "neutral"
         direction = 0
     elseif refValue == 0 then
         local sign = if value > 0 then "+" else "-"
         local suffix = if self.changeMode == "percentage" then "∞%" else "∞"
         infinityText = sign .. suffix
-        accentKey = if value > 0 then "positive" else "negative"
         direction = if value > 0 then 1 else -1
     elseif self.changeMode == "percentage" then
         targetChange = ((value - refValue) / math.abs(refValue)) * 100
         direction = if targetChange > 0 then 1 elseif targetChange < 0 then -1 else 0
-        accentKey = if direction == 1 then "positive" elseif direction == -1 then "negative" else "neutral"
     else
         targetChange = value - refValue
         direction = if targetChange > 0 then 1 elseif targetChange < 0 then -1 else 0
-        accentKey = if direction == 1 then "positive" elseif direction == -1 then "negative" else "neutral"
     end
 
-    self:_setAccent(accentKey, direction)
+    self:_setTrend(direction)
 
     if self.spark then
         self.spark:Push(value)
@@ -37420,11 +39253,12 @@ function Statistic:ResetBaseline(newBaseline)
         self:_showValue(self.valueOdo, baseline, previousValue, hasNoHistory)
     end
 
-    self:_setAccent("neutral", 0)
+    self:_setTrend(0)
 end
 
 function Statistic:_setShown(shown, animate)
     local w = self.window
+    self._shown = shown
 
     if self.compact then
         w:_reveal(
@@ -37437,7 +39271,6 @@ function Statistic:_setShown(shown, animate)
             { Transparency = if shown then self.window.theme.ElementStrokeTransparency else 1 },
             animate
         )
-        w:_reveal(self.card, { BackgroundTransparency = if shown then 0 else 1 }, animate)
         w:_reveal(self.title, { TextTransparency = if shown then 0 else 1 }, animate)
         if self.iconLabel then
             w:_reveal(self.iconLabel, { ImageTransparency = if shown then 0 else 1 }, animate)
@@ -37447,18 +39280,15 @@ function Statistic:_setShown(shown, animate)
     end
 
     if shown then
+        self.titleTransparency = w.theme.SecondaryTextTransparency
         w:_revealCommon(self, animate)
-        w:_reveal(self.gradientContainer, { BackgroundTransparency = 0 }, animate)
-        w:_reveal(self.glow, { Transparency = 0.82 }, animate)
         self.valueOdo:reveal(0, animate)
-        self.changeOdo:reveal(0, animate)
+        self.changeOdo:reveal(self:_changeTransparency(), animate)
         if self.spark then
-            self.spark:Reveal(0.55, animate)
+            self.spark:Reveal(0.15, animate)
         end
     else
         w:_hideCommon(self, animate)
-        w:_reveal(self.gradientContainer, { BackgroundTransparency = 1 }, animate)
-        w:_reveal(self.glow, { Transparency = 1 }, animate)
         self.valueOdo:reveal(1, animate)
         self.changeOdo:reveal(1, animate)
         if self.spark then
@@ -37470,7 +39300,7 @@ end
 -- Room the compact card needs: padding + icon (and gap) if shown + title text + the gap
 -- to the readout + the readout number itself. Lets a horizontal group wrap sensibly.
 function Statistic:_minWidth()
-    local w = 32 + 10 -- 16+16 card padding, 10 gap between title and readout
+    local w = constants.elementInset * 2 + 10 -- card padding, and the gap between title and readout
     if self.icon then
         w += constants.elementIconSize + constants.elementIconGap
     end
@@ -37558,7 +39388,7 @@ function StatusCard.new(tab, properties)
         glow = if properties.glow ~= nil
             then properties.glow
             elseif properties.Glow ~= nil then properties.Glow
-            else true,
+            else false,
         expanded = if properties.expanded ~= nil
             then properties.expanded
             elseif properties.Expanded ~= nil then properties.Expanded
@@ -37583,7 +39413,7 @@ function StatusCard.new(tab, properties)
         BackgroundTransparency = 1, -- In = ElementTransparency
 
         Parent = self.tab.tabPage,
-    }, { BackgroundColor3 = "StatBackground", BackgroundTransparency = "ElementTransparency" })
+    }, { BackgroundTransparency = "ElementTransparency" })
 
     self.stroke = window:StyleElementBody(self.main)
 
@@ -37643,7 +39473,7 @@ function StatusCard.new(tab, properties)
             Parent = self.titleContainer,
         }, { BackgroundColor3 = "AccentColor" })
         window:Create("UICorner", {
-            CornerRadius = UDim.new(0, 7),
+            CornerRadius = UDim.new(0, 8),
             Parent = self.iconBadge,
         })
         self.iconLabel = window:Create("ImageLabel", {
@@ -37666,7 +39496,7 @@ function StatusCard.new(tab, properties)
         AutomaticSize = Enum.AutomaticSize.X,
         BackgroundTransparency = 1,
         BorderSizePixel = 0,
-        TextSize = 15,
+        TextSize = 16,
         TextXAlignment = Enum.TextXAlignment.Left,
         TextTruncate = Enum.TextTruncate.AtEnd,
         LayoutOrder = 1,
@@ -37810,8 +39640,7 @@ function StatusCard:_buildRow(row)
     end
 
     local frame = window:Create("Frame", {
-        Size = UDim2.new(1, 0, 0, 16),
-        AutomaticSize = Enum.AutomaticSize.X,
+        Size = UDim2.new(1, 0, 0, 18),
         BackgroundTransparency = 1,
         BorderSizePixel = 0,
         -- Roblox's real default SortOrder is Name (alphabetical), not LayoutOrder - rowsContainer's
@@ -37826,18 +39655,19 @@ function StatusCard:_buildRow(row)
         SortOrder = Enum.SortOrder.LayoutOrder,
         FillDirection = Enum.FillDirection.Horizontal,
         VerticalAlignment = Enum.VerticalAlignment.Center,
-        Padding = UDim.new(0, 5),
+        HorizontalFlex = Enum.UIFlexAlignment.SpaceBetween,
+        Padding = UDim.new(0, 12),
 
         Parent = frame,
     })
 
     local labelLabel = window:Create("TextLabel", {
         Text = locale.t(row.label or row.Label or key),
-        Size = UDim2.fromOffset(0, 14),
+        Size = UDim2.fromOffset(0, 16),
         AutomaticSize = Enum.AutomaticSize.X,
         BackgroundTransparency = 1,
         BorderSizePixel = 0,
-        TextSize = 13,
+        TextSize = 14,
         TextXAlignment = Enum.TextXAlignment.Left,
         TextTransparency = 0.45, -- a fixed dim, not theme-tweened - a label is never the accent
         LayoutOrder = 0,
@@ -37845,40 +39675,28 @@ function StatusCard:_buildRow(row)
         Parent = frame,
     }, { TextColor3 = "ContentColor", FontFace = "Font" })
 
-    local dotLabel = window:Create("TextLabel", {
-        Text = "\194\183", -- middle dot "·" (U+00B7)
-        Size = UDim2.fromOffset(6, 14),
-        BackgroundTransparency = 1,
-        BorderSizePixel = 0,
-        TextSize = 13,
-        TextTransparency = 0.6,
-        LayoutOrder = 1,
-
-        Parent = frame,
-    }, { TextColor3 = "ContentColor", FontFace = "Font" })
-
     local valueLabel = window:Create("TextLabel", {
         Text = tostring(row.value or row.Value or ""),
-        Size = UDim2.fromOffset(0, 14),
+        Size = UDim2.fromOffset(0, 16),
         AutomaticSize = Enum.AutomaticSize.X,
         BackgroundTransparency = 1,
         BorderSizePixel = 0,
-        TextSize = 13,
-        TextXAlignment = Enum.TextXAlignment.Left,
-        FontFace = variables.brandFont(Enum.FontWeight.SemiBold),
+        TextSize = 14,
+        TextXAlignment = Enum.TextXAlignment.Right,
+        TextTruncate = Enum.TextTruncate.AtEnd,
         LayoutOrder = 2,
 
         Parent = frame,
-    })
+    }, { FontFace = "TitleFont" })
+    -- a long value gives way to its label rather than running out of the card
+    window:Create("UIFlexItem", { FlexMode = Enum.UIFlexMode.Shrink, Parent = valueLabel })
     self:_paintValue(valueLabel, row.muted or row.Muted or false)
 
     if not self.window.hidden then
         window:_reveal(labelLabel, { TextTransparency = 0.45 }, true)
-        window:_reveal(dotLabel, { TextTransparency = 0.6 }, true)
         window:_reveal(valueLabel, { TextTransparency = 0 }, true)
     else
         labelLabel.TextTransparency = 0.45
-        dotLabel.TextTransparency = 0.6
         valueLabel.TextTransparency = 0
     end
 
@@ -37886,21 +39704,16 @@ function StatusCard:_buildRow(row)
         key = key,
         frame = frame,
         labelLabel = labelLabel,
-        dotLabel = dotLabel,
         valueLabel = valueLabel,
         muted = row.muted or row.Muted or false,
     })
 end
 
--- muted (e.g. "none"/"0"/an inactive readout) reads as a plain, unremarkable value; anything
--- else rides the live theme accent so a glance at the card tells you which lines actually matter
--- right now, the same "colour carries meaning" idea Stat's own accent follows.
+-- muted (e.g. "none"/"0"/an inactive readout) steps back, so a glance at the card lands on the
+-- lines that say something right now.
 function StatusCard:_paintValue(valueLabel, muted)
-    if muted then
-        valueLabel.TextColor3 = self.window.theme.PlaceholderColor
-    else
-        valueLabel.TextColor3 = self.window.theme.AccentColor
-    end
+    local theme = self.window.theme
+    valueLabel.TextColor3 = if muted then theme.PlaceholderColor else theme.ContentColor
 end
 
 function StatusCard:_findRow(key)
@@ -38024,12 +39837,11 @@ function StatusCard:_setShown(shown, animate)
     end
     for _, entry in self._rows do
         w:_reveal(entry.labelLabel, { TextTransparency = if shown then 0.45 else 1 }, animate)
-        w:_reveal(entry.dotLabel, { TextTransparency = if shown then 0.6 else 1 }, animate)
         w:_reveal(entry.valueLabel, { TextTransparency = if shown then 0 else 1 }, animate)
     end
 end
 
--- Row values' TextColor3 is a plain assignment (AccentColor vs PlaceholderColor depends on each
+-- Row values' TextColor3 is a plain assignment (ContentColor vs PlaceholderColor depends on each
 -- row's own `muted` flag, which a single themeProperty binding can't express), so a live
 -- Settings > Color theme swap needs telling explicitly here - everything else on the card
 -- (ContentColor labels, the AccentColor icon badge/glow) already rides a themeProperty binding
@@ -38086,7 +39898,7 @@ local soundEngine = require(utility.sound)
 local moveable = require(utility.moveable)
 local lockable = require(utility.lockable)
 
-local sidePadding = 15
+local sidePadding = constants.elementInset
 local rowHeight = elementHeight
 local buttonSize = 28
 local valueWidth = 62
@@ -38234,13 +40046,13 @@ function Stepper:_build()
         TextTransparency = 1, -- In = 0
 
         Parent = self.main,
-    }, { TextColor3 = "ContentColor", FontFace = "Font" })
+    }, { TextColor3 = "ContentColor", FontFace = "TitleFont" })
 
     -- the control: a pill holding minus, the number, plus
     self.control = window:Create("Frame", {
         Name = "Stepper",
-        Size = UDim2.fromOffset(controlWidth, buttonSize + 4),
-        Position = UDim2.new(1, -sidePadding + 4, 0.5, 0),
+        Size = UDim2.fromOffset(controlWidth, 30),
+        Position = UDim2.new(1, -sidePadding, 0.5, 0),
         AnchorPoint = Vector2.new(1, 0.5),
         BorderSizePixel = 0,
         BackgroundColor3 = Color3.fromRGB(255, 255, 255),
@@ -38249,10 +40061,10 @@ function Stepper:_build()
 
         Parent = self.main,
     }, { BackgroundColor3 = "FieldBackground" })
-    window:Create("UICorner", { CornerRadius = UDim.new(0, 8), Parent = self.control })
+    window:Create("UICorner", { Parent = self.control }, { CornerRadius = "FieldCornerRadius" })
     self.controlStroke = window:Create("UIStroke", {
         Thickness = 1,
-        Transparency = 1, -- In = 0.6
+        Transparency = 1, -- In = FieldStrokeTransparency
 
         Parent = self.control,
     }, { Color = "SurfaceStroke" })
@@ -38265,7 +40077,7 @@ function Stepper:_build()
             AnchorPoint = Vector2.new(anchorX, 0.5),
             BorderSizePixel = 0,
             AutoButtonColor = false,
-            TextSize = 18,
+            TextSize = 16,
             BackgroundColor3 = Color3.fromRGB(255, 255, 255),
 
             BackgroundTransparency = 1, -- the pill behind it is the surface; pressed tints this
@@ -38273,7 +40085,7 @@ function Stepper:_build()
 
             Parent = self.control,
         }, { TextColor3 = "ContentColor", FontFace = "Font" })
-        window:Create("UICorner", { CornerRadius = UDim.new(0, 6), Parent = b })
+        window:Create("UICorner", { CornerRadius = UDim.new(0, 8), Parent = b })
         return b
     end
 
@@ -38290,7 +40102,7 @@ function Stepper:_build()
         AnchorPoint = Vector2.new(0.5, 0.5),
         BackgroundTransparency = 1,
         BorderSizePixel = 0,
-        TextSize = 15,
+        TextSize = 14,
         TextXAlignment = Enum.TextXAlignment.Center,
 
         TextTransparency = 1, -- In = 0
@@ -38328,7 +40140,7 @@ function Stepper:_wireButton(b, direction: number)
         if inputType ~= Enum.UserInputType.MouseButton1 and inputType ~= Enum.UserInputType.Touch then
             return
         end
-        if self.locked or not window:_interactive() then
+        if self.locked or not window:_interactive(self) then
             return
         end
         self._holding = b
@@ -38440,7 +40252,7 @@ function Stepper:_setShown(shown, animate)
     if shown then
         w:_revealCommon(self, animate)
         w:_reveal(self.control, { BackgroundTransparency = w.theme.FieldTransparency or 0 }, animate)
-        w:_reveal(self.controlStroke, { Transparency = 0.6 }, animate)
+        w:_reveal(self.controlStroke, { Transparency = w.theme.FieldStrokeTransparency }, animate)
         w:_reveal(self.valueBox, { TextTransparency = 0 }, animate)
         self:_render(animate)
     else
@@ -38770,7 +40582,7 @@ function SubTabs:Create(properties)
         AutomaticSize = Enum.AutomaticSize.X,
         Size = UDim2.fromOffset(0, pillHeight),
         BackgroundTransparency = 1,
-        TextSize = 15,
+        TextSize = 14,
         TextTransparency = 1,
         LayoutOrder = 2,
 
@@ -38800,6 +40612,7 @@ function SubTabs:Create(properties)
         tabPage = frame,
         direction = Enum.FillDirection.Vertical,
         forgetState = self.forgetState,
+        host = self,
     }
     local page = require(script.Parent.group).new(fakeHost, { direction = "column" })
     page.name = name
@@ -39012,15 +40825,7 @@ function SubTabs:_syncFade(repaint: boolean?)
         local ok, color = pcall(function()
             local height = window.main.AbsoluteSize.Y
             local top = self.fade.AbsolutePosition.Y - window.main.AbsolutePosition.Y
-            local color = window:_windowColorAt(if height > 0 then top / height else 0.2)
-            -- what is actually behind the page: in Sidebar mode it sits on the content card, a
-            -- near-transparent white over the window, so the fade has to be that mix or it shows
-            -- as a darker band
-            local card = window.elements
-            if card and card.BackgroundTransparency < 1 then
-                color = color:Lerp(card.BackgroundColor3, 1 - card.BackgroundTransparency)
-            end
-            return color
+            return window:_pageColorAt(if height > 0 then top / height else 0.2)
         end)
         self.fade.BackgroundColor3 = if ok and typeof(color) == "Color3" then color else Color3.fromRGB(15, 15, 15)
     end
@@ -39091,6 +40896,7 @@ local search = require(script.Parent.search)
 local tabSelector = require(script.Parent.tabSelector)
 
 local elementLifecycle = require(utility.elementLifecycle)
+local core = require(script.Parent.windowCore)
 
 local selectTweenInfo = TweenInfo.new(0.4, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
 -- the settings cog turning as its page opens (see Tab:Select)
@@ -39190,7 +40996,7 @@ function Tab.new(window, properties)
     end)
 
     self.tabPageLayout = self.window:Create("UIListLayout", {
-        Padding = UDim.new(0, self.window:GetDensityMetrics().spacing),
+        Padding = UDim.new(0, core.blockGap), -- the rest of the gap is windowBlocks' spacers
         FillDirection = Enum.FillDirection.Vertical,
         VerticalAlignment = Enum.VerticalAlignment.Top,
         HorizontalAlignment = Enum.HorizontalAlignment.Center,
@@ -39417,6 +41223,8 @@ function Tab:_register(element, properties)
     if element.flag then
         self.window:_refreshVisibleWhen(element.flag)
     end
+
+    self.window:_queueBlocks(self)
 
     if not self.window.hidden then
         element:_setShown(true, true)
@@ -39779,6 +41587,7 @@ function Tab:_moveElement(element, targetIndex)
     for i, el in self.elements do
         assignOrder(el, i * 10)
     end
+    self.window:_queueBlocks(self)
 end
 
 -- Public wrapper - lets a consumer script (e.g. one adding its own control onto Rayfield's own
@@ -39826,6 +41635,7 @@ function Tab:Remove()
     -- Tear every element down (flags + connections) so nothing points at, or fires on, what
     -- we're about to destroy. Groups nest, so walk their children too.
     elementLifecycle.teardown(window, self.elements)
+    window:_dropPopouts(self) -- the ones its sections were pulled out on
 
     -- Tear down the UI; nil the refs so _applyVisual (which guards on self.topbarItem)
     -- no-ops instead of touching a destroyed instance.
@@ -39986,7 +41796,7 @@ function TabSection.new(window, properties)
         AutomaticSize = Enum.AutomaticSize.X,
         BackgroundTransparency = 1,
         BorderSizePixel = 0,
-        TextSize = 15,
+        TextSize = 14,
         TextXAlignment = Enum.TextXAlignment.Left,
         TextYAlignment = Enum.TextYAlignment.Bottom,
         TextWrapped = true,
@@ -40286,7 +42096,7 @@ local function buildPill(tab)
         -- one line, always: with wrapping on, shrinking the size after the label had already
         -- measured itself at 16 re-wrapped it inside its old width - "Home" came out as "Hom"
         tab.topbarItemTitle.TextWrapped = false
-        tab.topbarItemTitle.TextSize = 15
+        tab.topbarItemTitle.TextSize = 14
     end
 
     -- The label and icon change colour with the pill under them - dark on the white selected
@@ -40428,7 +42238,7 @@ local function buildTile(tab)
 
         Parent = window.tabList,
     }, { BackgroundColor3 = "ContentColor" })
-    window:Create("UICorner", { CornerRadius = UDim.new(0, 10), Parent = tab.topbarItem })
+    window:Create("UICorner", { CornerRadius = UDim.new(0, 8), Parent = tab.topbarItem })
     tab.topbarItemStroke = window:Create("UIStroke", {
         ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
         Transparency = 1,
@@ -40468,10 +42278,9 @@ local function buildTile(tab)
     addContent(tab, 22, false)
     if tab.topbarItemIcon then
         tab.topbarItemIcon.ZIndex = 4
-        window:_iconGlow(tab.topbarItemIcon, 0.12, tab)
     end
     if tab.topbarItemTitle then
-        tab.topbarItemTitle.TextSize = 13
+        tab.topbarItemTitle.TextSize = 14
         tab.topbarItemTitle.TextXAlignment = Enum.TextXAlignment.Center
         tab.topbarItemTitle.TextWrapped = false
         tab.topbarItemTitle.ZIndex = 4
@@ -40822,7 +42631,7 @@ function Tabbox:CreateTab(properties)
         AutomaticSize = Enum.AutomaticSize.X,
         Size = UDim2.fromOffset(0, pillHeight),
         BorderSizePixel = 0,
-        TextSize = 13,
+        TextSize = 14,
         Active = true,
 
         Parent = self.pillRow,
@@ -40862,6 +42671,7 @@ function Tabbox:CreateTab(properties)
         tabPage = pageFrame,
         direction = Enum.FillDirection.Vertical,
         forgetState = self.forgetState,
+        host = self,
     }
     local page = require(script.Parent.group).new(fakeHost, { direction = "column" })
     page.frame = pageFrame
@@ -40926,7 +42736,6 @@ local variables = require(utility.variables)
 local functions = require(utility.functions)
 local image = require(utility.image)
 
-local defaultColor = Color3.fromRGB(255, 175, 15)
 local setTweenInfo = TweenInfo.new(0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
 
 function Tag.new(window, properties)
@@ -40936,16 +42745,26 @@ function Tag.new(window, properties)
         window = assert(window, "Missing argument #1 (Window expected)"),
         text = properties.text or properties.Text or properties.title or properties.Title,
         icon = properties.icon or properties.Icon,
-        color = properties.color or properties.Color or defaultColor,
+        -- none: the theme's quiet chip, so a version beside the title does not outshine it
+        color = properties.color or properties.Color,
     }, Tag)
 
     assert(self.icon or (self.text and self.text ~= ""), "A Tag requires an icon, text, or both.")
 
+    -- a colour of its own wins over the theme's, and survives the next theme change
+    local function tint(ink: boolean)
+        return function(value)
+            if not self.color then
+                return value
+            end
+            return if ink then functions.contrastColor(self.color) else self.color
+        end
+    end
+
     self.main = self.window:Create("Frame", {
         Name = "Tag",
-        Size = UDim2.fromOffset(10, 26),
+        Size = UDim2.fromOffset(10, 22),
         AutomaticSize = Enum.AutomaticSize.X,
-        BackgroundColor3 = self.color,
         BorderSizePixel = 0,
         LayoutOrder = properties.order or properties.Order or 0,
 
@@ -40953,7 +42772,7 @@ function Tag.new(window, properties)
         BackgroundTransparency = 1, -- In = 0
 
         Parent = self.window.tagContainer,
-    })
+    }, { BackgroundColor3 = { "NeutralButton", tint(false) } })
 
     self.window:Create("UICorner", {
         CornerRadius = UDim.new(1, 0),
@@ -40962,8 +42781,8 @@ function Tag.new(window, properties)
     })
 
     self.window:Create("UIPadding", {
-        PaddingLeft = UDim.new(0, 11),
-        PaddingRight = UDim.new(0, 12),
+        PaddingLeft = UDim.new(0, 9),
+        PaddingRight = UDim.new(0, 9),
 
         Parent = self.main,
     })
@@ -40977,12 +42796,9 @@ function Tag.new(window, properties)
         Parent = self.main,
     })
 
-    local contrast = functions.contrastColor(self.color)
-
     self.iconLabel = self.window:Create("ImageLabel", {
         Name = "Icon",
         Image = self.icon or "",
-        ImageColor3 = contrast,
         Size = UDim2.fromOffset(14, 14),
         BackgroundTransparency = 1,
         Visible = self.icon ~= nil,
@@ -40992,7 +42808,7 @@ function Tag.new(window, properties)
         ImageTransparency = 1, -- In = 0
 
         Parent = self.main,
-    })
+    }, { ImageColor3 = { "ContentColor", tint(true) } })
 
     self.title = self.window:Create("TextLabel", {
         Name = "Title",
@@ -41001,8 +42817,7 @@ function Tag.new(window, properties)
         AutomaticSize = Enum.AutomaticSize.X,
         BackgroundTransparency = 1,
         Text = self.text or "",
-        TextColor3 = contrast,
-        TextSize = 13,
+        TextSize = 12,
         TextXAlignment = Enum.TextXAlignment.Left,
         TextWrapped = true,
         RichText = true,
@@ -41014,7 +42829,7 @@ function Tag.new(window, properties)
         TextTransparency = 1, -- In = 0
 
         Parent = self.main,
-    }, { FontFace = "TitleFont" })
+    }, { FontFace = "TitleFont", TextColor3 = { "ContentColor", tint(true) } })
 
     self.window.tagContainer.Visible = true
 
@@ -41232,7 +43047,7 @@ function Target:_build()
 
         Parent = self.main,
     }, { BackgroundColor3 = "ContentColor" })
-    window:Create("UICorner", { CornerRadius = UDim.new(0, 10), Parent = self.portrait })
+    window:Create("UICorner", { CornerRadius = UDim.new(0, 8), Parent = self.portrait })
     self.portraitStroke = window:Create("UIStroke", {
         Thickness = 1,
         Transparency = 1,
@@ -41258,7 +43073,7 @@ function Target:_build()
         Size = UDim2.new(1, -(textLeft + pad), 0, 16),
         Position = UDim2.fromOffset(textLeft, pad + 25),
         BackgroundTransparency = 1,
-        TextSize = 13,
+        TextSize = 14,
         TextXAlignment = Enum.TextXAlignment.Left,
         TextTruncate = Enum.TextTruncate.AtEnd,
         TextTransparency = 1,
@@ -41457,7 +43272,7 @@ function Target:_layoutStats()
             Text = locale.t(stat.label),
             Size = UDim2.fromScale(0.5, 1),
             BackgroundTransparency = 1,
-            TextSize = 13,
+            TextSize = 14,
             TextXAlignment = Enum.TextXAlignment.Left,
             TextTruncate = Enum.TextTruncate.AtEnd,
             TextTransparency = 1,
@@ -41470,7 +43285,7 @@ function Target:_layoutStats()
             Size = UDim2.fromScale(0.6, 1),
             Position = UDim2.fromScale(0.4, 0),
             BackgroundTransparency = 1,
-            TextSize = 13,
+            TextSize = 14,
             TextXAlignment = Enum.TextXAlignment.Right,
             TextTruncate = Enum.TextTruncate.AtEnd,
             TextTransparency = 1,
@@ -41709,8 +43524,8 @@ local lockable = require(utility.lockable)
 
 local core = require(script.Parent.windowCore)
 
-local sidePadding = 15
-local headerHeight = 46 -- the closed height of the whole element
+local sidePadding = 14
+local headerHeight = constants.elementHeight -- the closed height of the whole element
 local cardGap = 10
 local cardHeight = 74
 local minCardWidth = 130
@@ -41772,7 +43587,15 @@ function ThemeGallery.new(tab, properties)
     end
 
     self:_build()
-    self:Set(properties.value or (self.entries[1] and self.entries[1].label), true)
+    -- open on the theme that is running. The player's saved theme is applied before Settings is
+    -- built, so a fixed starting value said "Default" while the window wore something else.
+    if properties.value then
+        self:Set(properties.value, true)
+    elseif self.window.themeName then
+        self:_syncFromWindow()
+    else
+        self.currentLabel.Text = locale.resolve("Custom") -- a theme table is nobody's card
+    end
 
     -- a theme swapped from anywhere else (a dev's ChangeTheme) still moves the tick
     self.window:OnThemeChanged(function()
@@ -41814,8 +43637,8 @@ function ThemeGallery:_build()
 
     self.title = window:Create("TextLabel", {
         Text = locale.t(self.name),
-        Size = UDim2.new(1, -(sidePadding * 2 + 21 + 110), 0, 18),
-        Position = UDim2.new(0, sidePadding + 21, 0, headerHeight / 2),
+        Size = UDim2.new(1, -(sidePadding * 2 + 24 + 110), 0, 18),
+        Position = UDim2.new(0, sidePadding + 24, 0, headerHeight / 2),
         AnchorPoint = Vector2.new(0, 0.5),
         BackgroundTransparency = 1,
         BorderSizePixel = 0,
@@ -41826,7 +43649,7 @@ function ThemeGallery:_build()
         TextTransparency = 1, -- In = 0
 
         Parent = self.main,
-    }, { TextColor3 = "ContentColor", FontFace = "Font" })
+    }, { TextColor3 = "ContentColor", FontFace = "TitleFont" })
 
     -- what is running right now, so the closed header still answers the question
     self.currentLabel = window:Create("TextLabel", {
@@ -41836,7 +43659,7 @@ function ThemeGallery:_build()
         AnchorPoint = Vector2.new(1, 0.5),
         BackgroundTransparency = 1,
         BorderSizePixel = 0,
-        TextSize = 13,
+        TextSize = 14,
         TextXAlignment = Enum.TextXAlignment.Right,
         TextTruncate = Enum.TextTruncate.AtEnd,
 
@@ -41922,7 +43745,7 @@ function ThemeGallery:_buildCard(entry, order)
 
         Parent = self.holder,
     })
-    window:Create("UICorner", { CornerRadius = UDim.new(0, 10), Parent = card.frame })
+    window:Create("UICorner", { CornerRadius = UDim.new(0, 8), Parent = card.frame })
     if colors.windowGradient then
         -- the real window gradient, at the angle the window itself uses
         window:Create("UIGradient", { Color = colors.windowGradient, Rotation = 90, Parent = card.frame })
@@ -41944,7 +43767,7 @@ function ThemeGallery:_buildCard(entry, order)
         Position = UDim2.fromOffset(10, 9),
         BackgroundTransparency = 1,
         BorderSizePixel = 0,
-        TextSize = 13,
+        TextSize = 14,
         TextXAlignment = Enum.TextXAlignment.Left,
         TextTruncate = Enum.TextTruncate.AtEnd,
         TextColor3 = colors.content,
@@ -41965,7 +43788,7 @@ function ThemeGallery:_buildCard(entry, order)
 
         Parent = card.frame,
     })
-    window:Create("UICorner", { CornerRadius = UDim.new(0, 7), Parent = card.row })
+    window:Create("UICorner", { CornerRadius = UDim.new(0, 8), Parent = card.row })
     if colors.elementGradient then
         window:Create("UIGradient", { Color = colors.elementGradient, Rotation = 90, Parent = card.row })
     end
@@ -42028,7 +43851,7 @@ function ThemeGallery:_buildCard(entry, order)
 
         Parent = card.frame,
     })
-    window:Create("UICorner", { CornerRadius = UDim.new(0, 6), Parent = card.row2 })
+    window:Create("UICorner", { CornerRadius = UDim.new(0, 8), Parent = card.row2 })
     if colors.elementGradient then
         window:Create("UIGradient", { Color = colors.elementGradient, Rotation = 90, Parent = card.row2 })
     end
@@ -42534,7 +44357,7 @@ function Toast.new(window, properties, container)
             AutomaticSize = Enum.AutomaticSize.X,
             Size = UDim2.fromOffset(0, 22),
             BorderSizePixel = 0,
-            TextSize = 13,
+            TextSize = 14,
             LayoutOrder = 3,
             Active = true,
             ZIndex = constants.zIndex.toastContent,
@@ -42629,7 +44452,7 @@ function Toast:_measure()
     -- action pill's own hug-width: 12px padding either side of its text, same font/size the
     -- button itself uses, plus the row's own iconGap to separate it from the text column.
     local actionWidth = if self.actionButton
-        then iconGap + 12 + functions.textWidth(self.window.theme.Font, 13, self.action.text) + 12
+        then iconGap + 12 + functions.textWidth(self.window.theme.Font, 14, self.action.text) + 12
         else 0
 
     local left = if self.iconLabel then self._leftPad + self._iconSize + iconGap else self._leftPad
@@ -42764,15 +44587,19 @@ local constants = require(utility.constants)
 local elementHeight = constants.elementHeight
 
 -- Variables
-local variables = require(utility.variables)
 local functions = require(utility.functions)
 local moveable = require(utility.moveable)
 local locale = require(utility.locale)
 local hapticEngine = require(utility.HapticEngine)
 local soundEngine = require(utility.sound)
 local log = require(utility.log)
+local colors = require(utility.colors)
 
 local defaultLoopInterval = 0.5
+
+-- the switch: a round knob in a pill track, 3px of track around it
+local switchWidth, switchHeight = 44, 24
+local knobSize, knobInset = 18, 3
 
 function Toggle.new(tab, properties)
     properties = if typeof(properties) == "table" then properties else {}
@@ -42792,6 +44619,8 @@ function Toggle.new(tab, properties)
             else tab.forgetState, -- an explicit false opts this control into persistence.
         compact = tab.compact or false, -- true when the host is a Row
         locked = properties.locked or properties.Locked or false,
+        -- false keeps it out of what the pill counts as running (see pill.luau)
+        showRunning = functions.readBool(properties, "showRunning", true),
 
         flag = properties.flag or properties.Flag or (not (functions.readBool(
             properties,
@@ -42806,6 +44635,8 @@ function Toggle.new(tab, properties)
 
     -- register as a saveable control if flagged (works in a row too)
     self.window:_registerControl(self)
+    self.window._toggles = self.window._toggles or {} -- what the pill counts as running
+    table.insert(self.window._toggles, self)
 
     if self.compact then
         self:_buildCompact()
@@ -42815,8 +44646,7 @@ function Toggle.new(tab, properties)
 
     -- centred on the switch pill itself (works for both the fixed-offset full layout and the
     -- flex-positioned compact one, since functionContainer's own position tracks either way)
-    self.lockIcon = self.window:_buildLockIcon(self.functionContainer, UDim2.fromScale(0.5, 0.5), Vector2.new(0.5, 0.5))
-    self.prohibitedIcon = self.window:_buildProhibitedIcon(self.container)
+    self.lockIcon = self.window:_buildLockIcon(self.functionContainer, UDim2.new(0, -10, 0.5, 0), Vector2.new(1, 0.5))
 
     -- `color`: a colour chip beside the switch that opens a small picker (the Airflow hub's ESP
     -- rows - "Name", "Box", "Tracer", each with the colour it draws in). Saved under
@@ -42827,7 +44657,7 @@ function Toggle.new(tab, properties)
         self.swatch = colorSwatch.new(self.window, self, {
             color = color,
             parent = self.main,
-            position = UDim2.new(1, -(15 + 58 + 8), 0.5, 0),
+            position = UDim2.new(1, -(constants.elementInset + switchWidth + 8), 0.5, 0),
             anchor = Vector2.new(1, 0.5),
             zIndex = 11, -- over the row's own click area
             flag = properties.colorFlag or properties.ColorFlag or (if self.flag then self.flag .. "Color" else nil),
@@ -42842,7 +44672,7 @@ function Toggle.new(tab, properties)
                 own(value)
             end
         end
-        self.window:_fitRowTitle(self, 15 + 58 + 8 + colorSwatch.width + 10)
+        self.window:_fitRowTitle(self, constants.elementInset + switchWidth + 8 + colorSwatch.width + 10)
     end
     self:_applyLocked(false)
 
@@ -42929,38 +44759,34 @@ function Toggle:_stopLoop()
     self._loopGeneration = (self._loopGeneration or 0) + 1
 end
 
--- the pill switch. same in both layouts; caller places it (pinned right / flex item)
+-- the switch. same in both layouts; caller places it (pinned right / flex item)
 function Toggle:_buildSwitch(parent)
     local window = self.window
 
+    local track, _, knob = colors.switchLook(window.theme, self.value == true)
     self.functionContainer = window:Create("Frame", {
         BorderSizePixel = 0,
-        -- 58 x 26 with a 28 x 20 knob, 3px of track around it: the Concept's switch
-        Size = UDim2.fromOffset(58, 26),
+        Size = UDim2.fromOffset(switchWidth, switchHeight),
+        BackgroundColor3 = track,
 
-        BackgroundTransparency = 1, -- In = ToggleTrackTransparency
+        BackgroundTransparency = 1, -- In = switchLook
 
         Parent = parent,
-    }, { BackgroundColor3 = "ToggleTrack" })
+    })
 
     window:Create("UICorner", {
-        CornerRadius = UDim.new(0, 15),
+        CornerRadius = UDim.new(1, 0),
         Parent = self.functionContainer,
     })
 
-    self.containerStroke = window:Create("UIStroke", {
-        Transparency = 1, -- In = 0.85
-        Parent = self.functionContainer,
-    }, { Color = "SurfaceStroke" })
-
     self.indicator = window:Create("Frame", {
         BorderSizePixel = 0,
-        Size = UDim2.fromOffset(28, 20),
-        Position = self.value and UDim2.new(1, -31, 0.5, 0) or UDim2.new(1, -55, 0.5, 0),
+        Size = UDim2.fromOffset(knobSize, knobSize),
+        Position = self:_knobPosition(),
         AnchorPoint = Vector2.new(0, 0.5),
-        BackgroundColor3 = self.value and self.window.theme.AccentColor or self.window.theme.ToggleKnobOff,
+        BackgroundColor3 = knob,
 
-        BackgroundTransparency = 1, -- In = 0.8
+        BackgroundTransparency = 1, -- In = switchLook
 
         Parent = self.functionContainer,
     })
@@ -42968,47 +44794,6 @@ function Toggle:_buildSwitch(parent)
     window:Create("UICorner", {
         CornerRadius = UDim.new(1, 0),
         Parent = self.indicator,
-    })
-
-    self.indicatorStroke = window:Create("UIStroke", {
-        Color = self.value and self.window.theme.AccentStroke or Color3.fromRGB(255, 255, 255),
-        Transparency = 1, -- In = 0.7
-        Parent = self.indicator,
-    })
-
-    -- Accent glow behind the selector; hidden until on (gated by Transparency: 1 hidden, AccentGlow shown)
-    self.indicatorGlow = window:CreateGlow(self.indicator, "AccentColor", 20, 1)
-
-    -- Dark wash over the switch for light themes (hidden on dark themes via DarkToggleOverlay).
-    self.overlay = window:Create("Frame", {
-        BorderSizePixel = 0,
-        Size = UDim2.fromScale(1, 1),
-        Position = UDim2.fromScale(0, 0),
-        AnchorPoint = Vector2.new(0, 0),
-        BackgroundColor3 = Color3.fromRGB(255, 255, 255),
-
-        BackgroundTransparency = 1, -- In = 0
-
-        Parent = self.functionContainer,
-    }, { Visible = "DarkToggleOverlay" })
-
-    window:Create("UICorner", {
-        CornerRadius = UDim.new(0, 15),
-        Parent = self.overlay,
-    })
-
-    self.overlayGradient = window:Create("UIGradient", {
-        Rotation = 90,
-        Color = ColorSequence.new({
-            ColorSequenceKeypoint.new(0, Color3.fromRGB(30, 30, 30)),
-            ColorSequenceKeypoint.new(1, Color3.fromRGB(30, 30, 30)),
-        }),
-        Transparency = NumberSequence.new({
-            NumberSequenceKeypoint.new(0, 1),
-            NumberSequenceKeypoint.new(1, 0.35),
-        }),
-
-        Parent = self.overlay,
     })
 
     return self.functionContainer
@@ -43108,10 +44893,9 @@ function Toggle:_buildFull()
 
     -- pill pinned to the right edge
     self:_buildSwitch(self.main)
-    self.functionContainer.Position = UDim2.new(1, -15, 0, elementHeight / 2)
+    self.functionContainer.Position = UDim2.new(1, -constants.elementInset, 0, elementHeight / 2)
     self.functionContainer.AnchorPoint = Vector2.new(1, 0.5)
-    -- the switch is 50 wide, 15 in from the edge
-    window:_fitRowTitle(self, 15 + 58 + 10) -- the switch, 15 in from the edge
+    window:_fitRowTitle(self, constants.elementInset + switchWidth + 10)
 
     self.window:_wireElementHover(self)
 
@@ -43119,25 +44903,7 @@ function Toggle:_buildFull()
         if self.locked then
             return
         end
-        variables.tweenService
-            :Create(
-                self.stroke,
-                TweenInfo.new(0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out),
-                { Transparency = 1 }
-            )
-            :Play()
-
         self:_performToggle()
-
-        task.wait(0.11)
-
-        variables.tweenService
-            :Create(
-                self.stroke,
-                TweenInfo.new(0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out),
-                { Transparency = self.window.theme.ElementStrokeTransparency }
-            )
-            :Play()
     end)
 end
 
@@ -43150,8 +44916,8 @@ function Toggle:_buildCompact()
     self.hoverOverlay = self.interact
 
     window:Create("UIPadding", {
-        PaddingLeft = UDim.new(0, 15),
-        PaddingRight = UDim.new(0, 15),
+        PaddingLeft = UDim.new(0, constants.elementInset),
+        PaddingRight = UDim.new(0, constants.elementInset),
 
         Parent = self.interact,
     })
@@ -43239,25 +45005,7 @@ function Toggle:_buildCompact()
         if self.locked then
             return
         end
-        variables.tweenService
-            :Create(
-                self.stroke,
-                TweenInfo.new(0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out),
-                { Transparency = 1 }
-            )
-            :Play()
-
         self:_performToggle()
-
-        task.wait(0.11)
-
-        variables.tweenService
-            :Create(
-                self.stroke,
-                TweenInfo.new(0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out),
-                { Transparency = self.window.theme.ElementStrokeTransparency }
-            )
-            :Play()
     end)
 end
 
@@ -43290,45 +45038,30 @@ function Toggle:IsLocked(): boolean
     return self.locked == true
 end
 
+function Toggle:_knobPosition(): UDim2
+    return if self.value then UDim2.new(1, -(knobSize + knobInset), 0.5, 0) else UDim2.new(0, knobInset, 0.5, 0)
+end
+
+-- The track's goal and the knob's for the current state and theme.
+function Toggle:_switchGoals()
+    local track, trackTransparency, knob, knobTransparency = colors.switchLook(self.window.theme, self.value == true)
+    return { BackgroundColor3 = track, BackgroundTransparency = trackTransparency }, {
+        Position = self:_knobPosition(),
+        BackgroundColor3 = knob,
+        BackgroundTransparency = knobTransparency,
+    }
+end
+
+local toggleSwitch = TweenInfo.new(0.45, Enum.EasingStyle.Exponential, Enum.EasingDirection.Out)
+
 function Toggle:_drawValue(animate)
-    local info = TweenInfo.new(0.6, Enum.EasingStyle.Exponential, Enum.EasingDirection.Out)
-    local function apply(instance, goals)
-        if animate then
-            variables.tweenService:Create(instance, info, goals):Play()
-            return
-        end
-        for property, goal in goals do
-            instance[property] = goal
-        end
-    end
-    if self.indicatorGlow then
-        apply(self.indicatorGlow, { Transparency = self.value and self.window.theme.AccentGlow or 1 })
-    end
-    if self.value then
-        apply(self.indicator, {
-            Position = UDim2.new(1, -31, 0.5, 0),
-            BackgroundColor3 = self.window.theme.AccentColor,
-            BackgroundTransparency = 0,
-        })
-        apply(self.indicatorStroke, { Color = self.window.theme.AccentStroke, Transparency = 0 })
-    else
-        apply(self.indicator, {
-            Position = UDim2.new(1, -55, 0.5, 0),
-            BackgroundColor3 = self.window.theme.ToggleKnobOff,
-            BackgroundTransparency = self.window.theme.ToggleKnobOffTransparency,
-        })
-        apply(self.indicatorStroke, { Color = Color3.fromRGB(255, 255, 255), Transparency = 0.7 })
-    end
+    local track, knob = self:_switchGoals()
+    self.window:_reveal(self.functionContainer, track, animate, toggleSwitch)
+    self.window:_reveal(self.indicator, knob, animate, toggleSwitch)
 end
 
 local toggleReveal = TweenInfo.new(0.6, Enum.EasingStyle.Exponential, Enum.EasingDirection.Out)
--- glow delayed so it doesn't bleed through the fill fade-in on window open
-local toggleGlowReveal = TweenInfo.new(0.6, Enum.EasingStyle.Exponential, Enum.EasingDirection.Out, 0, false, 0.35)
--- Live-caught: the knob (the actual on/off state - colour + position) faded in on the exact same
--- beat as the track it sits on, so a lit green knob could read as "there" before the track
--- underneath it had faded in enough to look like a real switch yet. A small delay - after the
--- track (toggleReveal, no delay) but before the glow (toggleGlowReveal, 0.35s) - puts the reveal
--- in the order it's actually built: track, then the knob sitting on it, then its glow.
+-- The knob comes in just after the track it sits on, so the switch is built in the order it reads.
 local toggleStateReveal = TweenInfo.new(0.6, Enum.EasingStyle.Exponential, Enum.EasingDirection.Out, 0, false, 0.12)
 
 -- The colour chip's colour, when the toggle has one.
@@ -43347,62 +45080,26 @@ function Toggle:_setShown(shown, animate)
     if shown then
         w:_revealCommon(self, animate)
         -- carry the state colours here too, so revealing on a tab switch also picks up the theme
-        w:_reveal(self.indicator, {
-            BackgroundColor3 = self.value and w.theme.AccentColor or w.theme.ToggleKnobOff,
-            BackgroundTransparency = self.value and 0 or w.theme.ToggleKnobOffTransparency,
-        }, animate, toggleStateReveal)
-        w:_reveal(self.indicatorStroke, {
-            Color = self.value and w.theme.AccentStroke or Color3.fromRGB(255, 255, 255),
-            Transparency = self.value and 0 or 0.7,
-        }, animate, toggleStateReveal)
-        w:_reveal(
-            self.indicatorGlow,
-            { Transparency = self.value and w.theme.AccentGlow or 1 },
-            animate,
-            toggleGlowReveal
-        )
-        w:_reveal(self.overlay, { BackgroundTransparency = 0 }, animate, toggleReveal)
-        w:_reveal(self.containerStroke, { Transparency = 0.85 }, animate, toggleReveal)
-        w:_reveal(
-            self.functionContainer,
-            { BackgroundTransparency = w.theme.ToggleTrackTransparency },
-            animate,
-            toggleReveal
-        )
+        local track, knob = self:_switchGoals()
+        w:_reveal(self.functionContainer, track, animate, toggleReveal)
+        w:_reveal(self.indicator, knob, animate, toggleStateReveal)
     else
         w:_hideCommon(self, animate)
         w:_reveal(self.indicator, { BackgroundTransparency = 1 }, animate, toggleReveal)
-        w:_reveal(self.indicatorStroke, { Transparency = 1 }, animate, toggleReveal)
-        w:_reveal(self.indicatorGlow, { Transparency = 1 }, animate, toggleGlowReveal)
-        w:_reveal(self.overlay, { BackgroundTransparency = 1 }, animate, toggleReveal)
-        w:_reveal(self.containerStroke, { Transparency = 1 }, animate, toggleReveal)
         w:_reveal(self.functionContainer, { BackgroundTransparency = 1 }, animate, toggleReveal)
     end
 end
 
--- Re-apply the visuals that aren't plain themeProperties (the knob's state colour + the reveal
--- transparencies) so a runtime ChangeTheme reaches the switch. Called on the visible tab only.
+-- The switch's colours follow its state, so they are not theme bindings: a runtime ChangeTheme
+-- reaches them here. Called on the visible tab only.
 function Toggle:_refreshTheme()
-    local t = self.window.theme
-    local info = TweenInfo.new(0.5, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
-    local ts = variables.tweenService
-    ts:Create(self.functionContainer, info, { BackgroundTransparency = t.ToggleTrackTransparency }):Play()
-    ts:Create(self.indicator, info, {
-        BackgroundColor3 = self.value and t.AccentColor or t.ToggleKnobOff,
-        BackgroundTransparency = self.value and 0 or t.ToggleKnobOffTransparency,
-    }):Play()
-    ts:Create(self.indicatorStroke, info, {
-        Color = self.value and t.AccentStroke or Color3.fromRGB(255, 255, 255),
-    }):Play()
-    if self.indicatorGlow then
-        ts:Create(self.indicatorGlow, info, { Transparency = self.value and t.AccentGlow or 1 }):Play()
-    end
+    self:_drawValue(true)
 end
 
 -- Room the compact toggle needs: side padding + icon (and gap) if shown + title text
 -- + the gap to the pill + the pill itself. Lets a horizontal group wrap sensibly.
 function Toggle:_minWidth()
-    local w = 30 + 10 + 58 -- 15+15 padding, 10 gap to pill, 58 pill
+    local w = constants.elementInset * 2 + 10 + switchWidth -- the 10 is the gap to the switch
     if self.icon then
         w += 21 -- 16 icon + 5 gap
     end
@@ -43424,7 +45121,7 @@ function Toggle:SetStatus(text)
     if not self.descriptor then
         self.descriptor = require(script.Parent.descriptor).new(self.tab, { description = text })
         self.descriptor.main.LayoutOrder = self.main.LayoutOrder + 1
-        if not self.window.hidden then
+        if not self.window:_asleep(self) then
             self.window:_reveal(
                 self.descriptor.titleLabel,
                 { TextTransparency = self.window.theme.SecondaryTextTransparency },
@@ -43479,20 +45176,17 @@ sources["components/tour"] = [=====[
 -- License, v. 2.0. If a copy of the MPL was not distributed with this
 -- file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
--- Guided onboarding tour: a dev-supplied sequence of steps, each pointing at a real element
--- (whatever CreateToggle/CreateButton/etc handed back), played once automatically on a window's
--- first show (see Window:_firstShow's own tour block) and re-playable from Settings. Each step
--- gets a bright accent ring around its target plus a description bubble with Back/Next/Skip -
--- no true dim-with-cutout mask (a much heavier UI trick, and this project's own resize/drag work
--- this session is a long track record of how expensive getting screen-space math wrong is to
--- live-debug) - a dimmed backdrop plus a glowing ring around the real element already reads as
--- "look here" without needing to punch an actual hole in an overlay.
+-- The guided tour: the screen goes dark except for one thing at a time, with a card beside it that
+-- says what it is. Plays by itself on a window's first open (see Window:_firstShow), once per
+-- player and per window, and again from Settings or Window:StartTour.
 --
--- Cross-tab steps: a step's target can live on any tab, not just whichever one happens to be
--- open when the tour reaches it - findOwningTab below walks the target's own ancestry to find
--- which tab actually owns it and auto-Selects that tab first, so a dev writing a tour that spans
--- multiple tabs doesn't have to manually Select() before each block of steps just to keep the
--- ring pointed at something actually on screen.
+-- A step points at whatever a CreateX call returned, at a Tab, or at a part of the window by name
+-- (`steps` below). It can be anywhere: the tour opens the tab, the sub-tab and the collapsed card
+-- it is in and scrolls to it. A step with nothing to point at is a card in the middle.
+--
+-- The light is a hole: a frame with nothing in it and a stroke wide enough to cover the screen, so
+-- it has round corners and slides from one step to the next. Both it and the card are placed every
+-- frame from where the target is, which is also what keeps them on it when the window moves.
 
 local Tour = {}
 Tour.__index = Tour
@@ -43501,23 +45195,151 @@ Tour.__type = "Tour"
 local utility = script.Parent.Parent.utility
 local variables = require(utility.variables)
 local constants = require(utility.constants)
-local locale = require(utility.locale)
+local colors = require(utility.colors)
 local functions = require(utility.functions)
+local image = require(utility.image)
+local locale = require(utility.locale)
+local log = require(utility.log)
+local textMetrics = require(utility.textMetrics)
+
+local dimLayer = constants.zIndex.tourDim
+local cardLayer = constants.zIndex.tourBubble
+
+local dimmed = 0.4 -- transparency of the dark
+local holePad = 6 -- the light past the target's own edges
+local gap = 14 -- between the light and the card
+local margin = 12 -- kept from the screen's edges
+local cardWidth = 340
+local pad = 16
+local markSize = 34
+local footerHeight = 32
+local mostDots = 8 -- a longer tour counts in words
 
 local fadeInfo = TweenInfo.new(0.3, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
-local moveInfo = TweenInfo.new(0.35, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
-local ringPad = 8 -- px the ring sits outside the target's own edges, each side
-local bubbleGap = 14 -- px between the ring and the bubble
-local bubbleWidth = 280
+local swapOutInfo = TweenInfo.new(0.1, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+local popInfo = TweenInfo.new(0.35, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
+local pulseInfo = TweenInfo.new(0.8, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+local hoverInfo = TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
 
--- Walk up from a step's target to whichever of the window's tabs actually owns it, if any -
--- nil for a target that isn't parented under any tab's page at all (the floating HUD, a Popup,
--- window chrome itself), which just skips the auto-switch below and behaves exactly as before.
-local function findOwningTab(window, target)
-    if not target or not target.main then
+local function say(source, ...)
+    return string.format(locale.resolve(source), ...)
+end
+
+-- The steps the window can write itself, in the order `tour = true` plays them. Each returns nothing
+-- when this window has no such part.
+local steps = {
+    welcome = function(window)
+        return {
+            title = say("Welcome to %s", locale.resolve(window.name)),
+            description = "A quick look at where things are. It takes a few seconds.",
+            icon = window.icon or window.showIcon or "lucide:sparkles",
+        }
+    end,
+    tabs = function(window)
+        return {
+            target = window.tabList or window.tabDock,
+            title = "Tabs",
+            description = "Everything is grouped here. Pick a tab to see its options.",
+            icon = "lucide:layout-list",
+        }
+    end,
+    popout = function(window)
+        if not window.popoutsEnabled then
+            return nil
+        end
+        for _, entry in window:_indexControls(false, true) do
+            local owner = entry.control
+            if owner._popoutReady and #window:_rowsOf(owner) > 0 then
+                return {
+                    target = owner,
+                    title = "Take it out of the window",
+                    description = if window:_isTouchOnly()
+                        then "Tap the button beside a section's name to leave it on the screen. Drag its corner to make it smaller."
+                        else "Drag a section by its name to leave it on the screen. Drag its corner to make it smaller.",
+                    icon = "lucide:picture-in-picture-2",
+                }
+            end
+        end
+        return nil
+    end,
+    search = function(window)
+        return if window.searchField
+            then {
+                target = window.searchField,
+                title = "Search",
+                description = "Type part of a name to jump straight to that option.",
+                icon = "lucide:search",
+            }
+            else nil
+    end,
+    settings = function(window)
+        return {
+            target = window.settingsAction.action,
+            title = "Settings",
+            description = "The theme, the size of the window and the key that opens it are in here.",
+            icon = "lucide:settings",
+        }
+    end,
+    close = function(window)
+        local key = window.settings.toggleKeybind
+        return {
+            target = window.closeAction.action,
+            title = "Close and come back",
+            description = if window:_isTouchOnly()
+                    or typeof(key) ~= "EnumItem"
+                    or key == Enum.KeyCode.Unknown
+                then "This closes the window. Tap the pill left on the screen to open it again."
+                else say("This closes the window. Press %s or click the pill to open it again.", key.Name),
+            icon = "lucide:eye-off",
+        }
+    end,
+}
+local ready = { "welcome", "tabs", "popout", "search", "settings", "close" }
+
+local function field(step, name: string)
+    local value = step[name]
+    return if value ~= nil then value else step[string.upper(string.sub(name, 1, 1)) .. string.sub(name, 2)]
+end
+
+-- One step as the hub wrote it, as { target, title, description, icon }: a name on its own is the
+-- ready-made step, and a table that points at a name starts from it.
+local function readStep(window, raw)
+    local target = if type(raw) == "table" then field(raw, "target") else raw
+    local base: any = {}
+    if type(target) == "string" then
+        if not steps[target] then
+            log.warn(`Rayfield: the tour has no step called "{target}"`)
+            return nil
+        end
+        local made = steps[target](window)
+        if not made then
+            return nil
+        end
+        base, target = made, made.target
+    end
+    if type(raw) ~= "table" then
+        return if type(raw) == "string" then base else nil
+    end
+    local owner = if type(target) == "table" then target else {}
+    return {
+        target = target,
+        title = field(raw, "title") or base.title or owner.name,
+        description = field(raw, "description") or base.description,
+        icon = field(raw, "icon") or base.icon or owner.icon,
+    }
+end
+
+-- What to light: a control's card, a tab's row in the bar, or the instance itself.
+local function guiOf(target)
+    if typeof(target) == "Instance" then
+        return target
+    elseif type(target) ~= "table" then
         return nil
     end
-    local instance = target.main
+    return if target.__type == "Tab" then target.topbarItem else target.main
+end
+
+local function tabHolding(window, instance)
     while instance do
         for _, tab in window.tabs do
             if tab.tabPage == instance then
@@ -43529,268 +45351,272 @@ local function findOwningTab(window, target)
     return nil
 end
 
--- Force open any collapsed Collapsible section sitting between a step's target and its tab page,
--- so the ring never ends up pointing at something still hidden inside a closed one. Walks every
--- collapsible the window knows about (collapsible.luau's own window.collapsibles) and expands
--- (instantly, not the section's own animated toggle - popping a section open while the tour's own
--- dim/ring reveal is also animating in doesn't need two overlapping motions competing) any whose
--- content wrapper actually contains the target. Returns whether anything was actually expanded,
--- so the caller knows whether a settle frame is needed before trusting geometry off of it.
-local function expandAncestors(window, target): boolean
-    if not target or not target.main then
-        return false
-    end
-    local expandedAny = false
-    for _, collapsible in window.collapsibles or {} do
-        if not collapsible.expanded and collapsible.contentWrapper then
-            local ancestor = target.main
-            while ancestor do
-                if ancestor == collapsible.contentWrapper then
-                    collapsible:SetExpanded(true, true)
-                    expandedAny = true
-                    break
-                end
-                ancestor = ancestor.Parent
-            end
-        end
-    end
-    return expandedAny
-end
-
--- Scroll a tab's own scrolling page so a step's target actually sits inside the visible viewport
--- before the ring tries to point at it - most tab pages auto-grow past one screen, so a target
--- further down could still be off-screen even after the tab-switch/section-expand above land on
--- the right tab and section. Only moves the canvas when the target isn't already fully visible,
--- so revisiting a step whose target is already on screen doesn't cause a needless jump. Returns
--- whether it actually scrolled, for the same "does the caller need to wait a frame" reason as
--- expandAncestors above.
-local function scrollIntoView(tab, target): boolean
-    local tabPage = tab and tab.tabPage
-    if not tabPage or not tabPage:IsA("ScrollingFrame") then
-        return false
-    end
-    local viewTop = tabPage.AbsolutePosition.Y
-    local viewBottom = viewTop + tabPage.AbsoluteSize.Y
-    local targetTop = target.AbsolutePosition.Y
-    local targetBottom = targetTop + target.AbsoluteSize.Y
-    if targetTop >= viewTop and targetBottom <= viewBottom then
-        return false
-    end
-
-    -- Centre the target in the viewport rather than just nudging it to the nearest edge - reads
-    -- better with the ring's own padding/glow around it than the target sitting flush against
-    -- the very top or bottom edge of the visible area.
-    local canvasY = tabPage.CanvasPosition.Y
-        + (targetTop - viewTop)
-        - (tabPage.AbsoluteSize.Y - target.AbsoluteSize.Y) / 2
-    -- Confirmed live: AutomaticCanvasSize doesn't keep CanvasSize itself readable - it stays
-    -- whatever was explicitly set at construction (UDim2.new(0,0,0,0) here), never the computed
-    -- content height, so clamping against it always clamped to 0 and silently ate every scroll.
-    -- The tab page's own UIListLayout.AbsoluteContentSize is the real content height instead.
-    local contentHeight = if tab.tabPageLayout then tab.tabPageLayout.AbsoluteContentSize.Y else tabPage.AbsoluteSize.Y
-    local maxCanvasY = math.max(0, contentHeight - tabPage.AbsoluteSize.Y)
-    tabPage.CanvasPosition = Vector2.new(tabPage.CanvasPosition.X, math.clamp(canvasY, 0, maxCanvasY))
-    return true
-end
-
-local function insetOffset(window): Vector2
-    -- same correction drag.luau/resize.luau already use: main/absolute screen-space offsets are
-    -- shifted from AbsolutePosition by the gui inset even though the ScreenGui ignores it.
-    local screenGui = window.screenGui
-    if screenGui and screenGui.IgnoreGuiInset then
-        return variables.guiService:GetGuiInset()
-    end
-    return Vector2.zero
-end
-
 function Tour.new(window)
     local self = setmetatable({
         window = window,
         active = false,
         steps = {},
         index = 0,
+        _shows = 0, -- counts the steps shown, so a slow one knows it was left
+        _content = {}, -- what fades out and back in between two steps
+        _dots = {},
     }, Tour)
+    self:_build()
+    return self
+end
 
+function Tour:_build()
+    local window = self.window
     local screenGui = window.screenGui
 
-    self.dim = window:Create("Frame", {
-        Name = "TourDim",
+    -- under the light: nothing behind it can be clicked while the tour is up
+    self.block = window:Create("Frame", {
+        Name = "TourBlock",
         Size = UDim2.fromScale(1, 1),
-        BackgroundColor3 = Color3.fromRGB(0, 0, 0),
-        BorderSizePixel = 0,
-        ZIndex = constants.zIndex.tourDim,
-        Active = true, -- swallows clicks to whatever's behind a step instead of leaking through
-        Visible = false,
-
-        BackgroundTransparency = 1, -- shown = 0.55
-
-        Parent = screenGui,
-    })
-
-    self.ring = window:Create("Frame", {
-        Name = "TourRing",
         BackgroundTransparency = 1,
         BorderSizePixel = 0,
-        ZIndex = constants.zIndex.tourDim + 1,
+        ZIndex = dimLayer,
+        Active = true,
         Visible = false,
-
         Parent = screenGui,
     })
-    window:Create("UICorner", {
-        CornerRadius = UDim.new(0, 12),
-        Parent = self.ring,
+    self.hole = window:Create("Frame", {
+        Name = "TourLight",
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        ZIndex = dimLayer,
+        Visible = false,
+        Parent = screenGui,
     })
-    self.ringStroke = window:Create("UIStroke", {
-        Thickness = 2,
-        Transparency = 0,
-        Parent = self.ring,
-    }, { Color = "AccentColor" })
-    self.ringGlow = window:CreateGlow(self.ring, "AccentColor", 18, 0.4)
+    window:Create("UICorner", { CornerRadius = UDim.new(0, 12), Parent = self.hole })
+    self.dim = window:Create("UIStroke", {
+        Color = Color3.new(0, 0, 0),
+        Transparency = 1,
+        Thickness = 2000,
+        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+        Parent = self.hole,
+    })
+    local function ring(name: string)
+        local frame = window:Create("Frame", {
+            Name = name,
+            AnchorPoint = Vector2.new(0.5, 0.5),
+            Position = UDim2.fromScale(0.5, 0.5),
+            Size = UDim2.fromScale(1, 1),
+            BackgroundTransparency = 1,
+            BorderSizePixel = 0,
+            ZIndex = dimLayer,
+            Parent = self.hole,
+        })
+        window:Create("UICorner", { CornerRadius = UDim.new(0, 12), Parent = frame })
+        return frame,
+            window:Create("UIStroke", {
+                Thickness = 2,
+                Transparency = 1,
+                ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+                Parent = frame,
+            }, { Color = "AccentStroke" })
+    end
+    self.ring, self.ringStroke = ring("TourRing")
+    self.pulse, self.pulseStroke = ring("TourPulse")
 
-    -- Bubble: same visual language as a toast pill (WindowColor gradient card), just a rectangle
-    -- instead of a hug-width capsule since this holds a title + a full description + buttons.
     self.bubble = window:Create("Frame", {
         Name = "TourBubble",
-        BackgroundColor3 = Color3.fromRGB(255, 255, 255),
-        Size = UDim2.fromOffset(bubbleWidth, 0),
-        AutomaticSize = Enum.AutomaticSize.Y,
+        BackgroundColor3 = Color3.new(1, 1, 1),
+        BackgroundTransparency = 1,
         BorderSizePixel = 0,
         Active = true,
-        ZIndex = constants.zIndex.tourBubble,
+        ZIndex = cardLayer,
         Visible = false,
-
         Parent = screenGui,
     })
-
     window:Create("UIGradient", {
         Rotation = 270,
         Parent = self.bubble,
     }, { Color = { "WindowColor", functions.toColorSequence } })
+    window:Create("UICorner", { CornerRadius = UDim.new(0, 14), Parent = self.bubble })
+    self.stroke = window:Create("UIStroke", {
+        Transparency = 1,
+        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+        Parent = self.bubble,
+    }, { Color = "SurfaceStroke" })
+    self.shadow = window:CreateGlow(self.bubble, "ShadowColor", 24, 1)
+    self.scale = window:Create("UIScale", { Parent = self.bubble })
 
-    window:Create("UICorner", {
-        CornerRadius = UDim.new(0, 16),
+    local function part(instance, property: string, shown: number)
+        table.insert(self._content, { instance = instance, property = property, shown = shown })
+        return instance
+    end
+    self.mark = part(
+        window:Create("Frame", {
+            Position = UDim2.fromOffset(pad, pad),
+            Size = UDim2.fromOffset(markSize, markSize),
+            BackgroundTransparency = 1,
+            BorderSizePixel = 0,
+            ZIndex = cardLayer,
+            Parent = self.bubble,
+        }, { BackgroundColor3 = "AccentColor" }),
+        "BackgroundTransparency",
+        0.8
+    )
+    window:Create("UICorner", { CornerRadius = UDim.new(0, 10), Parent = self.mark })
+    self.markIcon = part(
+        window:Create("ImageLabel", {
+            AnchorPoint = Vector2.new(0.5, 0.5),
+            Position = UDim2.fromScale(0.5, 0.5),
+            Size = UDim2.fromOffset(18, 18),
+            BackgroundTransparency = 1,
+            ImageTransparency = 1,
+            ZIndex = cardLayer,
+            Parent = self.mark,
+        }, { ImageColor3 = "TitlingColor" }),
+        "ImageTransparency",
+        0
+    )
+    local function text(name: string, size: number, shown: number, bindings)
+        return part(
+            window:Create("TextLabel", {
+                Name = name,
+                Text = "",
+                BackgroundTransparency = 1,
+                BorderSizePixel = 0,
+                TextSize = size,
+                TextWrapped = true,
+                TextTransparency = 1,
+                TextXAlignment = Enum.TextXAlignment.Left,
+                TextYAlignment = Enum.TextYAlignment.Top,
+                ZIndex = cardLayer,
+                Parent = self.bubble,
+            }, bindings),
+            "TextTransparency",
+            shown
+        )
+    end
+    self.titleLabel = text("Title", 17, 0, { TextColor3 = "TitlingColor", FontFace = "TitleFont" })
+    self.descriptionLabel = text("Description", 15, 0.3, { TextColor3 = "ContentColor", FontFace = "Font" })
+
+    self.skipButton = window:Create("TextButton", {
+        Name = "Skip",
+        AnchorPoint = Vector2.new(1, 0),
+        Position = UDim2.new(1, -8, 0, 8),
+        Size = UDim2.fromOffset(30, 30),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        AutoButtonColor = false,
+        Text = "",
+        ZIndex = cardLayer,
         Parent = self.bubble,
     })
+    self.skipGlyph = window:Create("ImageLabel", {
+        Image = constants.icons.close,
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.fromScale(0.5, 0.5),
+        Size = UDim2.fromOffset(15, 15),
+        BackgroundTransparency = 1,
+        ImageTransparency = 1,
+        ZIndex = cardLayer,
+        Parent = self.skipButton,
+    }, { ImageColor3 = "ContentColor" })
 
-    self.bubbleStroke = window:Create("UIStroke", {
-        Thickness = 1,
-        Parent = self.bubble,
-    }, { Color = "SurfaceStroke", Transparency = "ElementStrokeTransparency" })
-
-    self.bubbleShadow = window:CreateGlow(self.bubble, "ShadowColor", 20, 0.6)
-
-    window:Create("UIPadding", {
-        PaddingLeft = UDim.new(0, 18),
-        PaddingRight = UDim.new(0, 18),
-        PaddingTop = UDim.new(0, 16),
-        PaddingBottom = UDim.new(0, 16),
+    self.footer = window:Create("Frame", {
+        AnchorPoint = Vector2.new(0, 1),
+        Position = UDim2.new(0, pad, 1, -14),
+        Size = UDim2.new(1, -pad * 2, 0, footerHeight),
+        BackgroundTransparency = 1,
+        ZIndex = cardLayer,
         Parent = self.bubble,
     })
-
+    self.progress = window:Create("Frame", {
+        Name = "Progress",
+        Size = UDim2.fromScale(1, 1),
+        BackgroundTransparency = 1,
+        ZIndex = cardLayer,
+        Parent = self.footer,
+    })
     window:Create("UIListLayout", {
-        FillDirection = Enum.FillDirection.Vertical,
+        FillDirection = Enum.FillDirection.Horizontal,
+        VerticalAlignment = Enum.VerticalAlignment.Center,
         SortOrder = Enum.SortOrder.LayoutOrder,
-        Padding = UDim.new(0, 8),
-        Parent = self.bubble,
+        Padding = UDim.new(0, 5),
+        Parent = self.progress,
     })
-
     self.progressLabel = window:Create("TextLabel", {
         Text = "",
-        AutomaticSize = Enum.AutomaticSize.Y,
-        Size = UDim2.new(1, 0, 0, 12),
+        Size = UDim2.new(0, 120, 1, 0),
         BackgroundTransparency = 1,
-        TextSize = 12,
+        TextSize = 14,
+        TextTransparency = 1,
         TextXAlignment = Enum.TextXAlignment.Left,
-        LayoutOrder = 1,
-        ZIndex = constants.zIndex.tourBubble,
-        Parent = self.bubble,
-    }, { TextColor3 = "AccentColor", FontFace = "Font" })
-
-    self.titleLabel = window:Create("TextLabel", {
-        Text = "",
-        AutomaticSize = Enum.AutomaticSize.Y,
-        Size = UDim2.new(1, 0, 0, 18),
-        BackgroundTransparency = 1,
-        TextSize = 16,
-        TextWrapped = true,
-        TextXAlignment = Enum.TextXAlignment.Left,
-        LayoutOrder = 2,
-        ZIndex = constants.zIndex.tourBubble,
-        Parent = self.bubble,
-    }, { TextColor3 = "ContentColor", FontFace = "TitleFont" })
-
-    self.descriptionLabel = window:Create("TextLabel", {
-        Text = "",
-        AutomaticSize = Enum.AutomaticSize.Y,
-        Size = UDim2.new(1, 0, 0, 14),
-        BackgroundTransparency = 1,
-        TextSize = 13,
-        TextWrapped = true,
-        TextXAlignment = Enum.TextXAlignment.Left,
-        LayoutOrder = 3,
-        ZIndex = constants.zIndex.tourBubble,
-        Parent = self.bubble,
+        Visible = false,
+        ZIndex = cardLayer,
+        Parent = self.footer,
     }, { TextColor3 = "ContentColor", FontFace = "Font" })
-    self.descriptionLabel.TextTransparency = 0.3
 
-    self.buttonRow = window:Create("Frame", {
-        Size = UDim2.new(1, 0, 0, 30),
+    local buttons = window:Create("Frame", {
+        Size = UDim2.fromScale(1, 1),
         BackgroundTransparency = 1,
-        LayoutOrder = 4,
-        ZIndex = constants.zIndex.tourBubble,
-        Parent = self.bubble,
+        ZIndex = cardLayer,
+        Parent = self.footer,
     })
     window:Create("UIListLayout", {
         FillDirection = Enum.FillDirection.Horizontal,
         VerticalAlignment = Enum.VerticalAlignment.Center,
         HorizontalAlignment = Enum.HorizontalAlignment.Right,
-        Padding = UDim.new(0, 8),
-        -- Roblox's real default here is Enum.SortOrder.Name, not LayoutOrder - this row happened
-        -- to still read right with just Skip/Next (both plain unnamed TextButtons, so Name-sort's
-        -- tie-break fell back to creation order, which matched anyway). Adding Back as a third
-        -- button before them would be trusting that same luck a third time - explicit instead,
-        -- same fix the player card needed for exactly this (see buildPlayerCard's own comment).
         SortOrder = Enum.SortOrder.LayoutOrder,
-        Parent = self.buttonRow,
+        Padding = UDim.new(0, 4),
+        Parent = buttons,
     })
-
-    local function makeButton(order, primary)
-        -- Window:Create applies themeProperties *first*, literal properties second - a literal
-        -- BackgroundColor3 here would permanently win over the themed Accent/NeutralButton
-        -- colour below instead of just seeding a start-state, the exact mistake this project's
-        -- own tabDock background fix ran into earlier this session. No literal BackgroundColor3
-        -- in this table at all; the theme binding is the only thing that ever sets it.
-        local btn = window:Create(
+    local function button(name: string, order: number, primary: boolean)
+        local made = window:Create(
             "TextButton",
             {
+                Name = name,
                 AutomaticSize = Enum.AutomaticSize.X,
-                Size = UDim2.fromOffset(0, 28),
+                Size = UDim2.new(0, 0, 1, 0),
+                BackgroundTransparency = 1,
                 BorderSizePixel = 0,
+                AutoButtonColor = false,
                 Text = "",
-                TextSize = 13,
+                TextSize = 15,
+                TextTransparency = 1,
                 LayoutOrder = order,
-                ZIndex = constants.zIndex.tourBubble,
-                Parent = self.buttonRow,
+                ZIndex = cardLayer,
+                Parent = buttons,
             },
             if primary
-                then { BackgroundColor3 = "AccentColor", TextColor3 = "ContentColor", FontFace = "Font" }
-                else { BackgroundColor3 = "NeutralButton", TextColor3 = "ContentColor", FontFace = "Font" }
+                then {
+                    BackgroundColor3 = "AccentColor",
+                    TextColor3 = { "AccentColor", colors.contrastText },
+                    FontFace = "TitleFont",
+                }
+                else { BackgroundColor3 = "ContentColor", TextColor3 = "ContentColor", FontFace = "TitleFont" }
         )
-        window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = btn })
+        window:Create("UICorner", { CornerRadius = UDim.new(0, 9), Parent = made })
         window:Create("UIPadding", {
-            PaddingLeft = UDim.new(0, 14),
-            PaddingRight = UDim.new(0, 14),
-            Parent = btn,
+            PaddingLeft = UDim.new(0, if primary then 16 else 12),
+            PaddingRight = UDim.new(0, if primary then 16 else 12),
+            Parent = made,
         })
-        return btn
+        return made
     end
+    self.backButton = button("Back", 1, false)
+    self.nextButton = button("Next", 2, true)
 
-    -- Back sits leftmost of the right-aligned cluster (Back / Skip / Next) - hidden on step 1
-    -- (see :_show), since there's nothing behind the first step to go back to.
-    self.backButton = makeButton(0, false)
-    self.skipButton = makeButton(1, false)
-    self.nextButton = makeButton(2, true)
-
+    -- the light answers to the pointer only while the tour is up
+    local function hover(target, instance, over, rest)
+        window:Connect(target.MouseEnter, function()
+            if self.active then
+                window:_reveal(instance, over, true, hoverInfo)
+            end
+        end)
+        window:Connect(target.MouseLeave, function()
+            if self.active then
+                window:_reveal(instance, rest, true, hoverInfo)
+            end
+        end)
+    end
+    hover(self.skipButton, self.skipGlyph, { ImageTransparency = 0 }, { ImageTransparency = 0.5 })
+    hover(self.backButton, self.backButton, { BackgroundTransparency = 0.92 }, { BackgroundTransparency = 1 })
+    hover(self.nextButton, self.nextButton, { BackgroundTransparency = 0.15 }, { BackgroundTransparency = 0 })
     window:Connect(self.backButton.MouseButton1Click, function()
         self:_back()
     end)
@@ -43800,160 +45626,456 @@ function Tour.new(window)
     window:Connect(self.nextButton.MouseButton1Click, function()
         self:_advance()
     end)
-
-    return self
 end
 
--- Position the ring around, and the bubble beside, whatever step.target currently is - called
--- once per step and again if the window itself moves/resizes mid-tour (see :_reposition).
-function Tour:_layout()
-    local step = self.steps[self.index]
-    if not step or not step.target or not step.target.main then
+-- Where things go ------------------------------------------------------------------------------------
+
+-- The target on the screen, in the space Position is in, or nil when it cannot be seen. A section is
+-- its heading and its rows. Cut to the page and the window it is in, so the light never spills over.
+function Tour:_targetRect(): (Vector2?, Vector2?)
+    local target = self.target
+    local gui = guiOf(target)
+    if not gui or not gui.Parent then
+        return nil
+    end
+    local window = self.window
+    local top, bottom = gui.AbsolutePosition, gui.AbsolutePosition + gui.AbsoluteSize
+    local function add(part)
+        if part and part.Visible and part.AbsoluteSize.Y > 0 then
+            local at = part.AbsolutePosition
+            local ends = at + part.AbsoluteSize
+            top = Vector2.new(math.min(top.X, at.X), math.min(top.Y, at.Y))
+            bottom = Vector2.new(math.max(bottom.X, ends.X), math.max(bottom.Y, ends.Y))
+        end
+    end
+    if type(target) == "table" and target.__type ~= "Tab" then
+        for _, row in if target.__type == "Section" then window:_rowsOf(target) else { target } do
+            add(row.main)
+            add(row.descriptor and row.descriptor.main) -- its description is a card of its own
+        end
+    end
+    top -= Vector2.new(holePad, holePad)
+    bottom += Vector2.new(holePad, holePad)
+    local function cut(frame, inside: number)
+        if frame and frame.AbsoluteSize.Y > 0 then
+            local from, to = frame.AbsolutePosition, frame.AbsolutePosition + frame.AbsoluteSize
+            top = Vector2.new(math.max(top.X, from.X + inside), math.max(top.Y, from.Y + inside))
+            bottom = Vector2.new(math.min(bottom.X, to.X - inside), math.min(bottom.Y, to.Y - inside))
+        end
+    end
+    cut(self._tab and self._tab.tabPage, 0)
+    if gui:IsDescendantOf(window.main) then
+        cut(window.main, 4)
+    end
+    local size = bottom - top
+    if size.X <= holePad * 2 or size.Y <= holePad * 2 then
+        return nil
+    end
+    return top + variables.guiService:GetGuiInset(), size
+end
+
+local function within(value: number, low: number, high: number): number
+    return math.clamp(value, low, math.max(low, high))
+end
+
+-- Beside the light where there is room, else on the roomier end of the screen.
+function Tour:_cardSpot(at: Vector2, size: Vector2): Vector2
+    local screen, card = self.window.screenGui.AbsoluteSize, self.cardSize
+    local right, foot = screen.X - card.X - margin, screen.Y - card.Y - margin
+    local beside = within(at.Y, margin, foot)
+    local along = within(at.X + size.X / 2 - card.X / 2, margin, right)
+    local spots = {
+        right = Vector2.new(at.X + size.X + gap, beside),
+        left = Vector2.new(at.X - gap - card.X, beside),
+        below = Vector2.new(along, at.Y + size.Y + gap),
+        above = Vector2.new(along, at.Y - gap - card.Y),
+    }
+    -- something small reads better with the card under it than with one off to the side
+    local order = if size.X < 200 and size.Y < 90
+        then { "below", "above", "left", "right" }
+        else { "right", "left", "below", "above" }
+    for _, side in order do
+        local spot = spots[side]
+        if spot.X >= margin and spot.X <= right and spot.Y >= margin and spot.Y <= foot then
+            return spot
+        end
+    end
+    return Vector2.new(along, if at.Y + size.Y / 2 > screen.Y / 2 then margin else math.max(margin, foot))
+end
+
+-- Where the light and the card are headed.
+function Tour:_goal(): (Vector2, Vector2, Vector2)
+    local at, size = self:_targetRect()
+    if at and size then
+        self.lit = true
+        return at, size, self:_cardSpot(at, size)
+    end
+    -- nothing to point at: a card over the middle of the window, with the light tucked behind it
+    self.lit = false
+    local main, screen = self.window.main, self.window.screenGui.AbsoluteSize
+    local middle = main.AbsolutePosition + variables.guiService:GetGuiInset() + main.AbsoluteSize / 2
+    local card = middle - self.cardSize / 2
+    card = Vector2.new(
+        within(card.X, margin, screen.X - self.cardSize.X - margin),
+        within(card.Y, margin, screen.Y - self.cardSize.Y - margin)
+    )
+    return card + Vector2.new(14, 14), self.cardSize - Vector2.new(28, 28), card
+end
+
+-- One frame: ease everything towards where it belongs. `delta` nil puts it there at once.
+function Tour:_place(delta: number?)
+    if not self._moving then
+        local at, size, card = self:_goal()
+        self._goalAt, self._goalSize, self._goalCard = at, size, card
+        if self._ringLit ~= self.lit then
+            self._ringLit = self.lit
+            self.window:_reveal(self.ringStroke, { Transparency = if self.lit then 0 else 1 }, true, fadeInfo)
+        end
+    end
+    if not self._goalAt then
         return
     end
+    local blend = if delta then 1 - math.exp(-delta * 13) else 1
+    self.at = self.at:Lerp(self._goalAt, blend)
+    self.extent = self.extent:Lerp(self._goalSize, blend)
+    self.card = self.card:Lerp(self._goalCard, blend)
+    self.hole.Position = UDim2.fromOffset(self.at.X, self.at.Y)
+    self.hole.Size = UDim2.fromOffset(self.extent.X, self.extent.Y)
+    self.bubble.Position = UDim2.fromOffset(self.card.X, self.card.Y)
+end
 
-    local target = step.target.main
-    local abs = target.AbsolutePosition
-    local size = target.AbsoluteSize
-    local offset = insetOffset(self.window)
-
-    local ringPos = abs - Vector2.new(ringPad, ringPad) + offset
-    local ringSize = size + Vector2.new(ringPad * 2, ringPad * 2)
-    self.ring.Position = UDim2.fromOffset(ringPos.X, ringPos.Y)
-    self.ring.Size = UDim2.fromOffset(ringSize.X, ringSize.Y)
-
-    -- Prefer sitting to the right of the target; flip to the left if that would run the bubble
-    -- off the screen, same "flip if it doesn't fit" idea as a dropdown menu opening upward.
-    local screen = self.window.screenGui.AbsoluteSize
-    local spaceRight = screen.X - (ringPos.X + ringSize.X)
-    local bubbleX = if spaceRight >= bubbleWidth + bubbleGap
-        then ringPos.X + ringSize.X + bubbleGap
-        else ringPos.X - bubbleWidth - bubbleGap
-    local bubbleY = math.clamp(ringPos.Y, 10, math.max(10, screen.Y - 200))
-
-    local targetPos = UDim2.fromOffset(bubbleX, bubbleY)
-    if self.bubble.Visible then
-        variables.tweenService:Create(self.bubble, moveInfo, { Position = targetPos }):Play()
-    else
-        self.bubble.Position = targetPos
+-- Kept for a hub that calls it after moving the window itself.
+function Tour:reposition()
+    if self.active and self._goalAt then
+        self:_place()
     end
 end
 
--- Shared by _advance/_back below - jumps straight to a given step index rather than only ever
--- stepping +/-1, so both directions (and a future "jump to step N" if one's ever needed) share
--- one path instead of duplicating the tab-switch/copy/layout logic per direction.
+-- The steps -------------------------------------------------------------------------------------------
+
+function Tour:_buildDots()
+    local window = self.window
+    for _, dot in self._dots do
+        window:DestroySubtree(dot)
+    end
+    self._dots = {}
+    local count = #self.steps
+    self.progress.Visible = count > 1 and count <= mostDots
+    self.progressLabel.Visible = count > mostDots
+    if self.progress.Visible then
+        for index = 1, count do
+            local dot = window:Create("Frame", {
+                Size = UDim2.fromOffset(6, 6),
+                BackgroundTransparency = 1,
+                BorderSizePixel = 0,
+                LayoutOrder = index,
+                ZIndex = cardLayer,
+                Parent = self.progress,
+            }, { BackgroundColor3 = "ContentColor" })
+            window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = dot })
+            table.insert(self._dots, dot)
+        end
+    end
+end
+
+function Tour:_paintProgress()
+    local theme = self.window.theme
+    for index, dot in self._dots do
+        local here = index == self.index
+        self.window:_reveal(dot, {
+            Size = UDim2.fromOffset(if here then 18 else 6, 6),
+            BackgroundColor3 = if here then theme.AccentColor else theme.ContentColor,
+            BackgroundTransparency = if here then 0 elseif index < self.index then 0.45 else 0.8,
+        }, true, fadeInfo)
+    end
+    self.progressLabel.Text = say("Step %d of %d", self.index, #self.steps)
+end
+
+-- The step's words, and the card made as tall as they need.
+function Tour:_write(step)
+    local theme = self.window.theme
+    local screen = self.window.screenGui.AbsoluteSize
+    local width = if screen.X > 0 then math.min(cardWidth, screen.X - margin * 2) else cardWidth
+    local title = tostring(locale.resolve(step.title or ""))
+    local description = tostring(locale.resolve(step.description or ""))
+    local left = if step.icon then pad + markSize + 12 else pad
+    local titleWidth, textWidth = width - left - 38, width - left - pad
+    local titleHeight = textMetrics.textHeight(theme.TitleFont, 17, title, titleWidth)
+    local textHeight = if description == "" then 0 else textMetrics.textHeight(theme.Font, 15, description, textWidth)
+    return function()
+        self.mark.Visible = step.icon ~= nil
+        if step.icon then
+            image.assign(self.markIcon, "Image", step.icon)
+        end
+        self.titleLabel.Text = title
+        self.titleLabel.Position = UDim2.fromOffset(left, pad)
+        self.titleLabel.Size = UDim2.fromOffset(titleWidth, titleHeight)
+        self.descriptionLabel.Text = description
+        self.descriptionLabel.Position = UDim2.fromOffset(left, pad + titleHeight + 5)
+        self.descriptionLabel.Size = UDim2.fromOffset(textWidth, textHeight)
+        local body = titleHeight + (if textHeight > 0 then textHeight + 5 else 0)
+        if step.icon then
+            body = math.max(body, markSize)
+        end
+        self.cardSize = Vector2.new(width, pad + body + 16 + footerHeight + 14)
+        self.bubble.Size = UDim2.fromOffset(self.cardSize.X, self.cardSize.Y)
+
+        self.backButton.Text = locale.resolve("Back")
+        self.backButton.Visible = self.index > 1
+        self.nextButton.Text = locale.resolve(if self.index == #self.steps then "Finish" else "Next")
+        self:_paintProgress()
+    end
+end
+
+function Tour:_fadeContent(shown: boolean)
+    for _, part in self._content do
+        self.window:_reveal(part.instance, {
+            [part.property] = if shown then part.shown else 1,
+        }, true, if shown then fadeInfo else swapOutInfo)
+    end
+end
+
+-- Get the step's target on the screen: its tab, and whatever is closed around it. Returns how long
+-- the page takes to slide in.
+function Tour:_open(target): number
+    local window = self.window
+    self._tab = nil
+    if not target then
+        return 0
+    end
+    local before = window.selectedTab
+    if type(target) == "table" and target.__type == "Tab" then
+        target:Select()
+        return 0 -- the light is on its row, which does not move
+    end
+    if type(target) == "table" and window:_openControl(target) then
+        self._tab = window.selectedTab
+    else
+        self._tab = tabHolding(window, guiOf(target)) -- a divider, or something on the Settings page
+        if self._tab and self._tab ~= before then
+            self._tab:Select()
+        end
+    end
+    if window.selectedTab == before then
+        return if self._tab then 0.05 else 0
+    end
+    local layout = window.elementsLayout
+    return (if layout and typeof(layout.TweenTime) == "number" then layout.TweenTime else 0) + 0.05
+end
+
 function Tour:_show(index: number)
-    self.index = index
-    local step = self.steps[self.index]
+    local step = self.steps[index]
     if not step then
         self:finish()
         return
     end
-
-    -- Auto-switch to whichever tab actually owns this step's target, if it isn't the one
-    -- already open (see findOwningTab above), and force open any collapsed section standing
-    -- between the target and its page (expandAncestors). task.wait() once after either: the
-    -- new tab/section's layout needs a frame to actually settle before anything below - the
-    -- scroll math, then _layout's own ring placement - trusts its AbsolutePosition/AbsoluteSize,
-    -- the same "read geometry one frame late" rule the sidebar drag's own release handler
-    -- already follows for the exact same reason.
-    local owningTab = findOwningTab(self.window, step.target)
-    local switched = false
-    if owningTab and self.window.selectedTab ~= owningTab then
-        owningTab:Select()
-        switched = true
-    end
-    local expanded = expandAncestors(self.window, step.target)
-    if switched then
-        -- A new tab's page slides in over the page layout's own tween, not in a frame: measured a
-        -- frame later, the target still sat a page per tab away - with sixteen tabs, 7,500px off the
-        -- left of the screen, ring and bubble with it. Wait out the slide before measuring.
-        local layout = self.window.elementsLayout
-        local slide = if layout and typeof(layout.TweenTime) == "number" then layout.TweenTime else 0
-        task.wait(slide + 0.05)
-    elseif expanded then
-        task.wait()
+    local window = self.window
+    self.index = index
+    self._shows += 1
+    local show = self._shows
+    local function left()
+        return not self.active or show ~= self._shows or window.unloaded
     end
 
-    -- Scroll the target into view within its own tab's page, now that the right tab/section is
-    -- actually showing. Same settle-then-trust-geometry reasoning if it actually had to move the
-    -- canvas: _layout below reads the target's AbsolutePosition, which the scroll itself just
-    -- changed.
-    if owningTab and step.target and step.target.main and scrollIntoView(owningTab, step.target.main) then
-        task.wait()
+    local first = not self.bubble.Visible
+    self._moving = true -- the light waits where it is while the page behind it changes
+    if not first then
+        self:_fadeContent(false)
     end
+    local slide = self:_open(step.target)
+    local apply = self:_write(step)
+    if left() then
+        return
+    end
+    task.wait(math.max(slide, if first then 0 else swapOutInfo.Time or 0))
+    if left() then
+        return
+    end
+    if self._tab then
+        window:_scrollToControl(if type(step.target) == "table" then step.target else { main = step.target })
+    end
+    self.target = step.target
+    apply()
+    self._moving = false
 
-    self.progressLabel.Text = string.format(locale.resolve("Step %d of %d"), self.index, #self.steps)
-    self.titleLabel.Text = locale.resolve(step.title or "")
-    self.descriptionLabel.Text = locale.resolve(step.description or "")
-    self.nextButton.Text = if self.index == #self.steps then locale.resolve("Finish") else locale.resolve("Next")
-    self.skipButton.Text = locale.resolve("Skip")
-    self.backButton.Text = locale.resolve("Back")
-    -- Nothing to go back to from the first step.
-    self.backButton.Visible = self.index > 1
+    if first then
+        self:_reveal()
+    else
+        self:_place(0)
+    end
+    self:_fadeContent(true)
+    if self.lit then
+        self.pulse.Size = UDim2.fromScale(1, 1)
+        self.pulseStroke.Transparency = 0.2
+        window:_reveal(self.pulse, { Size = UDim2.new(1, 26, 1, 26) }, true, pulseInfo)
+        window:_reveal(self.pulseStroke, { Transparency = 1 }, true, pulseInfo)
+    end
+end
 
-    self:_layout()
-
-    self.ring.Visible = true
+-- The first step: the dark comes in while the light closes from the whole window onto it.
+function Tour:_reveal()
+    local window = self.window
+    local main = window.main
+    local screen = window.screenGui.AbsoluteSize
+    self.dim.Thickness = math.max(screen.X, screen.Y, 1000) * 1.5
+    self.at = main.AbsolutePosition + variables.guiService:GetGuiInset()
+    self.extent = main.AbsoluteSize
+    self._ringLit = nil
+    local _, _, card = self:_goal()
+    self.card = card
+    self:_place(0)
+    self.block.Visible = true
+    self.hole.Visible = true
     self.bubble.Visible = true
+    self.scale.Scale = 0.94
+    window:_reveal(self.scale, { Scale = 1 }, true, popInfo)
+    window:_reveal(self.dim, { Transparency = dimmed }, true, fadeInfo)
+    self:_fadeCard(true)
+    if not self._frames then
+        self._frames = window:Connect(variables.runService.RenderStepped, function(delta)
+            self:_place(delta or 0)
+        end)
+        self._keys = window:Connect(variables.userInputService.InputBegan, function(input, processed)
+            if processed then
+                return
+            end
+            local key = input.KeyCode
+            if key == Enum.KeyCode.Return or key == Enum.KeyCode.Right then
+                self:_advance()
+            elseif key == Enum.KeyCode.Left then
+                self:_back()
+            end
+        end)
+    end
+end
+
+function Tour:_fadeCard(shown: boolean)
+    local window = self.window
+    window:_reveal(self.bubble, { BackgroundTransparency = if shown then 0 else 1 }, true, fadeInfo)
+    window:_reveal(self.stroke, { Transparency = if shown then 0.8 else 1 }, true, fadeInfo)
+    window:_reveal(self.shadow, { Transparency = if shown then 0.45 else 1 }, true, fadeInfo)
+    window:_reveal(self.skipGlyph, { ImageTransparency = if shown then 0.5 else 1 }, true, fadeInfo)
+    window:_reveal(self.backButton, { TextTransparency = if shown then 0.25 else 1 }, true, fadeInfo)
+    window:_reveal(self.nextButton, {
+        TextTransparency = if shown then 0 else 1,
+        BackgroundTransparency = if shown then 0 else 1,
+    }, true, fadeInfo)
+    window:_reveal(self.progressLabel, { TextTransparency = if shown then 0.4 else 1 }, true, fadeInfo)
+    if not shown then
+        for _, dot in self._dots do
+            window:_reveal(dot, { BackgroundTransparency = 1 }, true, fadeInfo)
+        end
+    end
 end
 
 function Tour:_advance()
-    self:_show(self.index + 1)
+    if self.active then
+        self:_show(self.index + 1)
+    end
 end
 
--- Revisit the previous step - re-runs the same tab-switch/layout path _advance uses, just -1
--- instead of +1, so stepping back across a tour boundary lands back on the right tab too.
 function Tour:_back()
-    if self.index > 1 then
+    if self.active and self.index > 1 then
         self:_show(self.index - 1)
     end
 end
 
--- Play a dev-supplied step list. steps = { { target, title, description }, ... } - target is
--- whatever CreateToggle/CreateButton/etc itself returned (anything with a .main).
-function Tour:start(steps)
-    if self.active or type(steps) ~= "table" or #steps == 0 then
-        return
+-- Play a list of steps, or the ready-made ones with `true`. Returns whether it started.
+function Tour:start(list): boolean
+    local window = self.window
+    if self.active or window.unloaded then
+        return false
+    end
+    if list == true then
+        list = ready
+    end
+    if type(list) ~= "table" then
+        return false
+    end
+    if window.hidden then
+        window:Show()
+        if self.active or window.hidden then
+            return false -- the first open played it itself, or the window is still busy closing
+        end
+    end
+    if window.minimised then
+        window:ToggleMinimise()
+    end
+    -- what it points at has to be in the window
+    window:_suspendPopouts()
+    self.steps = {}
+    for _, raw in ipairs(list) do
+        local step = readStep(window, raw)
+        if step then
+            table.insert(self.steps, step)
+        end
+    end
+    if #self.steps == 0 then
+        window:_restorePopouts()
+        return false
     end
     self.active = true
-    self.steps = steps
     self.index = 0
-
-    self.dim.Visible = true
-    variables.tweenService:Create(self.dim, fadeInfo, { BackgroundTransparency = 0.55 }):Play()
-
-    self:_advance()
+    self.version = list.version or 1
+    self:_buildDots()
+    self:_show(1)
+    return true
 end
 
+function Tour:_close()
+    local window = self.window
+    self.active = false
+    self._moving = true
+    for _, connection in { self._frames or false, self._keys or false } do
+        if connection then
+            window:Disconnect(connection)
+        end
+    end
+    self._frames, self._keys = nil, nil
+    window:_reveal(self.dim, { Transparency = 1 }, true, fadeInfo)
+    window:_reveal(self.ringStroke, { Transparency = 1 }, true, fadeInfo)
+    window:_reveal(self.scale, { Scale = 0.96 }, true, fadeInfo)
+    self:_fadeContent(false)
+    self:_fadeCard(false)
+    self.block.Visible = false
+    task.delay(fadeInfo.Time or 0, function()
+        if not self.active and not window.unloaded then
+            self.hole.Visible = false
+            self.bubble.Visible = false
+        end
+    end)
+    window:_restorePopouts()
+end
+
+-- Over, and not to be played by itself again: the last step was reached, or it was skipped.
 function Tour:finish()
     if not self.active then
         return
     end
-    self.active = false
+    self:_close()
+    local window = self.window
+    window.settings.tourSeen = true
+    window.settings.toursSeen = window.settings.toursSeen or {}
+    window.settings.toursSeen[window.name] = self.version
+    window:SaveSettings()
+end
 
-    variables.tweenService:Create(self.dim, fadeInfo, { BackgroundTransparency = 1 }):Play()
-    self.ring.Visible = false
-    self.bubble.Visible = false
-    task.delay(fadeInfo.Time, function()
-        if not self.active then
-            self.dim.Visible = false
-        end
-    end)
-
-    if self.window.settings then
-        self.window.settings.tourSeen = true
-        self.window:SaveSettings()
+-- Taken down with the window, so it plays again next time.
+function Tour:cancel()
+    if self.active then
+        self:_close()
     end
 end
 
--- Re-run the layout math against wherever the current step's target is *now* - called if the
--- window itself moves/resizes mid-tour, so the ring doesn't drift off the element it's pointing
--- at. Cheap enough to just call unconditionally; it no-ops without an active step.
-function Tour:reposition()
-    if self.active and self.index >= 1 then
-        self:_layout()
+-- Whether this player still has to see the window's tour.
+function Tour:due(): boolean
+    local list = self.window.tourSteps
+    if not list then
+        return false
     end
+    local seen = self.window.settings.toursSeen
+    local version = if type(list) == "table" then list.version or 1 else 1
+    return not (seen and seen[self.window.name] == version)
 end
 
 return Tour
@@ -44124,7 +46246,7 @@ function UpdateCard.new(window, props)
         Parent = self.body,
     }, { BackgroundColor3 = "AccentColor" })
     fade(tile, "BackgroundTransparency", 0.78)
-    window:Create("UICorner", { CornerRadius = UDim.new(0, 10), Parent = tile })
+    window:Create("UICorner", { CornerRadius = UDim.new(0, 8), Parent = tile })
     local glow = window:Create("ImageLabel", {
         Image = "rbxassetid://8992230677",
         Size = UDim2.fromOffset(iconTile * 2.4, iconTile * 2.4),
@@ -44154,7 +46276,7 @@ function UpdateCard.new(window, props)
         Size = UDim2.new(1, -(textLeft + pad + 20), 0, 18),
         Position = UDim2.fromOffset(textLeft, pad),
         BackgroundTransparency = 1,
-        TextSize = 15,
+        TextSize = 14,
         TextXAlignment = Enum.TextXAlignment.Left,
         TextTruncate = Enum.TextTruncate.AtEnd,
         TextTransparency = 1,
@@ -44312,7 +46434,7 @@ function UpdateCard.new(window, props)
         Position = UDim2.fromOffset(10, 0),
         BackgroundTransparency = 1,
         TextColor3 = Color3.new(1, 1, 1),
-        TextSize = 13,
+        TextSize = 14,
         TextTransparency = 1,
         ZIndex = z + 3,
         Parent = self.rejoinButton,
@@ -44326,7 +46448,7 @@ function UpdateCard.new(window, props)
         BackgroundTransparency = 1,
         AutoButtonColor = false,
         BorderSizePixel = 0,
-        TextSize = 13,
+        TextSize = 14,
         TextTransparency = 1,
         ZIndex = z + 2,
         Parent = self.body,
@@ -44943,8 +47065,7 @@ Watermark.clock = clock
 local function statsText(fps: number, ping: number): string
     return string.format(
         '<font transparency="0.5">FPS</font> <b><font color="#%s">%d</font></b>'
-            .. '<font transparency="0.7">   ·   </font>'
-            .. '<font transparency="0.5">PING</font> <b><font color="#%s">%d</font></b>'
+            .. '     <font transparency="0.5">Ping</font> <b><font color="#%s">%d</font></b>'
             .. '<font transparency="0.5"> ms</font>',
         fpsColor(fps):ToHex(),
         fps,
@@ -45461,34 +47582,27 @@ function Window.new(properties)
         connections = {},
 
         icon = properties.icon or properties.Icon,
-        showName = properties.showName or properties.ShowName or "Rayfield",
-        showIcon = properties.showIcon or properties.ShowIcon or constants.icons.rayfield,
+        -- what the pill calls itself while the window is hidden: the window's own name and icon
+        -- unless the hub gives it others
+        showName = properties.showName or properties.ShowName or properties.name or properties.Name or "Rayfield",
+        showIcon = properties.showIcon
+            or properties.ShowIcon
+            or properties.icon
+            or properties.Icon
+            or constants.icons.rayfield,
+        _pillOptions = properties.pill or properties.Pill,
+        _popoutOptions = if properties.popouts ~= nil then properties.popouts else properties.Popouts,
 
         -- "Loading animation": a dev-configured splash (icon/title/optional cycling tip text)
         -- played once on the very first Show(), before the window's own staged content reveal.
         -- Dev-only surface by design - present only if the dev opts in by passing `loading` at
         -- all, so the player's Settings toggle (added below, same conditional) only exists when
         -- there's actually something for it to turn on or off.
-        loading = (function()
-            local cfg = properties.loading or properties.Loading
-            if not cfg then
-                return nil
-            end
-            return {
-                enabled = cfg.enabled ~= false and cfg.Enabled ~= false,
-                icon = cfg.icon or cfg.Icon,
-                title = cfg.title or cfg.Title,
-                tips = cfg.tips or cfg.Tips or {},
-                tipHoldTime = cfg.tipHoldTime or cfg.TipHoldTime or 0.9,
-                duration = cfg.duration or cfg.Duration or 1.1,
-            }
-        end)(),
+        loading = require(script.Parent.loading).read(properties),
 
-        -- Guided onboarding tour: a dev-supplied sequence of { target, title, description } steps
-        -- (target is whatever CreateToggle/CreateButton/etc itself returned), played once
-        -- automatically on the very first Show() - see _firstShow's own tour block - and
-        -- re-playable from Settings. Dev-only surface, same reasoning as loading above: only
-        -- present (and only shown in Settings) if the dev actually passed one.
+        -- Guided tour (tour.luau): `true` for the one the window writes itself, or a list of steps.
+        -- Plays once per player on the first Show(), and again from Settings. A step that points at
+        -- a control can only be written once the control exists: see Window:SetTour.
         tourSteps = properties.tour or properties.Tour,
 
         -- Escape closes the window, on top of the normal toggle key - dev-set at CreateWindow
@@ -45506,6 +47620,7 @@ function Window.new(properties)
         tags = {},
         selectedTab = nil,
         theme = resolveTheme(properties.theme or properties.Theme),
+        themeName = core.themeNameOf(properties.theme or properties.Theme),
 
         controls = {},
 
@@ -45834,8 +47949,13 @@ function Window.new(properties)
     -- the rim of SyncOfficialSpec's Rayfield Gen 3 Concept. Revealed with the window (_firstShow),
     -- then Hide and Show move it between the two strengths.
     self._rimOpen, self._rimPill = 0.93, 0.45
+    self:_buildBackgroundPicture()
     if properties.ambient ~= false and properties.Ambient ~= false then
         self:_buildAmbient()
+    end
+    local picture = functions.readValue(properties, { "backgroundImage", "BackgroundImage" })
+    if picture then
+        self:SetBackgroundImage(picture, properties.backgroundStrength or properties.BackgroundStrength)
     end
 
     self._hasRim = not self._showBorder and not self._squircleCorners
@@ -45889,9 +48009,17 @@ function Window.new(properties)
         Parent = self.main,
     })
 
+    -- over the page only: beside a rail its left side ends square against it
     self:Create("UICorner", {
+        TopLeftRadius = UDim.new(),
+        TopRightRadius = UDim.new(),
+        BottomLeftRadius = UDim.new(),
+
         Parent = self.bottomFade,
-    }, { CornerRadius = "CornerRoundness" })
+    }, {
+        BottomRightRadius = "CornerRoundness",
+        BottomLeftRadius = if self.tabsMode == "Sidebar" then nil else "CornerRoundness",
+    })
 
     self.bottomFadeGradient = self:Create("UIGradient", {
         Rotation = 270,
@@ -45903,16 +48031,9 @@ function Window.new(properties)
             NumberSequenceKeypoint.new(1, 1),
         }),
 
+        -- Color is _paintBottomFade's: the page's own colour at the window's base, so elements
+        -- dissolve into the page instead of a fixed dark smudge on light themes.
         Parent = self.bottomFade,
-    }, {
-        -- Track the window's colour at its base (keypoint 0 sits at the bottom under Rotation 270)
-        -- so elements dissolve into the window instead of a fixed dark smudge on light themes.
-        Color = {
-            "WindowColor",
-            function(color)
-                return ColorSequence.new(functions.toColorSequence(color).Keypoints[1].Value)
-            end,
-        },
     })
 
     -- Top fade: content scrolling up under the tab track dissolves into the window instead of
@@ -46030,7 +48151,7 @@ function Window.new(properties)
             AutomaticSize = Enum.AutomaticSize.X,
 
             BackgroundTransparency = 1,
-            TextSize = 21,
+            TextSize = 20,
             TextXAlignment = Enum.TextXAlignment.Left,
             -- one line, never wrapped: an auto-width label that wraps measures itself against
             -- its parent, so a narrow header stacked the name one letter per line. Too long
@@ -46067,13 +48188,13 @@ function Window.new(properties)
             Size = UDim2.fromOffset(50, 15),
             AutomaticSize = Enum.AutomaticSize.X,
             BackgroundTransparency = 1,
-            TextSize = 13,
+            TextSize = 14,
             TextXAlignment = Enum.TextXAlignment.Left,
             TextWrapped = false, -- one line, like the name above it
             LayoutOrder = 2,
 
             -- Animations
-            TextTransparency = 1, -- In = 0.7
+            TextTransparency = 1, -- In = 0.4
 
             Parent = self.titleContainer,
         }, { TextColor3 = "TitlingColor", FontFace = "Font" })
@@ -46201,19 +48322,22 @@ function Window.new(properties)
         Size = if elementsSidebar then UDim2.new(1, -self.sidebarWidth, 1, -70) else UDim2.new(1, 0, 1, -134),
         Position = if elementsSidebar then UDim2.fromScale(1, 1) else UDim2.fromScale(0.5, 1),
         AnchorPoint = if elementsSidebar then Vector2.new(1, 1) else Vector2.new(0.5, 1),
-        -- Sidebar mode: a card around the content, matching upstream Rayfield Gen2 1.2's own
-        -- exact recipe - a near-invisible white fill (98% transparent, just a hint of lift off
-        -- the window's own base gradient) with a subtle gradient-transparency stroke doing the
-        -- actual "this is a card" work, not a solid dark fill (that read as flat/plain next to
-        -- the reference's own subtler look). Top mode stays exactly as it was - one cohesive
-        -- surface with the tabDock above it, no card of its own here.
-        BackgroundTransparency = if elementsSidebar then 0.98 else 1,
-        BackgroundColor3 = Color3.fromRGB(255, 255, 255),
+        -- The page is a well: a shade darker than the header and the rail around it, so the cards
+        -- have something to stand out from. It used to share the window's own colour, which put
+        -- the cards at 1.08:1 against their background on some themes. Its strength is
+        -- _pageShade's, and it comes and goes with the window (see _setAmbientShown).
+        BackgroundTransparency = 1, -- In = _pageShade
         BorderSizePixel = 0,
         ClipsDescendants = true,
 
         Parent = self.main,
     })
+    self:_paintPage()
+    self:_syncEdgeFades()
+    self:OnThemeChanged(function()
+        self:_paintPage(true)
+        self:_queueAllBlocks() -- a theme can draw its cards as outlines, which blocks lay out differently
+    end)
 
     -- the top fade sits at the page's top edge in the window's colour there: both move when the
     -- window is resized, the page search pushes the page down, or the theme changes
@@ -46224,7 +48348,17 @@ function Window.new(properties)
         self:Connect(self.elements:GetPropertyChangedSignal("AbsolutePosition"), refreshTopFade)
         self:Connect(self.main:GetPropertyChangedSignal("AbsoluteSize"), refreshTopFade)
         self:OnThemeChanged(refreshTopFade)
+
+        -- rounded where it meets the header, and on the window's own two bottom corners
+        self:Create("UICorner", { Parent = self.elements }, { CornerRadius = "CornerRoundness" })
     end
+    self:_paintBottomFade()
+    self:Connect(self.main:GetPropertyChangedSignal("AbsoluteSize"), function()
+        self:_paintBottomFade()
+    end)
+    self:OnThemeChanged(function()
+        self:_paintBottomFade()
+    end)
 
     if elementsSidebar then
         -- Only the two corners that don't butt against something else round at all - top-right
@@ -46234,13 +48368,11 @@ function Window.new(properties)
         -- rounding all four the way a plain CornerRadius does was the "curved at the tip" gap
         -- from a flush, run-into-the-wall corner the reference's own card has there.
         self:Create("UICorner", {
-            TopLeftRadius = self.theme.CornerRoundness,
             TopRightRadius = UDim.new(),
             BottomLeftRadius = UDim.new(),
-            BottomRightRadius = self.theme.CornerRoundness,
 
             Parent = self.elements,
-        })
+        }, { TopLeftRadius = "CornerRoundness", BottomRightRadius = "CornerRoundness" })
 
         self.elementsStroke = self:Create("UIStroke", {
             ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
@@ -46296,6 +48428,7 @@ function Window.new(properties)
         self:_finishPageTransition(page)
     end)
     self:_initParking()
+    self:_initPopouts(self._popoutOptions)
 
     -- Tabs Preparation - each tab builds its own row/pill (see tabSelector.luau) and owns its own
     -- selected/hover/unselected background, ported from upstream Rayfield Gen2 1.2. Sidebar mode:
@@ -46593,7 +48726,7 @@ function Window.new(properties)
             Size = UDim2.fromOffset(50, 18),
             AutomaticSize = Enum.AutomaticSize.X,
             BackgroundTransparency = 1,
-            TextSize = 18,
+            TextSize = 16,
             TextXAlignment = Enum.TextXAlignment.Left,
             ZIndex = profileZIndex,
 
@@ -46608,7 +48741,7 @@ function Window.new(properties)
             Size = UDim2.fromOffset(50, 15),
             AutomaticSize = Enum.AutomaticSize.X,
             BackgroundTransparency = 1,
-            TextSize = 15,
+            TextSize = 14,
             TextXAlignment = Enum.TextXAlignment.Left,
             LayoutOrder = 1,
             Visible = self.profileText ~= nil and self.profileText ~= "",
@@ -46666,7 +48799,7 @@ function Window.new(properties)
         forgetState = true,
     })
 
-    require(script.Parent.action).new(self, {
+    self.closeAction = require(script.Parent.action).new(self, {
         name = "Close",
         icon = constants.icons.close,
         order = 0,
@@ -46741,8 +48874,8 @@ function Window.new(properties)
         loadingAnimationEnabled = if self.loading then self.loading.enabled else false,
         uiScale = 100, -- percent; self.contentScale.Scale = uiScale / 100
         mobileUiScale = 90,
-        tourSeen = false, -- flips true once the guided tour (if the dev configured one) has
-        -- played through or been skipped - see _firstShow's own tour block
+        toursSeen = {}, -- [window name] = the version of its tour this player has been through
+        tourSeen = false, -- whether any tour was seen; kept for hubs that read it
         -- customWindowSize starts absent (nil): no saved drag yet, so sizing still comes from
         -- self.defaultSize/customSize the normal way. Set once the resize grip is dragged, see
         -- resize.luau, and read right below once a saved one exists.
@@ -46843,6 +48976,7 @@ end
 -- own header comment and windowCore.luau's for why.
 require(script.Parent.windowMethods)
 require(script.Parent.windowExtra)
+require(script.Parent.windowBackground)
 require(script.Parent.windowSettings)
 require(script.Parent.windowLifecycle)
 require(script.Parent.windowExperience)
@@ -46850,6 +48984,476 @@ require(script.Parent.windowJourney)
 require(script.Parent.windowUsability)
 require(script.Parent.windowLayout)
 require(script.Parent.windowParking)
+require(script.Parent.windowBlocks)
+require(script.Parent.windowPopouts)
+
+return Window
+]=====]
+
+sources["components/windowBackground"] = [=====[
+--!nonstrict
+
+-- Copyright (c) 2026 Corridon Capital
+-- This Source Code Form is subject to the terms of the Mozilla Public
+-- License, v. 2.0. If a copy of the MPL was not distributed with this
+-- file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+-- What the cards sit on: the page's tone, and an optional picture behind the whole window.
+
+local core = require(script.Parent.windowCore)
+local Window = core.Window
+
+local variables = core.variables
+local image = core.image
+
+-- The accent, let into the page's own colour from its top edge down: the page starts lit and
+-- settles into its tone about half way. { how far down, how much accent }
+local light = { { 0, 0.16 }, { 0.22, 0.07 }, { 0.55, 0 }, { 1, 0 } }
+
+local pictureStrength = 0.35
+
+-- the same time a theme change takes over everything else
+local settleInfo = TweenInfo.new(0.5, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+
+-- The page's tone from its top edge to its foot, before the shade's own transparency.
+function Window:_pageTone(): ColorSequence
+    local tone = self.theme.PageColor or Color3.new()
+    local accent = self.theme.AccentColor
+    if typeof(accent) ~= "Color3" or self._pageLight == false then
+        return ColorSequence.new(tone)
+    end
+    local points = {}
+    for _, step in light do
+        table.insert(points, ColorSequenceKeypoint.new(step[1], tone:Lerp(accent, step[2])))
+    end
+    return ColorSequence.new(points)
+end
+
+-- Paint the page, and bring its shade to what the theme asks for while it is on screen: the shade
+-- used to stay at the last theme's strength until the window was hidden and shown again.
+function Window:_paintPage(animate: boolean?)
+    if not self.pageGradient then
+        self.elements.BackgroundColor3 = Color3.new(1, 1, 1)
+        self.pageGradient = self:Create("UIGradient", { Name = "PageTone", Rotation = 90, Parent = self.elements })
+    end
+    self.pageGradient.Color = self:_pageTone()
+    if self._pageShown then
+        self:_reveal(self.elements, { BackgroundTransparency = self:_pageShade() }, animate, settleInfo)
+    end
+end
+
+-- The page's own colour at a height inside the window: the window's, under the page's shade. What
+-- fades a page's edge is painted in this, so it has no seam.
+function Window:_pageColorAt(heightFraction: number): Color3
+    local height = self.size and self.size.Y.Offset or 0
+    local top = if height > 0 then math.clamp(-self.elements.Size.Y.Offset / height, 0, 0.9) else 0
+    local tone = self:_pageTone().Keypoints
+    local t = math.clamp((heightFraction - top) / (1 - top), 0, 1)
+    local color = tone[#tone].Value
+    for index = 2, #tone do
+        local a, b = tone[index - 1], tone[index]
+        if t <= b.Time then
+            color = a.Value:Lerp(b.Value, if b.Time > a.Time then (t - a.Time) / (b.Time - a.Time) else 0)
+            break
+        end
+    end
+    return self:_windowColorAt(heightFraction):Lerp(color, 1 - self:_pageShade())
+end
+
+-- Where the picture goes. It is made with the window, before anything else on it: the ScreenGui
+-- sorts by ZIndex first and by age second, and there is no ZIndex between the window's own fill and
+-- what sits on it.
+function Window:_buildBackgroundPicture()
+    self.backgroundPicture = self:Create("ImageLabel", {
+        Name = "BackgroundPicture",
+        Size = UDim2.fromScale(1, 1),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        ScaleType = Enum.ScaleType.Crop,
+        ZIndex = self.main.ZIndex,
+        ImageTransparency = 1,
+        Visible = false,
+        Parent = self.main,
+    })
+    self:Create("UICorner", { Parent = self.backgroundPicture }, { CornerRadius = "CornerRoundness" })
+end
+
+-- A picture over the window's colour and under everything on it: the stronger it is, the less of
+-- the window's colour is left. nil takes it away. `strength` is 0 to 1 (default 0.35); left out, it keeps
+-- the player's own choice from Settings.
+function Window:SetBackgroundImage(source: (string | number)?, strength: number?)
+    if source == "" or source == 0 then
+        source = nil
+    end
+    self.backgroundImage = source
+    if type(strength) == "number" and strength == strength then
+        self._backgroundStrength = math.clamp(strength, 0, 1)
+    end
+    image.assign(self.backgroundPicture, "Image", source or "")
+    self.backgroundPicture.Visible = source ~= nil
+    self:_syncEdgeFades()
+    self:_showBackgroundPicture(self._pageShown == true, settleInfo)
+    if self._backgroundSlider then
+        self._backgroundSlider:SetVisible(source ~= nil)
+        self._backgroundSlider:Set(math.floor(self:_pictureStrength() * 100 + 0.5), true)
+    end
+end
+
+-- The page's edge fades are strips of its own colour, which over a picture is a dark band: without
+-- them the page simply ends at its edge.
+function Window:_syncEdgeFades()
+    for _, fade in { self.topFade or false, self.bottomFade or false } do
+        if fade then
+            fade.Visible = self.backgroundImage == nil
+        end
+    end
+end
+
+function Window:_pictureStrength(): number
+    local saved = self.settings and self.settings.backgroundStrength
+    if self._backgroundStrength then
+        return self._backgroundStrength
+    end
+    return if type(saved) == "number" then math.clamp(saved, 0, 1) else pictureStrength
+end
+
+function Window:_showBackgroundPicture(shown: boolean, info: TweenInfo?)
+    local picture = self.backgroundPicture
+    local target = if shown and self.backgroundImage then 1 - self:_pictureStrength() * (self.windowOpacity or 1) else 1
+    if info then
+        variables.tweenService:Create(picture, info, { ImageTransparency = target }):Play()
+    else
+        picture.ImageTransparency = target
+    end
+end
+
+-- The player's say in it, in Settings, for a hub that set a picture.
+function Window:_buildBackgroundSettings()
+    self._backgroundSlider = self.rfSettings:CreateSlider({
+        name = "Background picture",
+        icon = "lucide:image",
+        range = { 0, 100 },
+        value = math.floor(self:_pictureStrength() * 100 + 0.5),
+        suffix = "%",
+        forgetState = true,
+        callback = function(value)
+            self._backgroundStrength = value / 100
+            self.settings.backgroundStrength = value / 100
+            self:_showBackgroundPicture(self._pageShown == true)
+            self:SaveSettings()
+        end,
+    })
+    self._backgroundSlider:SetVisible(self.backgroundImage ~= nil)
+end
+
+return Window
+]=====]
+
+sources["components/windowBlocks"] = [=====[
+--!nonstrict
+
+-- Copyright (c) 2026 Corridon Capital
+-- This Source Code Form is subject to the terms of the Mozilla Public
+-- License, v. 2.0. If a copy of the MPL was not distributed with this
+-- file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+-- Blocks: rows that follow one another on a page (toggles, sliders, dropdowns, fields, buttons...)
+-- sit together as one card. Every row used to be a card of its own, so a page read as a stack of
+-- identical boxes with nothing saying which belonged together.
+--
+-- A block is drawn by its rows rather than by a frame around them, so a row keeps its own size,
+-- its own hover and its own place in the page's list: rows in a block are 2px apart (the page
+-- showing through is the divider), the corners that meet are small, and only the block's own four
+-- corners are the theme's. A row's description is part of its card, under the name.
+--
+-- The page's list always leaves the 2px gap. Where two neighbours are not in the same block a
+-- spacer frame brings the gap up to what the density asks for.
+
+local core = require(script.Parent.windowCore)
+local Window = core.Window
+
+local gap = core.blockGap
+local innerRadius = 4
+
+local rowTypes = {
+    Button = true,
+    Checkbox = true,
+    ColorPicker = true,
+    CopyButton = true,
+    Dropdown = true,
+    FlipButton = true,
+    GradientPicker = true,
+    HoldButton = true,
+    Input = true,
+    ItemPicker = true,
+    Keybind = true,
+    RippleButton = true,
+    Slider = true,
+    Stepper = true,
+    ThemeGallery = true,
+    Toggle = true,
+}
+
+local function isRow(element): boolean
+    return rowTypes[element.__type] == true and not element.compact and not element._blockSolo
+end
+
+-- A theme that draws its cards as outlines (High Contrast) keeps descriptions under the card: the
+-- outline would run through the text.
+local function outlined(window): boolean
+    return (window.theme.ElementStrokeTransparency or 1) < 0.5
+end
+
+-- The corners of a card, remembered as they are built so a block can shape them.
+function Window:_trackCorner(card: GuiObject, corner: UICorner)
+    self._cardCorners = self._cardCorners or setmetatable({}, { __mode = "k" })
+    local corners = self._cardCorners[card]
+    if not corners then
+        corners = {}
+        self._cardCorners[card] = corners
+    end
+    table.insert(corners, corner)
+end
+
+-- Shape a card's top and bottom: "outer" is the theme's own radius, "inner" the small one between
+-- rows of a block, "flat" the seam between a row and its description. The corners stay bound to the
+-- theme, so a change of radius keeps the shape.
+function Window:_shapeCard(card: GuiObject, top: string, bottom: string)
+    local corners = self._cardCorners and self._cardCorners[card]
+    if not corners then
+        return
+    end
+    local function radius(edge: string)
+        return function(value: UDim): UDim
+            return if edge == "outer"
+                then value
+                elseif edge == "flat" then UDim.new()
+                else UDim.new(0, math.min(value.Offset, innerRadius))
+        end
+    end
+    self._cornerShapes = self._cornerShapes or setmetatable({}, { __mode = "k" })
+    local topRadius, bottomRadius = radius(top), radius(bottom)
+    local shape = top .. bottom
+    for _, corner in corners do
+        if self._cornerShapes[corner] == shape then
+            continue
+        end
+        self._cornerShapes[corner] = shape
+        local bindings = {
+            TopLeftRadius = { "ElementCornerRadius", topRadius },
+            TopRightRadius = { "ElementCornerRadius", topRadius },
+            BottomLeftRadius = { "ElementCornerRadius", bottomRadius },
+            BottomRightRadius = { "ElementCornerRadius", bottomRadius },
+        }
+        -- CornerRadius itself is unbound: writing it sets all four
+        self.themeProperties[corner] = bindings
+        for property, binding in bindings do
+            corner[property] = binding[2](self.theme[binding[1]])
+        end
+    end
+end
+
+-- A descriptor in the page's list, seen by the player or only parked with its page.
+function Window:_logicallyVisible(child: GuiObject): boolean
+    return child.Visible or self._culledChildren[child] ~= nil
+end
+
+-- Lay a host's blocks out again, once this frame is done adding to it.
+function Window:_queueBlocks(host)
+    if not host or host._blocksQueued or host.compact or not host.elements then
+        return
+    end
+    host._blocksQueued = true
+    task.defer(function()
+        host._blocksQueued = nil
+        if not self.unloaded and not host._removed then
+            self:_layoutBlocks(host)
+        end
+    end)
+end
+
+function Window:_queueAllBlocks()
+    for host in self._blockHosts or {} do
+        self:_queueBlocks(host)
+    end
+end
+
+-- What can change a row's place in its block without going through the host: being hidden or
+-- shown, a description that comes and goes, a dropdown opening.
+function Window:_watchBlockElement(element)
+    if not element._blockWatched then
+        element._blockWatched = true
+        self:ConnectFor(element, element.main:GetPropertyChangedSignal("Visible"), function()
+            if self:_logicallyVisible(element.main) ~= element._blockVisible then
+                self:_queueBlocks(element.tab)
+            end
+        end)
+        if isRow(element) then
+            self:ConnectFor(element, element.main:GetPropertyChangedSignal("Size"), function()
+                if (element._isOpen == true) ~= element._blockOpen then
+                    self:_queueBlocks(element.tab)
+                end
+            end)
+        end
+    end
+    local descriptor = element.descriptor
+    if descriptor and isRow(element) and not descriptor._blockWatched then
+        descriptor._blockWatched = true
+        self:ConnectFor(element, descriptor.main:GetPropertyChangedSignal("Visible"), function()
+            if self:_logicallyVisible(descriptor.main) ~= descriptor._blockVisible then
+                self:_queueBlocks(element.tab)
+            end
+        end)
+        self:ConnectFor(element, descriptor.titleLabel:GetPropertyChangedSignal("Text"), function()
+            if (descriptor.titleLabel.Text ~= "") ~= descriptor._blockText then
+                self:_queueBlocks(element.tab)
+            end
+        end)
+    end
+end
+
+function Window:_layoutBlocks(host)
+    local page = host.tabPage
+    if not page or not page.Parent or host.direction == Enum.FillDirection.Horizontal then
+        return
+    end
+    self._blockHosts = self._blockHosts or setmetatable({}, { __mode = "k" })
+    self._blockHosts[host] = true
+
+    local shown = {}
+    for _, element in host.elements do
+        local main = element.main
+        if main and main.Parent == page then
+            self:_watchBlockElement(element)
+            element._blockVisible = self:_logicallyVisible(main)
+            if element._blockVisible then
+                table.insert(shown, element)
+            end
+        end
+        -- a section out on the screen leaves a slot behind (windowPopouts.luau)
+        local popout = element._ownPopout
+        if popout and popout.slot.main.Parent == page then
+            popout:_orderSlot()
+            table.insert(shown, popout.slot)
+        end
+    end
+
+    local spacers = host._blockSpacers or {}
+    host._blockSpacers = spacers
+    local height = math.max(self:GetDensityMetrics().spacing - gap * 2, 0)
+    local used = {}
+    for index, element in shown do
+        local row = isRow(element)
+        local above, below = shown[index - 1], shown[index + 1]
+        local joined = row and above ~= nil and isRow(above)
+        if above and not joined then
+            local spacer = spacers[element]
+            if not spacer or spacer.Parent ~= page then
+                spacer = self:Create("Frame", {
+                    Name = "BlockGap",
+                    BackgroundTransparency = 1,
+                    BorderSizePixel = 0,
+                    Parent = page,
+                })
+                spacers[element] = spacer
+            end
+            spacer.Size = UDim2.new(1, -20, 0, height)
+            spacer.LayoutOrder = above.main.LayoutOrder + 5
+            self:_setPageChildVisible(spacer, true)
+            used[element] = true
+        end
+        if row then
+            self:_shapeRow(
+                element,
+                if joined then "inner" else "outer",
+                if below ~= nil and isRow(below) then "inner" else "outer"
+            )
+        end
+    end
+    for element, spacer in spacers do
+        if not used[element] then
+            spacers[element] = nil
+            self:DestroySubtree(spacer)
+        end
+    end
+
+    for _, popout in table.clone(host._popoutOwners or {}) do
+        popout:_sync()
+    end
+end
+
+-- One row's card, with its description as the card's lower part.
+function Window:_shapeRow(element, top: string, bottom: string)
+    element._blockOpen = element._isOpen == true
+    local descriptor = element.descriptor
+    local described = false
+    if descriptor then
+        descriptor._blockText = descriptor.titleLabel.Text ~= ""
+        descriptor._blockVisible = self:_logicallyVisible(descriptor.main)
+        described = descriptor._blockText and descriptor._blockVisible and not outlined(self)
+        descriptor:_attach(element, described, bottom)
+    end
+    local foot = if described then "flat" else bottom
+    if element._shapeBlock then
+        element:_shapeBlock(top, foot)
+    else
+        self:_shapeCard(element.main, top, foot)
+    end
+end
+
+-- The card behind a row's description: the row's own fill carried on down over the gap between
+-- the two, lighting with it. It copies the row's card instead of being revealed, tinted and
+-- faded by itself, so whatever happens to the row happens to all of it.
+function Window:_buildDescriptionCard(element, descriptor)
+    local source = element.blockCard or element.main
+    local holder = self:Create("Folder", { Name = "Card", Parent = descriptor.main })
+    -- from the row's foot, over the gap between the two, to the description's own
+    local position, size = UDim2.fromOffset(0, -gap), UDim2.new(1, 0, 1, gap)
+    local card = self:Create("Frame", {
+        Name = "Fill",
+        Position = position,
+        Size = size,
+        BorderSizePixel = 0,
+        BackgroundColor3 = source.BackgroundColor3,
+        BackgroundTransparency = source.BackgroundTransparency,
+        Parent = holder,
+    })
+    self:Create("UIGradient", { Parent = card }, {
+        Color = {
+            element.fillKey or "ElementGradient",
+            function(value)
+                -- the row's gradient runs bottom to top, so its foot is the first keypoint
+                return ColorSequence.new(core.firstColor(value))
+            end,
+        },
+    })
+    self:_trackCorner(card, self:Create("UICorner", { Parent = card }))
+    self:ConnectFor(element, source:GetPropertyChangedSignal("BackgroundTransparency"), function()
+        card.BackgroundTransparency = source.BackgroundTransparency
+    end)
+    self:ConnectFor(element, source:GetPropertyChangedSignal("BackgroundColor3"), function()
+        card.BackgroundColor3 = source.BackgroundColor3
+    end)
+
+    local lit = element.hoverOverlay
+    local overlay
+    if lit then
+        overlay = self:Create("Frame", {
+            Name = "Hover",
+            Position = position,
+            Size = size,
+            BorderSizePixel = 0,
+            BackgroundColor3 = Color3.new(1, 1, 1),
+            BackgroundTransparency = lit.BackgroundTransparency,
+            Parent = holder,
+        })
+        self:_trackCorner(overlay, self:Create("UICorner", { Parent = overlay }))
+        self:ConnectFor(element, lit:GetPropertyChangedSignal("BackgroundTransparency"), function()
+            overlay.BackgroundTransparency = lit.BackgroundTransparency
+        end)
+    end
+    return holder, card, overlay
+end
 
 return Window
 ]=====]
@@ -46921,11 +49525,9 @@ core.revealInfo = TweenInfo.new(0.4, Enum.EasingStyle.Exponential, Enum.EasingDi
 
 -- The collapsed "pill" main morphs into on Hide, top-anchored the way the old standalone
 -- restore button used to sit.
--- The "Tap to show" pill: 62px tall, 16px from the top of the screen and centred, as wide as
--- its name needs between 180 and 340 (see Window:_pillSize) - the pill of SyncOfficialSpec's
--- Rayfield Gen 3 Concept. This is the narrowest it gets.
-core.collapsedSize = UDim2.fromOffset(180, 62)
-core.collapsedTop = UDim2.new(0.5, 0, 0, 16)
+-- The pill: centred, its top edge this far down, which puts it on the line of Roblox's own topbar
+-- buttons. Its size is its own business (see pill.luau).
+core.collapsedTop = UDim2.new(0.5, 0, 0, 14)
 
 -- Width of the top-centre toast stack container. Toasts hug their own content and centre
 -- within it, so this just needs to be at least the toast's own max width.
@@ -46933,6 +49535,47 @@ core.maxToastWidth = 320
 
 -- Standard element row height, shared by the compact button/toggle scaffold.
 core.compactRowHeight = core.constants.compactElementHeight
+
+-- The gap between rows of the same block (see windowBlocks), which every page's list leaves.
+core.blockGap = 2
+
+local blockMove = TweenInfo.new(0.3, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+
+-- Move a piece of a card to where its block wants it: in one step while the page is being laid
+-- out, gliding when a row opens or closes in front of the player.
+function core.blockTween(instance: Instance, goals: { [string]: any }, animate: boolean?)
+    if animate then
+        core.variables.tweenService:Create(instance, blockMove, goals):Play()
+        return
+    end
+    for property, value in goals do
+        (instance :: any)[property] = value
+    end
+end
+
+-- Draw a card's outline inside its edge, for a card that fills a frame that clips: outside, the
+-- frame cuts it off and only the corners are left. A client without the property keeps the default.
+function core.strokeInside(stroke: UIStroke)
+    pcall(function()
+        (stroke :: any).BorderStrokePosition = "Inner"
+    end)
+end
+
+-- Which of the three looks a button asked for (see Window:_styleButton).
+local buttonStyles = { neutral = true, primary = true, danger = true }
+
+function core.buttonStyle(properties): string
+    local style = properties.style or properties.Style
+    if style == nil and (properties.danger or properties.Danger) then
+        style = "danger"
+    end
+    style = string.lower(tostring(style or "neutral"))
+    if not buttonStyles[style] then
+        log.warn(`Rayfield: unknown button style '{style}'; use "neutral", "primary" or "danger"`)
+        style = "neutral"
+    end
+    return style
+end
 
 -- How often the backstop re-checks the fit, for anything the viewport signal misses.
 core.viewportReconcileInterval = 2
@@ -47063,6 +49706,16 @@ function core.themeOverrides(value)
     return require(themes["default"])
 end
 
+-- The built-in a theme argument stands for, by file name, or nil for a hand-written table. What
+-- Settings ticks in its gallery and what the settings file remembers.
+function core.themeNameOf(value): string?
+    if typeof(value) == "table" then
+        return nil
+    end
+    local name = if typeof(value) == "string" then string.lower(value) else "default"
+    return if themes:FindFirstChild(name) then name else "default"
+end
+
 -- A complete theme for first paint: default filled in with the given overrides, so a partial
 -- custom theme only needs the keys it wants to change and the rest fall back to default.
 function core.resolveTheme(value)
@@ -47152,7 +49805,7 @@ function Window:_applyControlDensity(control)
         local height = metrics.rowHeight
         control.top.Size = UDim2.new(1, 0, 0, height)
         control.interact.Size = UDim2.new(1, 0, 0, height)
-        control.panel.Size = UDim2.new(1, 0, 1, -(height + 6))
+        control.panel.Size = UDim2.new(1, 0, 1, -(height + core.blockGap))
         if not control._isOpen then
             control.main.Size = UDim2.new(1, -20, 0, height)
         else
@@ -47199,7 +49852,11 @@ function Window:_applyControlDensity(control)
         end
     end
     if control.__type == "Group" and control.layout then
-        control.layout.Padding = UDim.new(0, metrics.spacing)
+        if control.direction == Enum.FillDirection.Horizontal then
+            control:_applyRowPadding()
+        else
+            self:_queueBlocks(control)
+        end
     end
 end
 function Window:_enhanceControl(control)
@@ -47245,19 +49902,16 @@ function Window:SetDensity(name, save)
         self:_applyControlDensity(control)
     end
     for _, tab in self.tabs do
-        local layout = tab.tabPage:FindFirstChildWhichIsA("UIListLayout")
-        if layout then
-            layout.Padding = UDim.new(0, self:GetDensityMetrics().spacing)
-        end
+        self:_queueBlocks(tab)
     end
     if save ~= false and self.settings then
         self.settings.densityByWindow = self.settings.densityByWindow or {}
         self.settings.densityByWindow[self.name] = name
         self:SaveSettings()
     end
-    for picker in self._densityPickers or {} do
+    for picker, labels in self._densityPickers or {} do
         if picker.main.Parent then
-            picker:Set(name, true)
+            picker:Set(if type(labels) == "table" then labels[name] else name, true)
         end
     end
     return true
@@ -47760,17 +50414,25 @@ function Window:_initExperience(properties)
         properties.density or saved[self.name] or (if self._compactTouch then "compact" else "normal"),
         false
     )
+end
+
+local densityLabels = { compact = "Compact", normal = "Normal", touch = "Touch" }
+
+-- Built with the rest of Appearance. The density itself is settled later, by _initExperience, which
+-- moves the picker to it.
+function Window:_buildDensitySettings()
     local densityPicker = self.rfSettings:CreateDropdown({
         name = "Control density",
-        options = { "compact", "normal", "touch" },
-        value = self.density,
+        icon = "lucide:rows-3",
+        options = { "Compact", "Normal", "Touch" },
+        value = densityLabels[self.density or "normal"],
         forgetState = true,
         callback = function(value)
             self:SetDensity(value)
         end,
     })
     self._densityPickers = self._densityPickers or setmetatable({}, { __mode = "k" })
-    self._densityPickers[densityPicker] = true
+    self._densityPickers[densityPicker] = densityLabels
     self.rfSettings:CreateButton({
         name = "Open Theme Studio",
         icon = "lucide:palette",
@@ -47874,12 +50536,10 @@ local icons = core.icons
 local clipboard = core.clipboard
 local chrome = core.chrome
 local variables = core.variables
-local richtext = require(script.Parent.Parent.utility.richtext)
 local tabSelector = require(script.Parent.tabSelector)
 
 -- Shared constants/helpers (see windowCore.luau)
 local revealInfo = core.revealInfo
-local collapsedSize = core.collapsedSize
 local collapsedTop = core.collapsedTop
 local compactRowHeight = core.compactRowHeight
 
@@ -47929,6 +50589,7 @@ function Window:Show()
 
     self.hidden = false
     self.minimised = false
+    self:_syncPopouts()
 
     -- a ChangeTheme landed while we were collapsed; apply it before anything fades back in
     if self._themeRefreshPending then
@@ -48024,7 +50685,7 @@ function Window:_quickRestore()
             variables.tweenService:Create(self.title, fadeInfo, { TextTransparency = 0 }):Play()
         end
         if self.subtitle then
-            variables.tweenService:Create(self.subtitle, fadeInfo, { TextTransparency = 0.7 }):Play()
+            variables.tweenService:Create(self.subtitle, fadeInfo, { TextTransparency = 0.4 }):Play()
         end
 
         for _, action in ipairs(self.actionContainer:GetChildren()) do
@@ -48079,291 +50740,6 @@ function Window:_quickRestore()
     end)
 end
 
-local loadingFadeInfo = TweenInfo.new(0.3, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
--- Back/Out overshoots past the target then settles back - the "pop" on the icon. Safe to animate
--- Size here specifically because this overlay is a free-floating Frame with hand-placed
--- (Position-offset, not UIListLayout) children - nothing here reflows a sibling the way animating
--- Size inside a UIListLayout-managed row would (see resize.luau/label.luau's own notes on that
--- class of bug elsewhere in this codebase). None of that risk applies to a one-off splash with
--- three fixed-position children.
-local loadingPopInfo = TweenInfo.new(0.5, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
-local loadingTipSlideInfo = TweenInfo.new(0.3, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
-local loadingIconSize = 48
-local loadingIconStartSize = 22
-
--- Vertical rhythm for the splash's stacked text - fixed pixel box heights with top-aligned text,
--- not the UDim2.fromScale heights this had before. Live-caught: a Scale height ties the box to
--- the *whole window's* height, not the font, so at a normal window size the box came out far
--- taller than the one line of text inside it - and with the default TextYAlignment (Center), the
--- glyphs sat in the middle of that oversized box while every offset below still assumed a small,
--- tightly-wrapping one. The visible symptom was the progress bar reading as glued to the tip
--- above it: the bar's own Y already accounted for a gap that existed in the data, just not on
--- screen, because the tip's real glyphs extended further down than the box's "size" implied.
-local loadingTitleHeight = 26
-local loadingTipHeight = 18
-local loadingBarGap = 18 -- deliberately roomy - requested outright, was reading as glued before
-
--- The dev-configured loading splash (see self.loading, set from WindowProps.loading in .new):
--- icon pops in (scale bounce + a soft accent glow) over the still-blank window card, the title
--- fades in with it, an optional tip line cycles under them - crossfading with a slight upward
--- slide, like a ticker - while a thin progress bar underneath fills across the splash's real
--- total duration. Everything fades back out before _firstShow's own staged reveal takes over.
--- Unlike PlayGreeting there's no shrink/corner-round wipe here - nothing underneath is visible
--- yet for one to reveal, so a plain fade in and back out is the whole trick.
-function Window:_playLoadingSplash()
-    local config = self.loading
-    local icon = config.icon or self.icon
-    local title = config.title or self.name
-    local tips = config.tips
-
-    -- Opaque, not just "on top" - live-caught toggle tracks and other resting-state chrome (not
-    -- part of the staged reveal's own fade-in chain, styled visible at construction regardless
-    -- of self.hidden) showing straight through a transparent-background overlay, and the overlay
-    -- not filling the full card the way PlayGreeting's own opaque one does. Same white-base +
-    -- WindowColor-gradient recipe main itself uses (see main's own creation above) so this reads
-    -- as "the window itself, just showing loading content" rather than a mismatched flash, and
-    -- its own UICorner matches the window's rounding so a square overlay corner never pokes past
-    -- main's rounded one.
-    local overlay = self:Create("Frame", {
-        Size = UDim2.fromScale(1, 1),
-        BackgroundColor3 = Color3.fromRGB(255, 255, 255),
-        BorderSizePixel = 0,
-        ZIndex = constants.zIndex.loading,
-
-        Parent = self.main,
-    })
-
-    self:Create("UICorner", {
-        Parent = overlay,
-    }, { CornerRadius = "CornerRoundness" })
-
-    -- the gradient (not BackgroundColor3 itself) is what actually recolours the white base to
-    -- the theme's WindowColor - a Frame's BackgroundColor3 wants a Color3, not the ColorSequence
-    -- toColorSequence produces, same reason main's own gradient is a separate child instead
-    self:Create("UIGradient", {
-        Rotation = 270,
-        Offset = Vector2.new(0, -0.1),
-
-        Parent = overlay,
-    }, { Color = { "WindowColor", functions.toColorSequence } })
-
-    local iconLabel, iconGlow
-    if icon then
-        iconLabel = self:Create("ImageLabel", {
-            Image = icon,
-            Size = UDim2.fromOffset(loadingIconStartSize, loadingIconStartSize),
-            Position = UDim2.new(0.5, 0, 0.5, -18),
-            AnchorPoint = Vector2.new(0.5, 1),
-            BackgroundTransparency = 1,
-            ImageTransparency = 1,
-            ZIndex = constants.zIndex.loading,
-
-            Parent = overlay,
-        }, { ImageColor3 = "ContentColor" })
-
-        -- soft glow behind the icon, same helper every other accent glow in this codebase uses
-        iconGlow = self:CreateGlow(iconLabel, "AccentColor", 22, 1)
-    end
-
-    local titleY = if icon then 4 else -10
-    local titleLabel = self:Create("TextLabel", {
-        Text = locale.t(title or ""),
-
-        Size = UDim2.new(0.85, 0, 0, loadingTitleHeight),
-        Position = UDim2.new(0.5, 0, 0.5, titleY),
-        AnchorPoint = Vector2.new(0.5, 0),
-        BackgroundTransparency = 1,
-        TextSize = 22,
-        TextWrapped = true,
-        TextYAlignment = Enum.TextYAlignment.Top,
-        TextTransparency = 1,
-        FontFace = self.theme.TitleFont,
-        ZIndex = constants.zIndex.loading,
-
-        Parent = overlay,
-    }, { TextColor3 = "ContentColor" })
-
-    local tipRestY = titleY + loadingTitleHeight + 8
-    local tipLabel
-    if #tips > 0 then
-        tipLabel = self:Create("TextLabel", {
-            Size = UDim2.new(0.8, 0, 0, loadingTipHeight),
-            Position = UDim2.new(0.5, 0, 0.5, tipRestY + 6), -- starts a hair low, slides up as it fades in
-            AnchorPoint = Vector2.new(0.5, 0),
-            BackgroundTransparency = 1,
-            TextSize = 14,
-            TextWrapped = true,
-            TextYAlignment = Enum.TextYAlignment.Top,
-            TextTransparency = 1,
-            FontFace = self.theme.Font,
-            ZIndex = constants.zIndex.loading,
-
-            Parent = overlay,
-        }, { TextColor3 = "ContentColor" })
-    end
-
-    -- Thin fill bar under everything else, tracking real elapsed time against the splash's own
-    -- total duration - an actual progress readout, not just a decorative loop. barY starts from
-    -- whichever text actually sits above it (tip if there is one, title otherwise) plus a
-    -- deliberately roomy gap, rather than the cramped one this had before.
-    local barY = (if #tips > 0 then tipRestY + loadingTipHeight else titleY + loadingTitleHeight) + loadingBarGap
-    local progressTrack = self:Create("Frame", {
-        Size = UDim2.fromOffset(120, 3),
-        Position = UDim2.new(0.5, 0, 0.5, barY),
-        AnchorPoint = Vector2.new(0.5, 0),
-        BorderSizePixel = 0,
-        ZIndex = constants.zIndex.loading,
-
-        BackgroundTransparency = 1, -- In = 0.85
-
-        Parent = overlay,
-    }, { BackgroundColor3 = "SurfaceStroke" })
-    self:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = progressTrack })
-
-    local progressFill = self:Create("Frame", {
-        Size = UDim2.fromScale(0, 1),
-        BorderSizePixel = 0,
-        ZIndex = constants.zIndex.loading,
-
-        BackgroundTransparency = 1, -- In = 0
-
-        Parent = progressTrack,
-    }, { BackgroundColor3 = "AccentColor" })
-    self:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = progressFill })
-
-    -- Soft sheen riding across the fill, same loop technique shimmerlabel.luau uses for its own
-    -- sweep (a tween back and forth on a UIGradient's Offset, re-armed via Completed:Wait() - not
-    -- RenderStepped, and self-terminating the moment progressFill is gone, which overlay:Destroy()
-    -- at the very end of this function takes care of).
-    local fillShimmer = self:Create("UIGradient", {
-        Transparency = NumberSequence.new({
-            NumberSequenceKeypoint.new(0, 1),
-            NumberSequenceKeypoint.new(0.4, 1),
-            NumberSequenceKeypoint.new(0.5, 0.5),
-            NumberSequenceKeypoint.new(0.6, 1),
-            NumberSequenceKeypoint.new(1, 1),
-        }),
-        Offset = Vector2.new(-1, 0),
-
-        Parent = progressFill,
-    })
-    task.spawn(function()
-        while fillShimmer.Parent do
-            fillShimmer.Offset = Vector2.new(-1, 0)
-            local tween = variables.tweenService:Create(
-                fillShimmer,
-                TweenInfo.new(1.1, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut),
-                { Offset = Vector2.new(1, 0) }
-            )
-            tween:Play()
-            tween.Completed:Wait()
-            task.wait(0.15)
-        end
-    end)
-
-    -- Percentage readout, right of the track - a plain task.wait loop against a wall-clock
-    -- start time (not RenderStepped), so it's cheap and self-terminates the same way the shimmer
-    -- above does once the overlay (and this label with it) is destroyed.
-    local percentLabel = self:Create("TextLabel", {
-        Text = "0%",
-        Size = UDim2.fromOffset(34, 14),
-        Position = UDim2.new(1, 10, 0.5, 0),
-        AnchorPoint = Vector2.new(0, 0.5),
-        BackgroundTransparency = 1,
-        TextSize = 11,
-        TextXAlignment = Enum.TextXAlignment.Left,
-        TextTransparency = 1,
-        FontFace = self.theme.Font,
-        ZIndex = constants.zIndex.loading,
-
-        Parent = progressTrack,
-    }, { TextColor3 = "PlaceholderColor" })
-
-    -- Real total time the splash stays up: the tip cycle's own length, floored by `duration` so
-    -- a single (or zero) tip doesn't flash by. The fill bar's own tween is timed to this exact
-    -- number, so it always finishes right as the splash starts fading out, never early or late.
-    local tipCycleTime = if #tips > 0 then #tips * config.tipHoldTime + (#tips - 1) * 0.15 else 0
-    local totalTime = math.max(config.duration, tipCycleTime)
-
-    task.spawn(function()
-        local start = os.clock()
-        while percentLabel.Parent and os.clock() - start < totalTime do
-            percentLabel.Text = math.floor(math.clamp((os.clock() - start) / totalTime, 0, 1) * 100) .. "%"
-            task.wait(0.1)
-        end
-        if percentLabel.Parent then
-            percentLabel.Text = "100%"
-        end
-    end)
-
-    if iconLabel then
-        variables.tweenService
-            :Create(iconLabel, loadingPopInfo, { Size = UDim2.fromOffset(loadingIconSize, loadingIconSize) })
-            :Play()
-        variables.tweenService:Create(iconLabel, loadingFadeInfo, { ImageTransparency = 0 }):Play()
-        if iconGlow then
-            variables.tweenService:Create(iconGlow, loadingFadeInfo, { Transparency = 0.75 }):Play()
-        end
-    end
-    variables.tweenService:Create(titleLabel, loadingFadeInfo, { TextTransparency = 0 }):Play()
-    variables.tweenService:Create(progressTrack, loadingFadeInfo, { BackgroundTransparency = 0.85 }):Play()
-    variables.tweenService:Create(progressFill, loadingFadeInfo, { BackgroundTransparency = 0 }):Play()
-    variables.tweenService:Create(percentLabel, loadingFadeInfo, { TextTransparency = 0.3 }):Play()
-    variables.tweenService
-        :Create(progressFill, TweenInfo.new(totalTime, Enum.EasingStyle.Linear), { Size = UDim2.fromScale(1, 1) })
-        :Play()
-
-    -- Cycle the tips (if any) the same way PlayGreeting cycles its texts, crossfading with a
-    -- slight upward slide (ticker feel) instead of a plain opacity swap. Tracks how long this
-    -- actually took so the wait below only ever makes up the difference to `totalTime`.
-    local elapsed = 0
-    if tipLabel then
-        for i, tip in tips do
-            tipLabel.Text = locale.resolve(tostring(tip))
-            tipLabel.Position = UDim2.new(0.5, 0, 0.5, tipRestY + 6)
-            variables.tweenService
-                :Create(tipLabel, loadingTipSlideInfo, {
-                    TextTransparency = 0.4,
-                    Position = UDim2.new(0.5, 0, 0.5, tipRestY),
-                })
-                :Play()
-            task.wait(config.tipHoldTime)
-            elapsed += config.tipHoldTime
-            if i < #tips then
-                variables.tweenService
-                    :Create(tipLabel, loadingTipSlideInfo, {
-                        TextTransparency = 1,
-                        Position = UDim2.new(0.5, 0, 0.5, tipRestY - 6),
-                    })
-                    :Play()
-                task.wait(0.15)
-                elapsed += 0.15
-            end
-        end
-    end
-
-    if elapsed < totalTime then
-        task.wait(totalTime - elapsed)
-    end
-
-    if iconLabel then
-        variables.tweenService:Create(iconLabel, loadingFadeInfo, { ImageTransparency = 1 }):Play()
-        if iconGlow then
-            variables.tweenService:Create(iconGlow, loadingFadeInfo, { Transparency = 1 }):Play()
-        end
-    end
-    variables.tweenService:Create(titleLabel, loadingFadeInfo, { TextTransparency = 1 }):Play()
-    variables.tweenService:Create(progressTrack, loadingFadeInfo, { BackgroundTransparency = 1 }):Play()
-    variables.tweenService:Create(progressFill, loadingFadeInfo, { BackgroundTransparency = 1 }):Play()
-    variables.tweenService:Create(percentLabel, loadingFadeInfo, { TextTransparency = 1 }):Play()
-    if tipLabel then
-        variables.tweenService:Create(tipLabel, loadingFadeInfo, { TextTransparency = 1 }):Play()
-    end
-    task.wait(loadingFadeInfo.Time)
-
-    overlay:Destroy()
-end
-
 function Window:_firstShow()
     -- a position restored from a previous session was saved against whatever screen that was
     self.main.Position = if self.maximized
@@ -48379,16 +50755,20 @@ function Window:_firstShow()
     self:_startHeldDraws()
 
     if self:_playsSplash() then
-        -- Loading splash: main snaps straight to its resting size/opacity instead of growing in
-        -- - nothing else on it is visible yet anyway (every bit of chrome below is still at its
-        -- hidden transparency, untouched until the splash clears), so there's nothing to hide
-        -- and nothing lost by skipping the grow tween here. The splash plays centred on that
-        -- otherwise-blank card, then fades itself out, and the rest of this function's own
-        -- staged reveal (shadow, icon, title, tabs, elements, ...) runs exactly as it always did.
+        -- main is at its resting size and opacity already, so its pages are laid out once; the
+        -- loading card grows into it (see loading.luau) and the staged reveal below takes over
         local target, prop = self:_mainVisual()
         target[prop] = 1 - self.windowOpacity
         self.main.Size = self.size
-        self:_playLoadingSplash()
+        local home = self.main.Position
+        local ok, err = pcall(require(script.Parent.loading).play, self)
+        if self.unloaded then
+            return
+        end
+        if not ok then
+            log.warn("Rayfield: the loading animation failed - " .. tostring(err))
+            self.main.Position = home
+        end
     else
         -- Size always animates on self.main itself (mainSquircle just fills it via
         -- Size = fromScale(1,1) and rides along) - only the opacity property/target differs
@@ -48469,7 +50849,7 @@ function Window:_firstShow()
             :Create(
                 self.subtitle,
                 TweenInfo.new(0.4, Enum.EasingStyle.Exponential, Enum.EasingDirection.Out),
-                { TextTransparency = 0.7 }
+                { TextTransparency = 0.4 }
             )
             :Play()
     end
@@ -48566,11 +50946,11 @@ function Window:_firstShow()
         })
     end
 
-    -- Guided tour, after everything else has finished revealing (animating/_revealing both
-    -- false above) so it isn't racing the staged fade-in for the very elements it's about to
-    -- point at. Once per player - self.settings.tourSeen flips true the moment the tour ends
-    -- (finished or skipped, see Tour:finish) and persists from there.
-    if self.tourSteps and not self.settings.tourSeen then
+    self:_restorePopouts()
+
+    -- last, so it is not racing the fade-in of the very things it points at
+    self:_addTourButton()
+    if self.tour:due() then
         self.tour:start(self.tourSteps)
     end
 end
@@ -48628,11 +51008,16 @@ function Window:SetAutoloadConfig(name)
     return self:_applyNamedConfig(name)
 end
 
--- Play a guided tour on demand - the same thing that plays automatically on first show if the
--- dev configured one (see _firstShow), just callable any time (a "Replay Tour" settings button,
--- a help menu, whatever). Omit steps to replay whatever was configured at CreateWindow.
-function Window:StartTour(steps)
-    self.tour:start(steps or self.tourSteps)
+-- Play a tour now: these steps, else the window's own, else the ready-made one.
+function Window:StartTour(steps): boolean
+    return self.tour:start(steps or self.tourSteps or true)
+end
+
+-- The tour that plays on the first open, for a hub that writes it once its controls exist. Call it
+-- before Show(). `steps.version` (1 by default) raised in an update plays it again for everyone.
+function Window:SetTour(steps)
+    self.tourSteps = steps
+    self:_addTourButton()
 end
 
 function Window:ListConfigs()
@@ -49025,9 +51410,12 @@ function Window:CreateHoverOverlay(parent)
         Parent = parent,
     })
 
-    self:Create("UICorner", {
-        Parent = overlay,
-    }, { CornerRadius = "ElementCornerRadius" })
+    self:_trackCorner(
+        parent,
+        self:Create("UICorner", {
+            Parent = overlay,
+        }, { CornerRadius = "ElementCornerRadius" })
+    )
 
     return overlay
 end
@@ -49060,7 +51448,10 @@ function Window:_wireElementHover(element, owner)
                 Transparency = if element._shown == false
                     then 1
                     elseif not lit then theme.ElementStrokeTransparency
-                    elseif pressed then math.max(theme.ElementStrokeHoverTransparency - 0.25, 0)
+                    elseif pressed and theme.ElementStrokeHoverTransparency < 1 then math.max(
+                        theme.ElementStrokeHoverTransparency - 0.25,
+                        0
+                    )
                     elseif focused then theme.FocusStrokeTransparency
                     elseif hovered then theme.ElementStrokeHoverTransparency
                     else theme.ElementStrokeTransparency,
@@ -49072,7 +51463,10 @@ function Window:_wireElementHover(element, owner)
             :Play()
         variables.tweenService
             :Create(element.title, timing, {
-                TextColor3 = if lit then theme.ElementTextHoverColor else theme.ContentColor,
+                TextColor3 = if element.titleColor
+                    then element.titleColor(theme)
+                    elseif lit then theme.ElementTextHoverColor
+                    else theme.ContentColor,
             })
             :Play()
         if element.hoverOverlay then
@@ -49088,7 +51482,7 @@ function Window:_wireElementHover(element, owner)
     end
 
     self:ConnectFor(owner, element.main.MouseEnter, function()
-        if not self:_interactive() then
+        if not self:_interactive(owner) then
             return -- window still revealing/hiding: dont light up mid-animation
         end
         hovered = true
@@ -49123,7 +51517,7 @@ function Window:_wireElementHover(element, owner)
         if inputType ~= Enum.UserInputType.MouseButton1 and inputType ~= Enum.UserInputType.Touch then
             return
         end
-        if element.locked or not self:_interactive() then
+        if element.locked or not self:_interactive(owner) then
             return
         end
         pressed = true
@@ -49209,7 +51603,7 @@ function Window:_ensureTooltip()
         BackgroundTransparency = 1,
         AutomaticSize = Enum.AutomaticSize.XY,
         Size = UDim2.fromOffset(0, 0),
-        TextSize = 13,
+        TextSize = 14,
         TextWrapped = true,
         TextColor3 = Color3.fromRGB(25, 25, 25),
         ZIndex = constants.zIndex.tooltip,
@@ -49270,8 +51664,10 @@ function Window:_positionTooltip()
     self.tooltipFrame.Position = UDim2.fromOffset(position.X, position.Y)
 end
 
-function Window:_showTooltip(text)
+function Window:_showTooltip(text, element)
     self:_ensureTooltip()
+    -- a section pulled out of the window is drawn over it, so its tooltips are drawn over that
+    self.tooltipFrame.Parent = if element and self:_isFloating(element) then self:_popoutTop() else self.screenGui
 
     self.tooltipLabel.Text = locale.resolve(text)
 
@@ -49336,7 +51732,7 @@ function Window:_wireTooltip(element)
     local pending = 0
 
     self:ConnectFor(element, target.MouseEnter, function()
-        if not self:_interactive() then
+        if not self:_interactive(element) then
             return -- window still revealing/hiding: dont pop a tooltip mid-animation
         end
         pending += 1
@@ -49347,11 +51743,11 @@ function Window:_wireTooltip(element)
                 and not element._removed
                 and target.Parent
                 and not self.unloaded
-                and self:_interactive()
+                and self:_interactive(element)
             then
                 local content = text()
                 if content and content ~= "" then
-                    self:_showTooltip(content)
+                    self:_showTooltip(content, element)
                 end
             end
         end)
@@ -49421,7 +51817,7 @@ function Window:_markCallbackError(element, err)
             if element._callbackErrorText then
                 local count = element._callbackErrors or 1
                 local prefix = if count > 1 then `Callback error (x{count}): ` else "Callback error: "
-                self:_showTooltip(prefix .. element._callbackErrorText)
+                self:_showTooltip(prefix .. element._callbackErrorText, element)
             end
         end)
         self:ConnectFor(element, badge.MouseLeave, function()
@@ -49678,6 +52074,22 @@ function Window:_windowColorAt(heightFraction: number): Color3
     return sampleSequence(sequence, t)
 end
 
+-- The page's shade: how much darker the page is than the header and rail around it, as a
+-- BackgroundTransparency. It follows the window's own transparency, and is held back on a light
+-- window, where the same shade would read as a grey slab.
+function Window:_pageShade(): number
+    local base = self:_windowColorAt(0.5)
+    local light = 0.299 * base.R + 0.587 * base.G + 0.114 * base.B > 0.5
+    local strength = (1 - (self.theme.PageTransparency or 1)) * (if light then 0.12 else 1)
+    return 1 - strength * (self.windowOpacity or 1)
+end
+
+function Window:_paintBottomFade()
+    if self.bottomFadeGradient then
+        self.bottomFadeGradient.Color = ColorSequence.new(self:_pageColorAt(1))
+    end
+end
+
 -- Paint the top fade for the page on screen: placed at the top of the page area (it moves down
 -- when the page search bar opens), coloured to the window at that height, and as strong as the
 -- page is scrolled - none at its top, full once 24px of content has gone under the edge, the
@@ -49702,7 +52114,7 @@ function Window:_updateTopFade()
         local height = self._topFadeHeight
         fade.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
         self.topFadeGradient.Color =
-            ColorSequence.new(self:_windowColorAt(top / mainHeight), self:_windowColorAt((top + height) / mainHeight))
+            ColorSequence.new(self:_pageColorAt(top / mainHeight), self:_pageColorAt((top + height) / mainHeight))
     end
 
     local page = self.selectedTab and self.selectedTab.tabPage
@@ -49812,9 +52224,8 @@ function Window:_applyRail()
         end
         -- a hub's mark is often a square picture: rounded like the watermark's (8 on 28)
         if self.logoRounded then
-            self.railLogoCorner = self:Create("UICorner", { CornerRadius = UDim.new(0, 13), Parent = self.railLogo })
+            self.railLogoCorner = self:Create("UICorner", { CornerRadius = UDim.new(0, 12), Parent = self.railLogo })
         end
-        self:_iconGlow(self.railLogo, 0.12)
     end
 
     -- the title and its icon move off the rail: the mark is at its top already
@@ -50138,7 +52549,15 @@ end
 
 -- keepRail: the light goes but the rail stays (rolling up, where its top is still in the bar)
 function Window:_setAmbientShown(shown: boolean, info: TweenInfo?, keepRail: boolean?)
-    -- the rail's parts come and go at the same moments as the light
+    -- the page's shade and the rail's parts come and go at the same moments as the light
+    self._pageShown = shown
+    self:_showBackgroundPicture(shown, info)
+    local page = { BackgroundTransparency = if shown then self:_pageShade() else 1 }
+    if info then
+        variables.tweenService:Create(self.elements, info, page):Play()
+    else
+        self.elements.BackgroundTransparency = page.BackgroundTransparency
+    end
     if not keepRail then
         self:_setRailShown(shown, info)
     end
@@ -50157,36 +52576,6 @@ function Window:_setAmbientShown(shown: boolean, info: TweenInfo?, keepRail: boo
             end
         end
     end
-end
-
--- A soft round light behind an icon, in the icon's own colour and twice its size - the glow the
--- Airflow hub's UI gives its accent icons. It follows the icon: as the icon fades in or out with
--- its element, and as it changes colour (a field lighting up), so no reveal code has to know it
--- exists. `strength` is how strong it is with the icon fully shown (0-1, default 0.14).
-function Window:_iconGlow(icon: ImageLabel, strength: number?, owner: any?)
-    local function connect(signal, callback)
-        return if owner then self:ConnectFor(owner, signal, callback) else self:Connect(signal, callback)
-    end
-    local amount = strength or 0.09
-    local glow = self:Create("ImageLabel", {
-        Name = "Glow",
-        Image = "rbxassetid://8992230677",
-        Size = UDim2.fromScale(2.2, 2.2),
-        Position = UDim2.fromScale(0.5, 0.5),
-        AnchorPoint = Vector2.new(0.5, 0.5),
-        BackgroundTransparency = 1,
-        ImageColor3 = icon.ImageColor3,
-        ImageTransparency = 1 - (1 - icon.ImageTransparency) * amount,
-        ZIndex = icon.ZIndex - 1,
-        Parent = icon,
-    })
-    connect(icon:GetPropertyChangedSignal("ImageTransparency"), function()
-        glow.ImageTransparency = 1 - (1 - icon.ImageTransparency) * amount
-    end)
-    connect(icon:GetPropertyChangedSignal("ImageColor3"), function()
-        glow.ImageColor3 = icon.ImageColor3
-    end)
-    return glow
 end
 
 -- A search box waking up the Airflow way: while it has focus its edge and its glyph take the
@@ -50408,6 +52797,69 @@ function Window:_buildListSkeleton(parent, options)
     return skeleton
 end
 
+-- What a button looks like. "neutral" is a plain row that opens something, with a chevron at its
+-- end; "primary" is the one action a page is about, filled with the accent; "danger" is one that
+-- cannot be taken back, named in red. In a row of buttons there is no room for a chevron, so the
+-- neutral ones are a shade lighter than a card instead, and the red one is tinted.
+function Window:_styleButton(element)
+    local style = element.style
+    local themes = self.themeProperties
+    local gradient = element.main:FindFirstChildWhichIsA("UIGradient")
+
+    local fill
+    if style == "primary" then
+        fill = function(theme)
+            return theme.AccentColor
+        end
+        element.titleColor = function(theme)
+            return functions.contrastText(theme.AccentColor)
+        end
+        element._blockSolo = true
+    elseif style == "danger" then
+        element.titleColor = function(theme)
+            return theme.DangerText
+        end
+        if element.compact then
+            fill = function(theme)
+                return core.firstColor(theme.ElementGradient):Lerp(theme.ErrorStrokeColor, 0.16)
+            end
+        end
+    elseif element.compact then
+        fill = function(theme)
+            return theme.NeutralButton
+        end
+    end
+
+    if fill and gradient then
+        local function color()
+            return functions.toColorSequence(fill(self.theme))
+        end
+        -- several theme colours can go into a fill, so it is worked out from the theme each time
+        -- rather than from the one key it is bound to
+        themes[gradient] = { Color = { "ElementGradient", color } }
+        gradient.Color = color()
+    end
+    if element.titleColor then
+        local function color()
+            return element.titleColor(self.theme)
+        end
+        themes[element.title].TextColor3 = { "ContentColor", color }
+        element.title.TextColor3 = color()
+        if element.iconLabel then
+            themes[element.iconLabel].ImageColor3 = { "ContentColor", color }
+            element.iconLabel.ImageColor3 = color()
+        end
+    end
+    if style == "primary" and element.container then
+        -- the one centred label on a page of rows
+        element.containerLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+        element.title.AutomaticSize = Enum.AutomaticSize.X
+        element.title.Size = UDim2.fromOffset(0, element.title.Size.Y.Offset)
+        -- a label longer than the button gives way to it rather than running out of both sides
+        self:Create("UIFlexItem", { FlexMode = Enum.UIFlexMode.Shrink, Parent = element.title })
+    end
+end
+
 function Window:StyleElementBody(main)
     -- Devlog 7 fix: every card's fill rides ElementTransparency, which SetTransparency now
     -- scales all the way to 1 on purpose (a fully "glass" window) - a plain Frame's default
@@ -50423,9 +52875,12 @@ function Window:StyleElementBody(main)
         Parent = main,
     }, { Color = "ElementGradient" })
 
-    self:Create("UICorner", {
-        Parent = main,
-    }, { CornerRadius = "ElementCornerRadius" })
+    self:_trackCorner(
+        main,
+        self:Create("UICorner", {
+            Parent = main,
+        }, { CornerRadius = "ElementCornerRadius" })
+    )
 
     return self:Create("UIStroke", {
         Transparency = 1,
@@ -50447,7 +52902,7 @@ end
 function Window:_buildLockIcon(parent, position, anchorPoint)
     local holder = self:Create("Frame", {
         AnchorPoint = anchorPoint or Vector2.new(1, 0.5),
-        Position = position or UDim2.new(1, -16, 0.5, 0),
+        Position = position or UDim2.new(1, -constants.elementInset, 0.5, 0),
         Size = UDim2.fromOffset(14, 14),
         BackgroundTransparency = 1,
         BorderSizePixel = 0,
@@ -50481,7 +52936,7 @@ function Window:_buildLockIcon(parent, position, anchorPoint)
 
         Parent = holder,
     }, { BackgroundColor3 = "PlaceholderColor" })
-    self:Create("UICorner", { CornerRadius = UDim.new(0, 3), Parent = body })
+    self:Create("UICorner", { CornerRadius = UDim.new(0, 4), Parent = body })
 
     local shackle = self:Create("Frame", {
         Position = UDim2.new(0.5, 0, 1, -8),
@@ -50504,67 +52959,8 @@ function Window:_buildLockIcon(parent, position, anchorPoint)
     return holder
 end
 
--- The "no entry" glyph shown to the left of a locked element's title. Tries the real Lucide
--- "ban" icon first, same fallback story as the padlock above (a hand-drawn ring + diagonal
--- slash if the pack isn't reachable). A plain flowed child of `parent`'s own icon/title row:
--- toggling .Visible re-flows the row around it automatically, no absolute positioning to keep
--- in sync.
-function Window:_buildProhibitedIcon(parent, layoutOrder)
-    local holder = self:Create("Frame", {
-        Size = UDim2.fromOffset(14, 14),
-        BackgroundTransparency = 1,
-        BorderSizePixel = 0,
-        LayoutOrder = layoutOrder or -1,
-        Visible = false,
-
-        Parent = parent,
-    })
-
-    local banIcon = icons.find("ban", "lucide")
-    if banIcon then
-        self:Create("ImageLabel", {
-            Size = UDim2.fromScale(1, 1),
-            BackgroundTransparency = 1,
-            BorderSizePixel = 0,
-            Image = banIcon.Image,
-
-            Parent = holder,
-        }, { ImageColor3 = "PlaceholderColor" })
-
-        return holder
-    end
-
-    local ring = self:Create("Frame", {
-        Size = UDim2.fromScale(1, 1),
-        BackgroundTransparency = 1,
-        BorderSizePixel = 0,
-
-        Parent = holder,
-    })
-    self:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = ring })
-    self:Create("UIStroke", {
-        Thickness = 2,
-        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
-
-        Parent = ring,
-    }, { Color = "PlaceholderColor" })
-
-    self:Create("Frame", {
-        AnchorPoint = Vector2.new(0.5, 0.5),
-        Position = UDim2.fromScale(0.5, 0.5),
-        Size = UDim2.fromOffset(16, 2),
-        Rotation = 45,
-        BorderSizePixel = 0,
-
-        Parent = holder,
-    }, { BackgroundColor3 = "PlaceholderColor" })
-
-    return holder
-end
-
--- Dim title/icon, show/hide the padlock built above (and the "no entry" glyph, if the caller
--- built one too). `element` needs .locked, .title, .lockIcon, and optionally .iconLabel/
--- .prohibitedIcon. Doesn't touch input - callers guard their own click/drag handlers with
+-- Dim title/icon and show/hide the padlock built above. `element` needs .locked, .title,
+-- .lockIcon, and optionally .iconLabel. Doesn't touch input - callers guard their own click/drag handlers with
 -- `if element.locked then return end`.
 function Window:_applyLockedVisual(element, animate)
     local info = TweenInfo.new(0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
@@ -50584,8 +52980,8 @@ function Window:_applyLockedVisual(element, animate)
     if element.lockIcon then
         element.lockIcon.Visible = true
     end
-    if element.prohibitedIcon then
-        element.prohibitedIcon.Visible = element.locked
+    if element.chevron and element.__type == "Button" then
+        element.chevron.Visible = not element.locked -- the padlock takes its place
     end
     set(element.title, { TextTransparency = if element.locked then 0.6 else 0 })
     if element.iconLabel then
@@ -50711,7 +53107,7 @@ function Window:_revealCommon(element, animate)
     -- two simultaneous tweens on the same property fight each other frame to frame instead of
     -- one cleanly winning (the same class of bug as the tab indicator's own tween race), which
     -- is exactly what calling _applyLocked right after this used to do.
-    local titleTransparency = if element.locked then 0.6 else 0
+    local titleTransparency = if element.locked then 0.6 else element.titleTransparency or 0
     self:_reveal(element.stroke, { Transparency = self.theme.ElementStrokeTransparency }, animate)
     self:_reveal(element.title, { TextTransparency = titleTransparency }, animate)
     self:_reveal(element.main, { BackgroundTransparency = self.theme.ElementTransparency or 0 }, animate)
@@ -50750,19 +53146,18 @@ function Window:_hideCommon(element, animate)
     end
 end
 
--- The rect main morphs into once collapsed: the same top-centre spot the old standalone
--- restore pill used to sit at, translated into main's own centre-anchored space (main never
--- changes AnchorPoint, so its Position always addresses its centre, not its top edge).
--- The pill's size: its icon, a gap, the name, and room either side, between 180 and 340 wide.
--- Measured once - the name it shows does not change while the window lives.
+-- The pill's own size: as wide as its name and its reading need (see Pill:size).
 function Window:_pillSize(): UDim2
-    if not self._pillSizeCache then
-        local name = richtext.strip(tostring(self.showName or ""))
-        local nameWidth = functions.textWidth(variables.brandFont(Enum.FontWeight.Bold), 16, name)
-        local width = math.clamp(12 + 44 + 12 + math.ceil(nameWidth) + 26, collapsedSize.X.Offset, 340)
-        self._pillSizeCache = UDim2.fromOffset(width, collapsedSize.Y.Offset)
-    end
-    return self._pillSizeCache
+    return self._pill:size()
+end
+
+function Window:_collapsedTop(): number
+    return collapsedTop.Y.Offset
+end
+
+-- Words of the hub's own on the pill in place of the frame rate - "Farming", "Wave 12". nil goes back.
+function Window:SetPillStatus(text: string?)
+    self._pill:SetStatus(text)
 end
 
 function Window:_collapsedRect()
@@ -50799,8 +53194,10 @@ end
 
 -- true only when the window is fully shown and idle. hover/press animations gate on this so
 -- nothing lights up mid show/hide/minimise reveal, while elements are still tweening in.
-function Window:_interactive()
-    return not self.animating and not self.hidden
+-- Whether the player can use the window right now or, given a control, that control: one on a
+-- section pulled out of the window does not wait for it.
+function Window:_interactive(element)
+    return (not self.animating and not self.hidden) or (element ~= nil and self:_isFloating(element))
 end
 
 -- Touch-primary heuristic: TouchEnabled with no mouse says "phone/tablet" more reliably than
@@ -50964,11 +53361,19 @@ end
 
 -- Build fresh so removed controls and pages added after startup never become stale results.
 function Window:GetControlIndex(includeUtility)
+    return self:_indexControls(includeUtility, false)
+end
+
+-- containers: also what controls sit in - sections, cards, panels - each before what it holds.
+function Window:_indexControls(includeUtility, containers: boolean)
     local result = {}
     local function walk(elements, tab, path, ancestors)
         local section = nil
         for _, control in elements or {} do
             local kind = control.__type
+            if containers and control.main and (kind == "Section" or kind == "Collapsible" or control.pages) then
+                table.insert(result, { control = control, tab = tab, ancestors = ancestors })
+            end
             if kind == "Section" then
                 section = control.name
             elseif control.main and control.main.Parent and not control._userHidden then
@@ -51028,16 +53433,18 @@ function Window:GetControlIndex(includeUtility)
     return result
 end
 
-function Window:RevealControl(control)
+-- Open everything a control is behind - its tab, its sub-tab, the closed card it is in - and return
+-- its place in the index, or nil for something that is not in it.
+function Window:_openControl(control)
     local target
-    for _, entry in self:GetControlIndex(true) do
+    for _, entry in self:_indexControls(true, true) do
         if entry.control == control then
             target = entry
             break
         end
     end
     if not target then
-        return false
+        return nil
     end
     require(script.Parent.search).close(self, { jumpTo = false })
     self:Navigate(target.tab)
@@ -51057,6 +53464,52 @@ function Window:RevealControl(control)
         -- SubTabs owns an inner scrolling area; the outer page keeps its header fixed.
         target.tab.tabPage.CanvasPosition = Vector2.zero
     end
+    return target
+end
+
+-- Scroll every page a control is in until it can be seen.
+function Window:_scrollToControl(control)
+    local node = control.main and control.main.Parent
+    local under = control.descriptor and control.descriptor.main -- its description is a row of its own
+    while node and node ~= self.main do
+        if node:IsA("ScrollingFrame") and node.ScrollingEnabled ~= false then
+            local viewport = node.AbsoluteWindowSize.Y
+            if viewport > 0 then
+                local top = control.main.AbsolutePosition.Y
+                local bottom = top + control.main.AbsoluteSize.Y
+                if under and under.Visible then
+                    bottom = math.max(bottom, under.AbsolutePosition.Y + under.AbsoluteSize.Y)
+                end
+                local viewTop = node.AbsolutePosition.Y + 12
+                local viewBottom = node.AbsolutePosition.Y + viewport - 12
+                local delta = 0
+                -- Preserve a visible target's context, including nearby sub-tab headers.
+                if top < viewTop or bottom - top > viewBottom - viewTop then
+                    delta = top - viewTop
+                elseif bottom > viewBottom then
+                    delta = bottom - viewBottom
+                end
+                if math.abs(delta) > 0.5 then
+                    local y = node.CanvasPosition.Y + delta
+                    local maxY = math.max(0, node.AbsoluteCanvasSize.Y - viewport)
+                    node.CanvasPosition = Vector2.new(node.CanvasPosition.X, math.clamp(y, 0, maxY))
+                end
+            end
+        end
+        node = node.Parent
+    end
+end
+
+function Window:RevealControl(control)
+    local target = self:_openControl(control)
+    if not target then
+        return false
+    end
+    for _, popout in self._popouts do
+        if popout:Holds(control) then
+            popout:Pulse() -- already on the screen, outside the window
+        end
+    end
     self._revealGeneration = (self._revealGeneration or 0) + 1
     local generation = self._revealGeneration
     task.delay(self.elementsLayout.TweenTime + 0.05, function()
@@ -51068,31 +53521,7 @@ function Window:RevealControl(control)
         then
             return
         end
-        local node = control.main.Parent
-        while node and node ~= self.main do
-            if node:IsA("ScrollingFrame") and node.ScrollingEnabled ~= false then
-                local viewport = node.AbsoluteWindowSize.Y
-                if viewport > 0 then
-                    local top = control.main.AbsolutePosition.Y
-                    local bottom = top + control.main.AbsoluteSize.Y
-                    local viewTop = node.AbsolutePosition.Y + 12
-                    local viewBottom = node.AbsolutePosition.Y + viewport - 12
-                    local delta = 0
-                    -- Preserve a visible target's context, including nearby sub-tab headers.
-                    if top < viewTop or bottom - top > viewBottom - viewTop then
-                        delta = top - viewTop
-                    elseif bottom > viewBottom then
-                        delta = bottom - viewBottom
-                    end
-                    if math.abs(delta) > 0.5 then
-                        local y = node.CanvasPosition.Y + delta
-                        local maxY = math.max(0, node.AbsoluteCanvasSize.Y - viewport)
-                        node.CanvasPosition = Vector2.new(node.CanvasPosition.X, math.clamp(y, 0, maxY))
-                    end
-                end
-            end
-            node = node.Parent
-        end
+        self:_scrollToControl(control)
         local highlight = self:Create("UIStroke", {
             Name = "SearchHighlight",
             Color = self.theme.AccentColor,
@@ -51146,7 +53575,7 @@ local function favoriteRow(window, tab, entry)
     row.stroke = window:StyleElementBody(row.main)
     row.title = window:Create("TextLabel", {
         Text = row.name,
-        TextSize = 15,
+        TextSize = 14,
         TextXAlignment = Enum.TextXAlignment.Left,
         TextTruncate = Enum.TextTruncate.AtEnd,
         BackgroundTransparency = 1,
@@ -51679,9 +54108,11 @@ function Window:_revealMobileField(box)
     end
 end
 
-function Window:_initJourney()
+function Window:_buildPageSettings()
+    self.rfSettings:CreateSection({ name = "Pages and search" })
     self.rfSettings:CreateDropdown({
-        name = "Search scope",
+        name = "Search in",
+        icon = "lucide:search",
         options = { "This page", "All pages" },
         value = if self.searchScope == "all" then "All pages" else "This page",
         forgetState = true,
@@ -51705,6 +54136,9 @@ function Window:_initJourney()
             self:Navigate(self._profileManager.tab)
         end,
     })
+end
+
+function Window:_initJourney()
     -- Only scroll this window's focused field when the on-screen keyboard covers it.
     local uis = core.variables.userInputService
     self:Connect(uis.TextBoxFocused, function(box)
@@ -52226,6 +54660,8 @@ function Window:Unload()
     table.clear(self._parkSlots)
     table.clear(self._shownJobs)
     table.clear(self._heldDraws)
+    table.clear(self._popouts)
+    table.clear(self._popoutKeys)
     table.clear(self._shownDone)
     for _, key in
         {
@@ -52332,14 +54768,14 @@ local path = core.path
 local variables = core.variables
 
 -- Shared constants/helpers (see windowCore.luau)
-local collapsedSize = core.collapsedSize
-local collapsedTop = core.collapsedTop
 local maxToastWidth = core.maxToastWidth
 -- Ported from upstream Rayfield Gen2 1.2's own fix: a top-centre toast used to land at the same
--- spot the collapsed "Tap to show" pill rests at, live-overlapping it. Closed, the stack drops
+-- spot the minimised pill rests at, live-overlapping it. Closed, the stack drops
 -- to just below the pill instead; open, it sits back at its normal spot under the topbar.
 local topToastOpenPosition = UDim2.new(0.5, 0, 0, 12)
-local topToastClosedPosition = UDim2.new(0.5, 0, 0, collapsedTop.Y.Offset + collapsedSize.Y.Offset + 12)
+local function topToastClosedPosition(window): UDim2
+    return UDim2.new(0.5, 0, 0, window._pill:toastTop())
+end
 local viewportReconcileInterval = core.viewportReconcileInterval
 local fitWindowSize = core.fitWindowSize
 local fontChoices = core.fontChoices
@@ -52411,7 +54847,7 @@ function Window:ChangeTheme(theme)
     local overrides = if typeof(theme) == "table" then theme else resolveTheme(theme)
     -- the name of the built-in currently running, for the Settings gallery's tick and for the
     -- settings file; a hand-written table has no name to remember
-    self.themeName = if typeof(theme) == "string" then theme else nil
+    self.themeName = core.themeNameOf(theme)
     for name, value in overrides do
         self.theme[name] = coerceThemeValue(name, value)
     end
@@ -52576,7 +55012,7 @@ function Window:SetAcrylic(enabled, intensity)
         intensity = math.clamp(intensity / 24, 0, 1)
     end
     self._acrylic = self._acrylic or acrylic.new(self.main, self.screenGui)
-    -- nothing to frost behind the "Tap to show" pill: a rectangle of glass behind a shape that
+    -- nothing to frost behind the minimised pill: a rectangle of glass behind a shape that
     -- round only shows its corners
     self._acrylic.paused = function()
         return self.hidden == true
@@ -53520,7 +55956,7 @@ function Window:_setTopToastPosition(animate)
     if not container then
         return
     end
-    local target = if self.hidden then topToastClosedPosition else topToastOpenPosition
+    local target = if self.hidden then topToastClosedPosition(self) else topToastOpenPosition
     if animate then
         variables.tweenService:Create(container, animate, { Position = target }):Play()
     else
@@ -53546,7 +55982,7 @@ function Window:Toast(properties)
             Name = "Toasts",
             Size = UDim2.new(0, maxToastWidth, 1, -24),
             Position = if isTop
-                then (if self.hidden then topToastClosedPosition else topToastOpenPosition)
+                then (if self.hidden then topToastClosedPosition(self) else topToastOpenPosition)
                 else UDim2.new(0.5, 0, 1, -12),
             AnchorPoint = if isTop then Vector2.new(0.5, 0) else Vector2.new(0.5, 1),
             BackgroundTransparency = 1,
@@ -53783,6 +56219,7 @@ function Window:Hide()
     if self.animating or self.hidden then
         return
     end
+    self.tour:cancel()
     self:CloseInbox()
 
     -- drop out of search first so we grow back into the normal tab view on next show. tabList
@@ -53794,11 +56231,12 @@ function Window:Hide()
     self.animating = true
     self._revealing = true
     self.hidden = true
+    self:_syncPopouts()
     self.collapsedInteract.Visible = false -- re-shown once the collapse settles, below
 
     -- main morphs straight into the collapsed pill rather than handing off to a separate
     -- instance - the resize grip is parented to main too, so without this it rides along and
-    -- sits there over the "Tap to show" pill, live-caught as a stray corner glyph with nothing
+    -- sits there over the minimised pill, live-caught as a stray corner glyph with nothing
     -- to resize while hidden.
     self.resize.grip.Visible = false
 
@@ -54330,12 +56768,14 @@ function Window:_layoutContentViewport()
         then (if self._compactTouch then 54 else 70)
         else (if self._compactTouch then 102 else 134)
     self.elements.Size = UDim2.new(1 / scale, -math.round(side / scale), 1 / scale, -math.round(chromeHeight / scale))
+    -- the fade at the foot of the page covers the page, not the rail beside it
+    self.bottomFade.Position = UDim2.new(0, side, 1, 0)
+    self.bottomFade.Size = if self._compactTouch then UDim2.new(1, -side, 0, 18) else UDim2.new(1, -side, -0.093, 100)
 end
 
 function Window:_layoutTouchChrome()
     local compact = self._compactTouch
     self.topbar.Size = UDim2.new(1, 0, 0, if compact then 52 else 66)
-    self.bottomFade.Size = if compact then UDim2.new(1, 0, 0, 18) else UDim2.new(1, 0, -0.093, 100)
     for _, tab in self.tabs do
         tab:_layoutTouchPage()
     end
@@ -54414,6 +56854,9 @@ function Window:_applyWindowSize()
 
     -- a window mid-animation is already tweening toward the old size, so bank the change and
     -- let the reconcile apply it once the tween is done rather than fighting it
+    if self.hidden and self._pill then
+        self._pill:refit()
+    end
     if self.hidden or self.minimised or self.animating or self._revealing then
         self._pendingResize = self._pendingResize or changed
         return
@@ -55329,6 +57772,1349 @@ end
 return Window
 ]=====]
 
+sources["components/windowPopouts"] = [=====[
+--!nonstrict
+
+-- Copyright (c) 2026 Corridon Capital
+-- This Source Code Form is subject to the terms of the Mozilla Public
+-- License, v. 2.0. If a copy of the MPL was not distributed with this
+-- file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+-- Popouts: a Section, a Collapsible or a Panel dragged out of the window by its heading and left
+-- floating on the screen, where it stays while the window is hidden. The rows are moved, never
+-- copied: flags, callbacks, locale and theme go on working, and the element stays in its tab's list
+-- all along. Only the instances change parent.
+--
+-- What is left on the page is a slot: a slim row that says where the section went and brings it
+-- back on a click. Letting go of a panel over the window puts it back too.
+--
+-- Each panel is a ScreenGui of its own. Everything here draws in Global ZIndex order, so two panels
+-- sharing one would draw through each other.
+local core = require(script.Parent.windowCore)
+local Window = core.Window
+local variables = core.variables
+
+local utility = script.Parent.Parent.utility
+local constants = require(utility.constants)
+local functions = require(utility.functions)
+local image = require(utility.image)
+local locale = require(utility.locale)
+local hapticEngine = require(utility.HapticEngine)
+local soundEngine = require(utility.sound)
+
+local pullDistance = 9 -- how far a heading has to be dragged before it comes off
+local headerHeight = 38
+local pagePad = 4 -- over the first row, under the last
+local bottomPad = 10
+local minWidth, maxWidth = 300, 400
+local wideWidth = 560 -- a section that holds columns
+local widest = 760 -- as far as the corner can be dragged
+local columnsWidth = 440 -- the narrowest that still reads when it holds columns
+local shortest = 108 -- the heading and a row
+local smallest = 0.65 -- of its normal size: past its narrowest a panel shrinks as a whole
+local tallest = 0.72 -- of the screen, until the player says otherwise
+local gripSize = 30
+local gripImage = "rbxassetid://120997033468887" -- the window's own corner (resize.luau)
+local gripRest = 0.8
+local margin = 8 -- kept from the screen's edges
+local slotHeight = 44
+local pullIcon = "lucide:picture-in-picture-2"
+local dockIcon = "lucide:undo-2"
+
+local popInfo = TweenInfo.new(0.32, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
+local fadeInfo = TweenInfo.new(0.2, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+local leaveInfo = TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+local settleInfo = TweenInfo.new(0.28, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+local hoverInfo = TweenInfo.new(0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+
+local Popout = {}
+Popout.__index = Popout
+Popout.__type = "Popout"
+
+-- Who is where -------------------------------------------------------------------------------------
+
+local function hostOf(node)
+    return node.tab or node.host
+end
+
+local function tabOf(element)
+    local node = hostOf(element)
+    while node and node.__type ~= "Tab" do
+        node = hostOf(node)
+    end
+    return node
+end
+
+-- Whether a control is on a panel out on the screen, however deep.
+function Window:_isFloating(element): boolean
+    if not self._popouts or #self._popouts == 0 then
+        return false
+    end
+    local node = element
+    while node do
+        if node._popout then
+            return true
+        end
+        node = hostOf(node)
+    end
+    return false
+end
+
+-- Whether the hidden window hides this control with it.
+function Window:_asleep(element): boolean
+    return self.hidden and not self:_isFloating(element)
+end
+
+-- Whether the widths a control is given right now are the window opening, closing or resizing
+-- rather than its own.
+function Window:_sweeping(element): boolean
+    return (self.animating or (self.hidden and self.hasShownOnce)) and not self:_isFloating(element)
+end
+
+-- What leaves with a heading: a Section takes the rows under it, up to the next one; a card goes by
+-- itself. SubTabs fills its page, so it cannot be a row of anything else.
+local function rowsOf(owner)
+    if owner.__type ~= "Section" then
+        return { owner }
+    end
+    local rows = {}
+    local elements = owner.tab.elements or {}
+    local at = table.find(elements, owner)
+    if at then
+        for index = at + 1, #elements do
+            local element = elements[index]
+            if element.__type == "Section" or element.__type == "SubTabs" then
+                break
+            end
+            table.insert(rows, element)
+        end
+    end
+    return rows
+end
+
+function Window:_rowsOf(owner)
+    return rowsOf(owner)
+end
+
+local function hasColumns(owner): boolean
+    for _, row in rowsOf(owner) do
+        if row.__type == "Group" and row.direction == Enum.FillDirection.Horizontal and not row.compact then
+            return true
+        end
+    end
+    return false
+end
+
+local function partsOf(row)
+    local parts = { row.main }
+    if row.descriptor then
+        table.insert(parts, row.descriptor.main)
+    end
+    if row._loadHint then
+        table.insert(parts, row._loadHint.main)
+    end
+    return parts
+end
+
+-- The saved name of a panel: its tab and its own, numbered when a tab repeats one.
+local function keyOf(window, owner): string
+    if owner._popoutKey then
+        return owner._popoutKey
+    end
+    local tab = tabOf(owner)
+    local base = tostring(tab and tab.name or "") .. "/" .. tostring(owner.name)
+    local keys = window._popoutKeys
+    local key, count = base, 1
+    while keys[key] and keys[key] ~= owner do
+        count += 1
+        key = base .. " #" .. count
+    end
+    keys[key] = owner
+    owner._popoutKey = key
+    return key
+end
+
+-- The pointer ----------------------------------------------------------------------------------------
+
+-- In the space a full-screen gui's Position is in: from the screen's own corner, inset included.
+function Window:_popoutPointer(input): Vector2
+    if input and input.UserInputType == Enum.UserInputType.Touch then
+        return Vector2.new(input.Position.X, input.Position.Y) + variables.guiService:GetGuiInset()
+    end
+    return variables.userInputService:GetMouseLocation()
+end
+
+-- Call onMove every frame until the press ends, then onEnd. Returns what stops it early.
+function Window:_followPress(input, onMove, onEnd)
+    local uis = variables.userInputService
+    local connections = {}
+    local function stop()
+        for _, connection in connections do
+            self:Disconnect(connection)
+        end
+        table.clear(connections)
+    end
+    local function finish()
+        if #connections > 0 then
+            stop()
+            if onEnd then
+                onEnd()
+            end
+        end
+    end
+    table.insert(
+        connections,
+        self:Connect(variables.runService.RenderStepped, function(delta)
+            onMove(self:_popoutPointer(input), delta or 0)
+        end)
+    )
+    table.insert(
+        connections,
+        self:Connect(uis.InputEnded, function(ended)
+            local kind = ended.UserInputType
+            if ended == input or (kind == Enum.UserInputType.MouseButton1 and kind == input.UserInputType) then
+                finish()
+            end
+        end)
+    )
+    table.insert(connections, self:Connect(uis.WindowFocusReleased, finish))
+    return stop
+end
+
+local function isPress(input): boolean
+    local kind = input.UserInputType
+    return kind == Enum.UserInputType.MouseButton1 or kind == Enum.UserInputType.Touch
+end
+
+-- A gui's rectangle in the pointer's space.
+local function contains(gui, point: Vector2): boolean
+    local inset = variables.guiService:GetGuiInset()
+    local at, size = gui.AbsolutePosition + inset, gui.AbsoluteSize
+    return point.X >= at.X and point.X <= at.X + size.X and point.Y >= at.Y and point.Y <= at.Y + size.Y
+end
+
+-- Setting up ---------------------------------------------------------------------------------------
+
+function Window:_initPopouts(options)
+    self._popouts = {}
+    self._popoutKeys = setmetatable({}, { __mode = "v" })
+    self.popoutsEnabled = options ~= false
+    options = if typeof(options) == "table" then options else {}
+    self._popoutsStay = functions.readBool(options, "stay", true)
+    self._popoutsResize = functions.readBool(options, "resize", true)
+end
+
+-- Let a heading be pulled off. `press` is what takes the press, `hover` what shows the button,
+-- `inZone` narrows the press to a part of it and `place(button)` puts the button in the heading.
+function Window:_wirePopout(owner, press, hover, place, inZone)
+    if not self.popoutsEnabled or owner.popout == false or owner.tab.direction == Enum.FillDirection.Horizontal then
+        return
+    end
+    local tab = tabOf(owner)
+    if not tab or tab.neglectSelector then
+        return -- the Settings page, and controls built inside another control
+    end
+    owner._popoutReady = true
+    owner._placePopButton = place
+    keyOf(self, owner)
+
+    if self:_isTouchOnly() then
+        -- a finger on a heading scrolls the page, so a phone gets the button only
+        self:_popButton(owner)
+    else
+        self:ConnectFor(owner, hover.MouseEnter, function()
+            if self:_interactive(owner) and self:_canPullOut(owner) then
+                self:_showPopButton(owner, true)
+            end
+        end)
+        self:ConnectFor(owner, hover.MouseLeave, function()
+            self:_showPopButton(owner, false)
+        end)
+    end
+    self:ConnectFor(owner, press.InputBegan, function(input)
+        if input.UserInputType ~= Enum.UserInputType.MouseButton1 then
+            return
+        end
+        local start = self:_popoutPointer(input)
+        if (inZone and not inZone(start)) or not self:_interactive(owner) or not self:_canPullOut(owner) then
+            return
+        end
+        local stop
+        stop = self:_followPress(input, function(at)
+            if (at - start).Magnitude >= pullDistance then
+                stop()
+                self:_pullOut(owner, input, start)
+            end
+        end)
+    end)
+
+    if self.hasShownOnce then
+        task.defer(function()
+            self:_restorePopout(owner)
+        end)
+    end
+end
+
+function Window:_canPullOut(owner): boolean
+    return owner._popoutReady == true
+        and not owner._removed
+        and not self.unloaded
+        and not self._searching
+        and owner._ownPopout == nil
+        and not self:_isFloating(owner)
+        and #rowsOf(owner) > 0
+end
+
+-- The button in the heading that does it without a drag.
+function Window:_popButton(owner)
+    if owner._popButton then
+        return owner._popButton
+    end
+    local touch = self:_isTouchOnly()
+    local button = self:Create("ImageButton", {
+        Name = "PullOut",
+        Size = UDim2.fromOffset(16, 16),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        AutoButtonColor = false,
+        ImageTransparency = if touch then 0.55 else 1,
+        ZIndex = 11,
+    }, { ImageColor3 = "ContentColor" })
+    image.assign(button, "Image", pullIcon)
+    owner._popButton = button
+    owner._placePopButton(button)
+    local handle = { main = button, tooltip = "Drag out of the window", tab = owner, connections = owner.connections }
+    if not touch then
+        self:ConnectFor(owner, button.MouseEnter, function()
+            self:_reveal(button, { ImageTransparency = 0.1 }, true, hoverInfo)
+        end)
+        self:ConnectFor(owner, button.MouseLeave, function()
+            self:_reveal(button, { ImageTransparency = if owner._popHover then 0.5 else 1 }, true, hoverInfo)
+        end)
+        self:_wireTooltip(handle)
+        owner._popTooltip = handle
+    end
+    self:ConnectFor(owner, button.MouseButton1Click, function()
+        if os.clock() - (owner._pulledAt or 0) > 0.3 and self:_canPullOut(owner) then
+            hapticEngine.click()
+            soundEngine.click()
+            self:PopOut(owner)
+        end
+    end)
+    return button
+end
+
+function Window:_showPopButton(owner, shown: boolean)
+    if not shown and not owner._popButton then
+        return
+    end
+    owner._popHover = shown
+    self:_reveal(self:_popButton(owner), { ImageTransparency = if shown then 0.5 else 1 }, true, hoverInfo)
+end
+
+-- The button comes and goes with its heading.
+function Window:_revealPopButton(owner, shown: boolean, animate: boolean?)
+    if owner._popButton then
+        local rest = if self:_isTouchOnly() then 0.55 else 1
+        self:_reveal(owner._popButton, { ImageTransparency = if shown then rest else 1 }, animate)
+    end
+end
+
+-- Going out ------------------------------------------------------------------------------------------
+
+-- Off the page and into the player's hand, still held.
+function Window:_pullOut(owner, input, grabbed: Vector2)
+    local at = self:_popoutPointer(input)
+    local width = self:_popoutWidth(owner)
+    local scale = self.contentScale.Scale
+    -- held where it was grabbed, as far along the heading, unless that is past the panel's end
+    local along = math.clamp(grabbed.X - owner.main.AbsolutePosition.X, 24, math.max(width * scale - 60, 24))
+    local grab = Vector2.new(along, headerHeight * scale / 2)
+    hapticEngine.click()
+    soundEngine.click()
+    local popout = self:PopOut(owner, UDim2.fromOffset(at.X - grab.X, at.Y - grab.Y), true)
+    if popout then
+        popout:_drag(input, grab)
+    end
+end
+
+function Window:_popoutWidth(owner): number
+    local page = owner.tab.tabPage
+    local width = if page then page.AbsoluteSize.X / math.max(self.contentScale.Scale, 0.01) else 0
+    if width <= 0 then
+        width = maxWidth -- a page that was never laid out
+    end
+    local most = if hasColumns(owner) then wideWidth else maxWidth
+    local screen = self.screenGui.AbsoluteSize.X / math.max(self.contentScale.Scale, 0.01)
+    if screen > 0 then
+        most = math.min(most, screen - margin * 2)
+    end
+    return math.floor(math.clamp(width, math.min(minWidth, most), most))
+end
+
+-- Pull a Section, Collapsible or Panel out of the window. Without a position it goes beside the
+-- window, or over its far edge when the screen has no room there. Returns the panel, or nil when it
+-- cannot leave (it is out already, it has nothing under it, or popouts are off).
+function Window:PopOut(owner, position: UDim2?, held: boolean?)
+    if type(owner) ~= "table" or not self:_canPullOut(owner) then
+        return nil
+    end
+    local popout = Popout.new(self, owner)
+    popout:_moveTo(position or popout:_beside())
+    popout:_open()
+    if not held then
+        popout:_remember(true)
+    end
+    return popout
+end
+
+-- Bring every panel back into the window.
+function Window:DockAll()
+    for _, popout in table.clone(self._popouts) do
+        popout:Dock()
+    end
+end
+
+-- What the player left out last time goes back out once the window has opened.
+function Window:_restorePopouts()
+    local saved = self.settings.popouts and self.settings.popouts[self.name]
+    if type(saved) ~= "table" then
+        return
+    end
+    for key, owner in table.clone(self._popoutKeys) do
+        if saved[key] then
+            self:_restorePopout(owner)
+        end
+    end
+end
+
+function Window:_restorePopout(owner, attempt: number?)
+    local saved = self.settings.popouts and self.settings.popouts[self.name]
+    local spot = saved and saved[keyOf(self, owner)]
+    if self.unloaded or not self.popoutsEnabled or type(spot) ~= "table" or spot.out ~= true then
+        return
+    end
+    if self.tour and self.tour.active then
+        return -- the tour puts them back out when it ends
+    end
+    if self:_canPullOut(owner) then
+        self:PopOut(owner, UDim2.fromOffset(spot.X, spot.Y))
+    elseif (attempt or 1) < 6 and not owner._removed and not owner._ownPopout then
+        -- its rows are still on their way (a tab that builds itself a piece at a time)
+        task.delay(0.5, function()
+            self:_restorePopout(owner, (attempt or 1) + 1)
+        end)
+    end
+end
+
+-- Everything back in for a while, without forgetting where it was: the tour points at the window.
+function Window:_suspendPopouts()
+    for _, popout in table.clone(self._popouts) do
+        popout:Dock(true, true)
+    end
+end
+
+-- The window was hidden or came back.
+function Window:_syncPopouts()
+    for _, popout in self._popouts do
+        popout:_syncShown()
+    end
+end
+
+-- A tab is going away: so do the panels its sections are on.
+function Window:_dropPopouts(tab)
+    for _, popout in table.clone(self._popouts) do
+        if tabOf(popout.owner) == tab then
+            popout:_destroy()
+        end
+    end
+end
+
+-- Newest on top. Kept between the window's own layer and a popup's.
+function Window:_raisePopout(popout)
+    local index = table.find(self._popouts, popout)
+    if index then
+        table.remove(self._popouts, index)
+        table.insert(self._popouts, popout)
+    end
+    for order, other in self._popouts do
+        other.gui.DisplayOrder = constants.displayOrder.popout + math.min(order, 60)
+    end
+end
+
+-- Where what floats over a panel goes (a tooltip, a colour picker): over all of them.
+function Window:_popoutTop()
+    if not self._popoutTopGui then
+        self._popoutTopGui = self:_popoutGui(constants.displayOrder.popoutTop)
+    end
+    return self._popoutTopGui
+end
+
+function Window:_popoutGui(order: number)
+    return self:Create("ScreenGui", {
+        Name = variables.httpService:GenerateGUID(false),
+        IgnoreGuiInset = true,
+        ResetOnSpawn = false,
+        DisplayOrder = order,
+        ZIndexBehavior = Enum.ZIndexBehavior.Global,
+        AutoLocalize = false,
+
+        Parent = variables.guiContainer,
+    })
+end
+
+-- The panel -------------------------------------------------------------------------------------------
+
+function Popout.new(window, owner)
+    local self = setmetatable({
+        window = window,
+        owner = owner,
+        host = owner.tab,
+        rows = {},
+        connections = {},
+        width = window:_popoutWidth(owner),
+        height = headerHeight,
+        zoom = 1, -- its own scale, on top of the window's
+        tall = nil :: number?, -- the height the player gave it; nil is as tall as its rows
+        position = Vector2.zero, -- where it is
+        rest = Vector2.zero, -- where it was put: it moves off it only while it would not fit there
+    }, Popout)
+
+    self.natural = self.width
+    -- the size a panel can be before it has to shrink as a whole
+    self.narrowest = math.min(if hasColumns(owner) then columnsWidth else minWidth, self.natural)
+    self:_readSize()
+    self.height = self:_guessHeight()
+    self:_build()
+    owner._ownPopout = self
+    self.host._popoutOwners = self.host._popoutOwners or {}
+    table.insert(self.host._popoutOwners, self)
+    table.insert(window._popouts, self)
+    self:_buildSlot()
+    self:_sync()
+    window:_raisePopout(self)
+    -- the page closes over the gap now rather than a frame later, so nothing jumps
+    window:_layoutBlocks(self.host)
+    return self
+end
+
+-- How tall its rows are on the page: the panel has its size from the first frame, before Roblox lays
+-- them out in it.
+function Popout:_guessHeight(): number
+    local top, bottom = math.huge, 0
+    for _, row in rowsOf(self.owner) do
+        for _, part in partsOf(row) do
+            if part.Visible and part.AbsoluteSize.Y > 0 then
+                top = math.min(top, part.AbsolutePosition.Y)
+                bottom = math.max(bottom, part.AbsolutePosition.Y + part.AbsoluteSize.Y)
+            end
+        end
+    end
+    local rows = if bottom > top then (bottom - top) / math.max(self.window.contentScale.Scale, 0.01) else 0
+    local height = headerHeight + pagePad + math.ceil(rows) + bottomPad
+    return if self.tall then math.min(self.tall, height) else height
+end
+
+-- The size the player left this panel at, on this screen.
+function Popout:_readSize()
+    local window = self.window
+    local saved = window.settings.popouts and window.settings.popouts[window.name]
+    local spot = saved and saved[keyOf(window, self.owner)]
+    if type(spot) ~= "table" or not window._popoutsResize then
+        return
+    end
+    if spot.W then
+        local screen = window.screenGui.AbsoluteSize.X / math.max(window.contentScale.Scale, 0.01)
+        local most = if screen > 0 then math.min(widest, screen - margin * 2) else widest
+        self.width = math.clamp(spot.W, math.min(self.narrowest, most), math.max(most, self.narrowest))
+    end
+    if spot.Zoom then
+        self.zoom = math.clamp(spot.Zoom, smallest, 1)
+    end
+    if spot.H then
+        self.tall = math.max(spot.H, shortest)
+    end
+end
+
+-- What everything in it is drawn at.
+function Popout:_scale(): number
+    return math.max(self.window.contentScale.Scale * self.zoom, 0.01)
+end
+
+function Popout:_build()
+    local window = self.window
+    local owner = self.owner
+    self.gui = window:_popoutGui(constants.displayOrder.popout)
+
+    self.frame = window:Create("Frame", {
+        Name = tostring(owner.name),
+        Size = UDim2.fromOffset(self.width, self.height),
+        BorderSizePixel = 0,
+        BackgroundColor3 = Color3.new(1, 1, 1),
+        BackgroundTransparency = 1,
+        Active = true,
+
+        Parent = self.gui,
+    })
+    window:Create("UIGradient", {
+        Rotation = 270,
+        Offset = Vector2.new(0, -0.1),
+        Parent = self.frame,
+    }, { Color = { "WindowColor", functions.toColorSequence } })
+    window:Create("UICorner", { CornerRadius = UDim.new(0, 12), Parent = self.frame })
+    self.stroke = window:Create("UIStroke", {
+        Thickness = 1,
+        Transparency = 1,
+        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+        Parent = self.frame,
+    }, { Color = "SurfaceStroke" })
+    self.shadow = window:CreateGlow(self.frame, "ShadowColor", 24, 1)
+    self.scale = window:Create("UIScale", { Scale = self:_scale(), Parent = self.frame })
+    window:ConnectFor(self, window.contentScale:GetPropertyChangedSignal("Scale"), function()
+        self.scale.Scale = self:_scale()
+        self:_fit()
+    end)
+
+    -- the heading: what it is, and the way back
+    self.header = window:Create("Frame", {
+        Name = "Header",
+        Size = UDim2.new(1, 0, 0, headerHeight),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        Active = true,
+
+        Parent = self.frame,
+    })
+    local isSection = owner.__type == "Section"
+    local tab = tabOf(owner)
+    -- a card brings its own name along, so its panel is headed by the tab it came from
+    local name = if isSection then owner.name else tab.name
+    local icon = if isSection then owner.icon else tab.icon
+    local left = 14
+    if icon then
+        self.icon = window:Create("ImageLabel", {
+            AnchorPoint = Vector2.new(0, 0.5),
+            Position = UDim2.new(0, left, 0.5, 0),
+            Size = UDim2.fromOffset(16, 16),
+            BackgroundTransparency = 1,
+            BorderSizePixel = 0,
+            ImageTransparency = 1,
+            Parent = self.header,
+        }, { ImageColor3 = "ContentColor" })
+        image.assign(self.icon, "Image", icon)
+        left += 16 + 8
+    end
+    self.title = window:Create("TextLabel", {
+        Text = locale.t(name),
+        Position = UDim2.fromOffset(left, 0),
+        Size = UDim2.new(1, -(left + 44), 1, 0),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        TextSize = 15,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+        TextTransparency = 1,
+        Parent = self.header,
+    }, { TextColor3 = "ContentColor", FontFace = "TitleFont" })
+
+    self.dockButton = window:Create("TextButton", {
+        Name = "Dock",
+        AnchorPoint = Vector2.new(1, 0.5),
+        Position = UDim2.new(1, -6, 0.5, 0),
+        Size = UDim2.fromOffset(30, 30),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        AutoButtonColor = false,
+        Text = "",
+        ZIndex = 3,
+        Parent = self.header,
+    }, { BackgroundColor3 = "ContentColor" })
+    window:Create("UICorner", { CornerRadius = UDim.new(0, 8), Parent = self.dockButton })
+    self.dockGlyph = window:Create("ImageLabel", {
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.fromScale(0.5, 0.5),
+        Size = UDim2.fromOffset(16, 16),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        ImageTransparency = 1,
+        ZIndex = 4,
+        Parent = self.dockButton,
+    }, { ImageColor3 = "ContentColor" })
+    image.assign(self.dockGlyph, "Image", dockIcon)
+    window:ConnectFor(self, self.dockButton.MouseEnter, function()
+        window:_reveal(self.dockButton, { BackgroundTransparency = 0.92 }, true, hoverInfo)
+        window:_reveal(self.dockGlyph, { ImageTransparency = 0 }, true, hoverInfo)
+    end)
+    window:ConnectFor(self, self.dockButton.MouseLeave, function()
+        window:_reveal(self.dockButton, { BackgroundTransparency = 1 }, true, hoverInfo)
+        window:_reveal(self.dockGlyph, { ImageTransparency = 0.4 }, true, hoverInfo)
+    end)
+    window:ConnectFor(self, self.dockButton.MouseButton1Click, function()
+        hapticEngine.click()
+        soundEngine.click()
+        self:Dock()
+    end)
+    self.dockTip = {
+        window = window,
+        main = self.dockButton,
+        tooltip = "Bring back",
+        tab = self.host,
+        _popout = self,
+        connections = self.connections,
+    }
+    window:_wireTooltip(self.dockTip)
+
+    self.page = window:Create("ScrollingFrame", {
+        Name = "Rows",
+        Position = UDim2.fromOffset(0, headerHeight),
+        Size = UDim2.new(1, 0, 1, -headerHeight),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        AutomaticCanvasSize = Enum.AutomaticSize.Y,
+        CanvasSize = UDim2.new(),
+        ScrollBarThickness = 0, -- 3 once there is something to scroll
+        ScrollBarImageTransparency = 0.7,
+        ScrollingDirection = Enum.ScrollingDirection.Y,
+
+        Parent = self.frame,
+    }, { ScrollBarImageColor3 = "ContentColor" })
+    self.layout = window:Create("UIListLayout", {
+        Padding = UDim.new(0, core.blockGap),
+        FillDirection = Enum.FillDirection.Vertical,
+        HorizontalAlignment = Enum.HorizontalAlignment.Center,
+        SortOrder = Enum.SortOrder.LayoutOrder,
+        Parent = self.page,
+    })
+    window:Create("UIPadding", {
+        PaddingTop = UDim.new(0, pagePad),
+        PaddingBottom = UDim.new(0, bottomPad),
+        Parent = self.page,
+    })
+    -- the host the blocks are laid out for: the page's own fields and nothing else
+    self.float = { tabPage = self.page, elements = self.rows }
+
+    window:ConnectFor(self, self.layout:GetPropertyChangedSignal("AbsoluteContentSize"), function()
+        self:_fit()
+    end)
+    window:ConnectFor(self, self.gui:GetPropertyChangedSignal("AbsoluteSize"), function()
+        self:_fit()
+        self:_moveTo(self.rest)
+    end)
+    window:ConnectFor(self, self.frame.InputBegan, function(input)
+        if isPress(input) then
+            window:_raisePopout(self)
+        end
+    end)
+    window:ConnectFor(self, self.header.InputBegan, function(input)
+        if isPress(input) and not self.dragging then
+            local at = window:_popoutPointer(input)
+            self:_drag(input, at - self.position)
+        end
+    end)
+    if window._popoutsResize then
+        self:_buildGrip()
+    end
+end
+
+-- The corner that sizes it, drawn like the window's own.
+function Popout:_buildGrip()
+    local window = self.window
+    local size = if window:_isTouchOnly() then gripSize * 1.4 else gripSize
+    self.grip = window:Create("TextButton", {
+        Name = "ResizeGrip",
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.fromScale(1, 1),
+        Size = UDim2.fromOffset(size, size),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        AutoButtonColor = false,
+        Text = "",
+        ZIndex = constants.zIndex.resizeGrip,
+        Parent = self.frame,
+    })
+    -- the stroke sits off the middle of its own picture, towards the corner
+    self.gripGlyph = window:Create("ImageLabel", {
+        Name = "Glyph",
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.new(0.5, -6, 0.5, -6),
+        Size = UDim2.fromOffset(62, 62),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        Image = gripImage,
+        ImageTransparency = 1,
+        ZIndex = constants.zIndex.resizeGrip,
+        Parent = self.grip,
+    }, { ImageColor3 = "ContentColor" })
+    window:ConnectFor(self, self.grip.MouseEnter, function()
+        if not self.dragging then
+            window:_reveal(self.gripGlyph, { ImageTransparency = 0.3 }, true, hoverInfo)
+        end
+    end)
+    window:ConnectFor(self, self.grip.MouseLeave, function()
+        if not self.dragging then
+            window:_reveal(self.gripGlyph, { ImageTransparency = gripRest }, true, hoverInfo)
+        end
+    end)
+    window:ConnectFor(self, self.grip.InputBegan, function(input)
+        if not isPress(input) or self.dragging or self.closed then
+            return
+        end
+        window:_raisePopout(self)
+        if os.clock() - (self._gripPressedAt or 0) < 0.4 then
+            self._gripPressedAt = nil
+            self:_resetSize()
+        else
+            self._gripPressedAt = os.clock()
+            self:_resize(input)
+        end
+    end)
+end
+
+-- What the page keeps in the section's place.
+function Popout:_buildSlot()
+    local window = self.window
+    local owner = self.owner
+    local slot = window:Create("TextButton", {
+        Name = "PulledOut",
+        Size = UDim2.new(1, -20, 0, slotHeight),
+        BackgroundTransparency = 0.97,
+        BorderSizePixel = 0,
+        AutoButtonColor = false,
+        Text = "",
+        Parent = self.host.tabPage,
+    }, { BackgroundColor3 = "ContentColor" })
+    window:Create("UICorner", { Parent = slot }, { CornerRadius = "ElementCornerRadius" })
+    local stroke = window:Create("UIStroke", {
+        Transparency = 0.88,
+        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+        Parent = slot,
+    }, { Color = "ContentColor" })
+    local glyph = window:Create("ImageLabel", {
+        AnchorPoint = Vector2.new(0, 0.5),
+        Position = UDim2.new(0, constants.elementInset, 0.5, 0),
+        Size = UDim2.fromOffset(16, 16),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        ImageTransparency = 0.5,
+        ZIndex = 2,
+        Parent = slot,
+    }, { ImageColor3 = "ContentColor" })
+    image.assign(glyph, "Image", pullIcon)
+    window:Create("TextLabel", {
+        Text = if owner.__type == "Section" then locale.t("Out on the screen") else locale.t(owner.name),
+        Position = UDim2.fromOffset(constants.elementInset + 16 + constants.elementIconGap, 0),
+        Size = UDim2.new(1, -(constants.elementInset * 2 + 24 + 96), 1, 0),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        TextSize = 15,
+        TextTransparency = 0.45,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+        ZIndex = 2,
+        Parent = slot,
+    }, { TextColor3 = "ContentColor", FontFace = "Font" })
+    local action = window:Create("TextLabel", {
+        AnchorPoint = Vector2.new(1, 0),
+        Position = UDim2.new(1, -constants.elementInset, 0, 0),
+        Size = UDim2.new(0, 96, 1, 0),
+        Text = locale.t("Bring back"),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        TextSize = 14,
+        TextTransparency = 0.2,
+        TextXAlignment = Enum.TextXAlignment.Right,
+        ZIndex = 2,
+        Parent = slot,
+    }, { TextColor3 = "AccentStroke", FontFace = "TitleFont" })
+
+    window:ConnectFor(self, slot.MouseEnter, function()
+        window:_reveal(slot, { BackgroundTransparency = 0.94 }, true, hoverInfo)
+        window:_reveal(action, { TextTransparency = 0 }, true, hoverInfo)
+    end)
+    window:ConnectFor(self, slot.MouseLeave, function()
+        window:_reveal(slot, { BackgroundTransparency = 0.97 }, true, hoverInfo)
+        window:_reveal(action, { TextTransparency = 0.2 }, true, hoverInfo)
+    end)
+    window:ConnectFor(self, slot.MouseButton1Click, function()
+        if window:_interactive() then
+            hapticEngine.click()
+            soundEngine.click()
+            self:Dock()
+        end
+    end)
+    self.slot = { __type = "PopoutSlot", main = slot, stroke = stroke }
+    self:_orderSlot()
+end
+
+-- In the card's own place, or right under the section's heading.
+function Popout:_orderSlot()
+    self.slot.main.LayoutOrder = self.owner.main.LayoutOrder + (if self.owner.__type == "Section" then 6 else 0)
+end
+
+-- The rows ------------------------------------------------------------------------------------------
+
+-- The panel follows the page's list: a row added to the section later joins it out here, one moved
+-- to another section goes home.
+function Popout:_sync()
+    if self.closed then
+        return
+    end
+    local rows = rowsOf(self.owner)
+    local wanted = {}
+    for _, row in rows do
+        wanted[row] = true
+        if row._popout ~= self then
+            self:_take(row)
+        else
+            for _, part in partsOf(row) do
+                if part.Parent ~= self.page then
+                    part.Parent = self.page -- a description that came later
+                end
+            end
+        end
+    end
+    for _, row in self.rows do
+        if not wanted[row] and not row._removed then
+            self:_return(row)
+        end
+    end
+    self.rows = rows
+    self.float.elements = rows
+    self.window:_layoutBlocks(self.float)
+    self:_syncShown()
+    self:_fit()
+end
+
+function Popout:_take(row)
+    if row._ownPopout and row._ownPopout ~= self then
+        row._ownPopout:Dock(true) -- a card of this section that was out by itself
+        if row._popout == self then
+            return -- laying the page out again already brought it here
+        end
+    end
+    row._popout = self
+    for _, part in partsOf(row) do
+        part.Parent = self.page
+    end
+    -- Out here a row does not fade with the window or its tab. Shadowed on the row itself: not
+    -- every element shares one wrapper for this.
+    local own = rawget(row, "_setShown")
+    local setShown = row._setShown
+    row._popoutOwnShown = own
+    row._setShown = function(target, shown, animate)
+        if shown or target._userHidden then
+            setShown(target, shown, animate)
+        end
+    end
+    row:_setShown(true, not self.window.hidden)
+end
+
+function Popout:_return(row)
+    local window = self.window
+    row._popout = nil
+    row._setShown = row._popoutOwnShown
+    row._popoutOwnShown = nil
+    local page = self.host.tabPage
+    if not page then
+        return
+    end
+    for _, part in partsOf(row) do
+        part.Parent = page
+    end
+    if window.hidden then
+        row:_setShown(false, false)
+    end
+end
+
+-- As tall as its rows, up to most of the screen; past that it scrolls.
+function Popout:_fit()
+    if self.closed then
+        return
+    end
+    local scale = math.max(self.scale.Scale, 0.01)
+    local rows = math.ceil(self.layout.AbsoluteContentSize.Y / scale - 0.01)
+    if rows <= 0 then
+        return -- not laid out yet
+    end
+    local height = headerHeight + pagePad + rows + bottomPad
+    self._full = height
+    if self.tall then
+        height = math.min(height, self.tall)
+    end
+    local screen = self.gui.AbsoluteSize.Y
+    if screen > 0 then
+        local most = if self.tall then screen - margin * 2 else screen * tallest
+        height = math.min(height, math.floor(most / self:_scale()))
+    end
+    if math.abs(height - self.height) < 1.5 and self._fitted then
+        return
+    end
+    self._fitted = true
+    self.height = height
+    self.frame.Size = UDim2.fromOffset(self.width, height)
+    self.page.ScrollBarThickness = if headerHeight + pagePad + rows + bottomPad > height + 1 then 3 else 0
+    if not self.dragging then
+        self:_moveTo(self.rest)
+    end
+end
+
+function Popout:_syncShown()
+    local window = self.window
+    local any = false
+    for _, row in self.rows do
+        if row.main and window:_logicallyVisible(row.main) then
+            any = true
+            break
+        end
+    end
+    self.gui.Enabled = any and (window._popoutsStay or not window.hidden)
+end
+
+-- Where it is -----------------------------------------------------------------------------------------
+
+function Popout:_size(): Vector2
+    return Vector2.new(self.width, self.height) * self:_scale()
+end
+
+function Popout:_clamped(position: Vector2): Vector2
+    local screen = self.gui.AbsoluteSize
+    if screen.X <= 0 or screen.Y <= 0 then
+        return position
+    end
+    local size = self:_size()
+    return Vector2.new(
+        math.clamp(position.X, margin, math.max(margin, screen.X - size.X - margin)),
+        math.clamp(position.Y, margin, math.max(margin, screen.Y - size.Y - margin))
+    )
+end
+
+function Popout:_moveTo(position, animate: boolean?)
+    if typeof(position) == "UDim2" then
+        position = Vector2.new(position.X.Offset, position.Y.Offset)
+    end
+    self.rest = position
+    self.position = self:_clamped(position)
+    local target = UDim2.fromOffset(self.position.X, self.position.Y)
+    if animate then
+        variables.tweenService:Create(self.frame, settleInfo, { Position = target }):Play()
+    else
+        self.frame.Position = target
+    end
+end
+
+-- Beside the window: to its right, to its left, or along the screen's right edge when neither has
+-- the room. Under the panels already there.
+function Popout:_beside(): Vector2
+    local window = self.window
+    local inset = variables.guiService:GetGuiInset()
+    local screen = window.screenGui.AbsoluteSize
+    local main = window.main
+    local at, size = main.AbsolutePosition + inset, main.AbsoluteSize
+    local own = self:_size()
+    local columns = {}
+    if at.X + size.X + 12 + own.X <= screen.X - margin then
+        table.insert(columns, at.X + size.X + 12)
+    end
+    if at.X - 12 - own.X >= margin then
+        table.insert(columns, at.X - 12 - own.X)
+    end
+    table.insert(columns, screen.X - own.X - margin)
+
+    for _, x in columns do
+        local y = at.Y
+        for _ = 1, #window._popouts do
+            for _, other in window._popouts do
+                if other ~= self then
+                    local position, taken = other.position, other:_size()
+                    local across = x < position.X + taken.X and position.X < x + own.X
+                    if across and y < position.Y + taken.Y and position.Y < y + own.Y then
+                        y = position.Y + taken.Y + 10
+                    end
+                end
+            end
+        end
+        if y + own.Y <= screen.Y - margin or x == columns[#columns] then
+            return Vector2.new(x, y)
+        end
+    end
+    return at
+end
+
+-- Whether letting go here puts it back: over its slot, or anywhere on a window that leaves room
+-- beside it. On a phone the window is the screen, so only the slot counts.
+function Popout:_overHome(at: Vector2): boolean
+    local window = self.window
+    if window.hidden or window.minimised then
+        return false
+    end
+    local main = window.main
+    if not contains(main, at) then
+        return false
+    end
+    local tab = tabOf(self.owner)
+    if window.selectedTab == tab and contains(self.slot.main, at) then
+        return true
+    end
+    local screen, size = window.screenGui.AbsoluteSize, main.AbsoluteSize
+    return screen.X > 0 and size.X * size.Y < screen.X * screen.Y * 0.6
+end
+
+function Popout:_showHome(over: boolean)
+    local window = self.window
+    local theme = window.theme
+    window:_reveal(self.slot.stroke, {
+        Transparency = if over then 0.15 else 0.88,
+        Color = if over then theme.AccentStroke else theme.ContentColor,
+    }, true, hoverInfo)
+    window:_reveal(self.stroke, { Color = if over then theme.AccentStroke else theme.SurfaceStroke }, true, hoverInfo)
+end
+
+function Popout:_drag(input, grab: Vector2)
+    local window = self.window
+    local owner = self.owner
+    window:_raisePopout(self)
+    self.dragging = true
+    owner._pulledAt = math.huge
+    window:_reveal(self.stroke, { Transparency = 0.35 }, true, hoverInfo)
+    local goal = self.position
+    local over = false
+    local moved = false
+    local start = window:_popoutPointer(input)
+    self._stopDrag = window:_followPress(input, function(at, delta)
+        moved = moved or (at - start).Magnitude > 3
+        goal = self:_clamped(at - grab)
+        -- a touch of weight: it catches up with the pointer in a few frames
+        local now = self.position:Lerp(goal, 1 - math.exp(-delta * 32))
+        self.position = now
+        self.frame.Position = UDim2.fromOffset(now.X, now.Y)
+        local home = self:_overHome(at)
+        if home ~= over then
+            over = home
+            self:_showHome(over)
+        end
+    end, function()
+        self.dragging = false
+        owner._pulledAt = os.clock()
+        if self.closed then
+            return
+        end
+        window:_reveal(self.stroke, { Transparency = 0.8 }, true, hoverInfo)
+        if over then
+            self:_showHome(false)
+            self:Dock()
+            return
+        end
+        self:_moveTo(goal, true)
+        if moved then
+            self:_remember(true)
+        end
+    end)
+end
+
+-- How big it is ----------------------------------------------------------------------------------------
+
+-- Take a size in pixels of the screen. Narrower than its rows can read, it stops losing width and
+-- shrinks as a whole; `tall` is left out while only the width is being changed.
+function Popout:_setSize(size: Vector2, tall: boolean)
+    local base = math.max(self.window.contentScale.Scale, 0.01)
+    local width = size.X / base
+    self.width = math.floor(math.clamp(width, self.narrowest, math.max(widest, self.narrowest)))
+    self.zoom = math.clamp(width / self.narrowest, smallest, 1)
+    self.scale.Scale = self:_scale()
+    if tall then
+        local height = size.Y / self:_scale()
+        -- dragged past its last row it goes back to following its rows
+        self.tall = if height >= (self._full or math.huge) - 4 then nil else math.floor(math.max(height, shortest))
+    end
+    self.frame.Size = UDim2.fromOffset(self.width, self.height)
+    self._fitted = false
+    self:_fit()
+end
+
+function Popout:_resize(input)
+    local window = self.window
+    self.dragging = true
+    window:_hideTooltip()
+    window:_reveal(self.stroke, { Transparency = 0.35 }, true, hoverInfo)
+    window:_reveal(self.gripGlyph, { ImageTransparency = 0 }, true, hoverInfo)
+    local start = window:_popoutPointer(input)
+    local from, startTall = self:_size(), self.tall
+    local wide, tall = false, false
+    self._stopDrag = window:_followPress(input, function(at)
+        local moved = at - start
+        wide = wide or math.abs(moved.X) > 3
+        tall = tall or math.abs(moved.Y) > 3
+        if not wide and not tall then
+            return
+        end
+        self._gripPressedAt = nil -- a drag, not the first half of a double click
+        local screen = self.gui.AbsoluteSize
+        local size = from + moved
+        if screen.X > 0 and screen.Y > 0 then
+            local room = screen - self.position - Vector2.new(margin, margin)
+            size = Vector2.new(math.min(size.X, room.X), math.min(size.Y, room.Y))
+        end
+        if not tall then
+            self.tall = startTall
+        end
+        self:_setSize(Vector2.new(if wide then size.X else from.X, size.Y), tall)
+    end, function()
+        self.dragging = false
+        if self.closed then
+            return
+        end
+        window:_reveal(self.stroke, { Transparency = 0.8 }, true, hoverInfo)
+        window:_reveal(self.gripGlyph, { ImageTransparency = gripRest }, true, hoverInfo)
+        self:_moveTo(self.position)
+        if wide or tall then
+            self:_remember(true)
+        end
+    end)
+end
+
+-- Two clicks on the corner: the size it came out with.
+function Popout:_resetSize()
+    self.width, self.zoom, self.tall = self.natural, 1, nil
+    self.scale.Scale = self:_scale()
+    self.frame.Size = UDim2.fromOffset(self.width, self.height)
+    self._fitted = false
+    self:_fit()
+    self:_remember(true)
+end
+
+-- Coming and going ------------------------------------------------------------------------------------
+
+function Popout:_open()
+    local window = self.window
+    local scale = self:_scale()
+    self.scale.Scale = scale * 0.94
+    variables.tweenService:Create(self.scale, popInfo, { Scale = scale }):Play()
+    window:_reveal(self.frame, { BackgroundTransparency = 0 }, true, fadeInfo)
+    window:_reveal(self.stroke, { Transparency = 0.8 }, true, fadeInfo)
+    window:_reveal(self.shadow, { Transparency = 0.45 }, true, fadeInfo)
+    window:_reveal(self.title, { TextTransparency = 0 }, true, fadeInfo)
+    window:_reveal(self.icon, { ImageTransparency = 0 }, true, fadeInfo)
+    window:_reveal(self.dockGlyph, { ImageTransparency = 0.4 }, true, fadeInfo)
+    window:_reveal(self.gripGlyph, { ImageTransparency = gripRest }, true, fadeInfo)
+end
+
+-- Put it back in the window. `skipAnimation` drops the fade; `keep` leaves it saved as out.
+function Popout:Dock(skipAnimation: boolean?, keep: boolean?)
+    if self.closed then
+        return
+    end
+    local window = self.window
+    self.closed = true
+    if self._stopDrag then
+        self._stopDrag()
+    end
+    require(utility.colorSwatch).close(window)
+    window:_hideTooltip()
+    if not keep then
+        self:_remember(false)
+    end
+    for _, row in self.rows do
+        if not row._removed then
+            self:_return(row)
+        end
+    end
+    self:_forget()
+    if self.slot then
+        window:DestroySubtree(self.slot.main)
+    end
+    window:_layoutBlocks(self.host)
+    if skipAnimation then
+        window:DestroySubtree(self.gui)
+        return
+    end
+    window:_reveal(self.frame, { BackgroundTransparency = 1 }, true, leaveInfo)
+    window:_reveal(self.stroke, { Transparency = 1 }, true, leaveInfo)
+    window:_reveal(self.shadow, { Transparency = 1 }, true, leaveInfo)
+    window:_reveal(self.title, { TextTransparency = 1 }, true, leaveInfo)
+    window:_reveal(self.icon, { ImageTransparency = 1 }, true, leaveInfo)
+    window:_reveal(self.dockGlyph, { ImageTransparency = 1 }, true, leaveInfo)
+    window:_reveal(self.gripGlyph, { ImageTransparency = 1 }, true, leaveInfo)
+    variables.tweenService:Create(self.scale, leaveInfo, { Scale = self.scale.Scale * 0.96 }):Play()
+    task.delay(leaveInfo.Time or 0, function()
+        if not window.unloaded then
+            window:DestroySubtree(self.gui)
+        end
+    end)
+end
+
+-- Gone with its rows: their tab was removed.
+function Popout:_destroy()
+    self.closed = true
+    if self._stopDrag then
+        self._stopDrag()
+    end
+    self:_forget()
+    self.window:DestroySubtree(self.gui)
+end
+
+function Popout:_forget()
+    local window = self.window
+    self.owner._ownPopout = nil
+    self.float._removed = true
+    if window._blockHosts then
+        window._blockHosts[self.float] = nil
+    end
+    for _, list in { window._popouts, self.host._popoutOwners } do
+        local index = table.find(list, self)
+        if index then
+            table.remove(list, index)
+        end
+    end
+    for _, connection in self.connections do
+        window:Disconnect(connection)
+    end
+    table.clear(self.connections)
+end
+
+-- Saved with its size, which outlives a trip back into the window.
+function Popout:_remember(out: boolean)
+    local window = self.window
+    local settings = window.settings
+    settings.popouts = settings.popouts or {}
+    local saved = settings.popouts[window.name] or {}
+    settings.popouts[window.name] = saved
+    local sized = self.width ~= self.natural or self.zoom < 1 or self.tall ~= nil
+    saved[keyOf(window, self.owner)] = if out or sized
+        then {
+            X = math.floor(self.rest.X),
+            Y = math.floor(self.rest.Y),
+            out = out,
+            W = if self.width ~= self.natural then self.width else nil,
+            H = self.tall,
+            Zoom = if self.zoom < 1 then math.floor(self.zoom * 100 + 0.5) / 100 else nil,
+        }
+        else nil
+    window:SaveSettings()
+end
+
+-- Whether a control is on this panel, however deep.
+function Popout:Holds(control): boolean
+    local node = control
+    while node do
+        if node._popout == self then
+            return true
+        end
+        node = hostOf(node)
+    end
+    return false
+end
+
+-- To the front, with a blink of its edge: where a search result or RevealControl points.
+function Popout:Pulse()
+    local window = self.window
+    window:_raisePopout(self)
+    self.stroke.Transparency = 0
+    window:_reveal(self.stroke, { Transparency = 0.8 }, true, TweenInfo.new(1, Enum.EasingStyle.Quint))
+end
+
+return Window
+]=====]
+
 sources["components/windowSettings"] = [=====[
 --!nonstrict
 
@@ -55346,11 +59132,31 @@ local variables = core.variables
 local soundEngine = core.soundEngine
 local fontOptionNames = core.fontOptionNames
 
+-- "Replay tour", there only when there is one. A tour set after the window was made still gets its
+-- button in the same place.
+function Window:_addTourButton()
+    if self._tourButton or not self.tourSteps then
+        return
+    end
+    self._tourButton = self.rfSettings:CreateButton({
+        name = "Replay tour",
+        icon = "lucide:compass",
+        description = "Show the guided tour again.",
+        callback = function()
+            self:StartTour()
+        end,
+    })
+    local at = self._resizableToggle and table.find(self.rfSettings.elements, self._resizableToggle)
+    if at then
+        self._tourButton:MoveTo(at)
+    end
+end
+
 function Window:_buildSettingsUI()
     self.rfSettings:CreateSection({ name = "General" })
 
     self.rfSettings:CreateKeybind({
-        name = "Toggle Keybind",
+        name = "Toggle keybind",
         -- was constants.icons.search - a leftover mismatch (a magnifying glass for a keybind
         -- setting), fixed to an icon that actually matches what this does.
         icon = "lucide:keyboard",
@@ -55400,7 +59206,7 @@ function Window:_buildSettingsUI()
 
     if self._showSoundEffectsToggle then
         self.rfSettings:CreateToggle({
-            name = "Sound Effects",
+            name = "Sound effects",
             icon = "lucide:volume-2",
             description = "A soft click as you interact with toggles, buttons, and tabs.",
             value = self.settings.soundEffects,
@@ -55417,7 +59223,7 @@ function Window:_buildSettingsUI()
     -- reproduce a bug with it on. Captured into self._debugLoggingToggleControl so the F9
     -- shortcut can push its own toggles back into this control without it drifting out of sync.
     self._debugLoggingToggleControl = self.rfSettings:CreateToggle({
-        name = "Debug Logging (F9)",
+        name = "Debug logging (F9)",
         icon = "lucide:bug",
         description = "Prints extra diagnostic output to the console - turn this on if a dev asked you to reproduce a bug.",
         value = self.settings.debugLogging,
@@ -55436,7 +59242,6 @@ function Window:_buildSettingsUI()
     -- never offered anywhere, and are in the list now.
     self.themeGallery = self.rfSettings:_register(require(script.Parent.themegallery).new(self.rfSettings, {
         name = "Color theme",
-        value = self.themeLabelFor and self.themeLabelFor[self.themeName or "default"] or "Default",
         themes = {
             { label = "Default", theme = "default" },
             { label = "Ocean", theme = "ocean" },
@@ -55447,7 +59252,7 @@ function Window:_buildSettingsUI()
             { label = "Amethyst", theme = "amethyst" },
             { label = "Midnight", theme = "midnight" },
             { label = "Frost", theme = "frost" },
-            { label = "High Contrast", theme = "highcontrast" },
+            { label = "High contrast", theme = "highcontrast" },
         },
         callback = function(theme)
             self:ChangeTheme(theme)
@@ -55499,8 +59304,10 @@ function Window:_buildSettingsUI()
         end,
     })
 
+    self:_buildBackgroundSettings()
+
     self._uiScaleSlider = self.rfSettings:CreateSlider({
-        name = "UI Scale",
+        name = "UI scale",
         icon = "lucide:scale",
         range = { 85, 115 },
         value = self:_contentScalePercent(),
@@ -55526,6 +59333,8 @@ function Window:_buildSettingsUI()
         end,
     })
 
+    self:_buildDensitySettings()
+
     self.rfSettings:CreateSection({ name = "Window" })
 
     self.rfSettings:CreateToggle({
@@ -55544,7 +59353,7 @@ function Window:_buildSettingsUI()
     -- or off, or the dev wants it always on with no player override.
     if self.loading and self._showLoadingAnimationToggle then
         self.rfSettings:CreateToggle({
-            name = "Loading Animation",
+            name = "Loading animation",
             icon = "lucide:sparkles",
             description = "Shows a brief splash the first time the window opens.",
             value = self.settings.loadingAnimationEnabled,
@@ -55555,20 +59364,9 @@ function Window:_buildSettingsUI()
         })
     end
 
-    -- Same conditional-on-the-dev-opting-in shape as Loading Animation above - only shown at
-    -- all if there's actually a tour configured to replay.
-    if self.tourSteps then
-        self.rfSettings:CreateButton({
-            name = "Replay Tour",
-            icon = "lucide:compass",
-            description = "Show the guided tour again.",
-            callback = function()
-                self:StartTour()
-            end,
-        })
-    end
+    self:_addTourButton()
 
-    self.rfSettings:CreateToggle({
+    self._resizableToggle = self.rfSettings:CreateToggle({
         name = "Resizable window",
         icon = "lucide:expand",
         description = "Shows a grip in the bottom-right corner that drags the window's size.",
@@ -55592,7 +59390,7 @@ function Window:_buildSettingsUI()
     end
 
     self.rfSettings:CreateButton({
-        name = "Reset Window Size",
+        name = "Reset window size",
         icon = "lucide:maximize",
         callback = function()
             self.resize:ResetSize()
@@ -55600,7 +59398,7 @@ function Window:_buildSettingsUI()
     })
 
     self.rfSettings:CreateButton({
-        name = "Reset Window Position",
+        name = "Reset window position",
         icon = "lucide:move",
         callback = function()
             if self.maximized then
@@ -55636,6 +59434,8 @@ function Window:_buildSettingsUI()
             end,
         })
     end
+
+    self:_buildPageSettings()
 
     -- Configurations: save the current setup under a name and switch between saved ones.
     -- Only shown once the developer opts into config saving.
@@ -55693,7 +59493,7 @@ function Window:_buildSettingsUI()
         end
 
         configDropdown = self.rfSettings:CreateDropdown({
-            name = "Saved Configurations",
+            name = "Saved configurations",
             icon = constants.icons.config,
             options = self:ListConfigs(),
             value = selected,
@@ -55704,7 +59504,7 @@ function Window:_buildSettingsUI()
         })
 
         nameInput = self.rfSettings:CreateInput({
-            name = "Configuration Name",
+            name = "Configuration name",
             icon = "lucide:tag",
             description = "Name a new configuration, or leave blank to overwrite the selected one.",
             placeholder = "e.g. PvP Loadout",
@@ -55715,6 +59515,7 @@ function Window:_buildSettingsUI()
 
         actions:CreateButton({
             name = "Save",
+            style = "primary",
             icon = "lucide:save",
             callback = function()
                 local name = nameInput.value
@@ -55758,6 +59559,7 @@ function Window:_buildSettingsUI()
 
         actions:CreateButton({
             name = "Delete",
+            style = "danger",
             icon = "lucide:trash-2",
             callback = function()
                 local deleting = selected
@@ -55798,7 +59600,7 @@ function Window:_buildSettingsUI()
         })
 
         local importInput = self.rfSettings:CreateInput({
-            name = "Import Configuration",
+            name = "Import a configuration",
             icon = "lucide:clipboard",
             description = "Paste a configuration string here, then Import.",
             placeholder = "Paste here...",
@@ -55826,18 +59628,13 @@ function Window:_buildSettingsUI()
             end,
         })
 
-        -- Both controls below only ever act on whatever's picked in "Saved Configurations" above -
+        -- Both controls below only ever act on whatever's picked in "Saved configurations" above -
         -- easy to lose track of once you've scrolled past it, so this stays in view right next to
         -- them and updates live off the same selectedFlag everything else here reads.
         autoTargetLabel = self.rfSettings:CreateLabel({
             text = autoTargetText(),
             icon = constants.icons.config,
         })
-
-        -- A row Group (its default direction) sits the button and toggle side by side instead of
-        -- each taking the full row - see group.luau's own compactCapable table for why Button/
-        -- Toggle can do this and most other element types can't.
-        local autoGroup = self.rfSettings:CreateGroup()
 
         -- A one-shot action rather than a toggle: press it once, with the configuration you want
         -- selected above, and *that* becomes what this script opens with from here on - not a
@@ -55847,25 +59644,25 @@ function Window:_buildSettingsUI()
         -- Same underlying call as Window:SetAutoloadConfig/the Load button above - loads it live
         -- immediately too, and that's what makes the default file (what plain autoLoad restores
         -- next session) reflect it from here on.
-        autoGroup:CreateButton({
-            name = "Auto Load Config",
+        self.rfSettings:CreateButton({
+            name = "Use at startup",
             icon = "lucide:download",
-            description = "Makes the configuration above the one this script opens with automatically.",
+            description = "Makes the configuration above the one this script opens with.",
             callback = function()
                 if not selected or selected == "" then
                     self:Toast({ title = locale.resolve("Pick a configuration first") })
                     return
                 end
                 if self:SetAutoloadConfig(selected) then
-                    self:Toast({ title = locale.resolve("Set as Auto Load Config"), subtitle = selected })
+                    self:Toast({ title = locale.resolve("Opens at startup now"), subtitle = selected })
                 else
-                    self:Toast({ title = locale.resolve("Couldn't set Auto Load Config"), subtitle = selected })
+                    self:Toast({ title = locale.resolve("Couldn't set it to open at startup"), subtitle = selected })
                 end
             end,
         })
 
-        autoGroup:CreateToggle({
-            name = "Auto Save Config",
+        self.rfSettings:CreateToggle({
+            name = "Save changes automatically",
             icon = "lucide:refresh-cw",
             description = "Keeps the configuration above updated as you change things.",
             value = autoSaveConfigFlag.value,
@@ -55880,7 +59677,7 @@ function Window:_buildSettingsUI()
     -- section lands last, after Configurations, so a player has already seen every save/export
     -- option before reaching the one button that throws all of it away for this session.
     if self._showUnloadButton then
-        self.rfSettings:CreateSection({ name = "Danger Zone" })
+        self.rfSettings:CreateSection({ name = "Danger zone" })
         self.rfSettings:CreateHoldButton({
             name = "Destroy UI",
             icon = "lucide:trash-2",
@@ -55899,88 +59696,11 @@ function Window:_buildSettingsUI()
 end
 
 -- Devlog 7 "live session dashboard": player name, players on the server, uptime, and FPS,
--- refreshed every second. A plain card built straight onto rfSettings.tabPage rather than
--- through Tab:_register - it's a settings-only utility display, not a real element type devs
--- create, so it skips the reveal-fade system entirely and just renders opaque from the start.
+-- refreshed every second while Settings is the page on screen.
 function Window:_buildSessionDashboard()
     self.rfSettings:CreateSection({ name = "Session" })
-
-    local card = self:Create("Frame", {
-        Size = UDim2.new(1, -20, 0, 0),
-        AutomaticSize = Enum.AutomaticSize.Y,
-        BorderSizePixel = 0,
-        Name = "SessionDashboard",
-        BackgroundColor3 = Color3.fromRGB(255, 255, 255),
-        BackgroundTransparency = 0,
-
-        Parent = self.rfSettings.tabPage,
-    }, { BackgroundTransparency = "ElementTransparency" })
-    self:StyleElementBody(card)
-
-    self:Create("UIPadding", {
-        PaddingLeft = UDim.new(0, 20),
-        PaddingRight = UDim.new(0, 20),
-        PaddingTop = UDim.new(0, 14),
-        PaddingBottom = UDim.new(0, 14),
-
-        Parent = card,
-    })
-
-    self:Create("UIListLayout", {
-        FillDirection = Enum.FillDirection.Vertical,
-        SortOrder = Enum.SortOrder.LayoutOrder,
-        Padding = UDim.new(0, 8),
-
-        Parent = card,
-    })
-
-    local function buildRow(order, labelText)
-        local row = self:Create("Frame", {
-            Size = UDim2.new(1, 0, 0, 16),
-            BackgroundTransparency = 1,
-            BorderSizePixel = 0,
-            LayoutOrder = order,
-
-            Parent = card,
-        })
-        self:Create("UIListLayout", {
-            SortOrder = Enum.SortOrder.LayoutOrder,
-            FillDirection = Enum.FillDirection.Horizontal,
-            VerticalAlignment = Enum.VerticalAlignment.Center,
-            HorizontalFlex = Enum.UIFlexAlignment.SpaceBetween,
-
-            Parent = row,
-        })
-        self:Create("TextLabel", {
-            Text = locale.t(labelText),
-            Size = UDim2.fromOffset(0, 16),
-            AutomaticSize = Enum.AutomaticSize.X,
-            BackgroundTransparency = 1,
-            BorderSizePixel = 0,
-            TextSize = 14,
-            TextXAlignment = Enum.TextXAlignment.Left,
-
-            Parent = row,
-        }, { TextColor3 = "PlaceholderColor", FontFace = "Font" })
-        local value = self:Create("TextLabel", {
-            Text = "-",
-            Size = UDim2.fromOffset(0, 16),
-            AutomaticSize = Enum.AutomaticSize.X,
-            BackgroundTransparency = 1,
-            BorderSizePixel = 0,
-            TextSize = 14,
-            TextXAlignment = Enum.TextXAlignment.Right,
-            LayoutOrder = 1,
-
-            Parent = row,
-        }, { TextColor3 = "ContentColor", FontFace = "Font" })
-        return value
-    end
-
-    local playerValue = buildRow(1, "Player")
-    local playersValue = buildRow(2, "Players online")
-    local uptimeValue = buildRow(3, "Uptime")
-    local fpsValue = buildRow(4, "FPS")
+    local panel = self.rfSettings:CreateInfoPanel({})
+    self.sessionPanel = panel
 
     local playersService = game:GetService("Players")
     local localPlayer = playersService.LocalPlayer
@@ -56002,12 +59722,21 @@ function Window:_buildSessionDashboard()
         return string.format("%d:%02d", m, s)
     end
 
+    local function refresh()
+        panel:Update({
+            { "Player", if localPlayer then localPlayer.Name else "-" },
+            { "Players online", tostring(#playersService:GetPlayers()) },
+            { "Uptime", formatUptime(os.clock() - sessionStart) },
+            { "FPS", tostring(frameCount) }, -- frames counted over the last ~1s window
+        })
+    end
+
+    refresh()
     task.spawn(function()
-        while not self.unloaded do
-            playerValue.Text = if localPlayer then localPlayer.Name else "-"
-            playersValue.Text = tostring(#playersService:GetPlayers())
-            uptimeValue.Text = formatUptime(os.clock() - sessionStart)
-            fpsValue.Text = tostring(frameCount) -- frames counted over the last ~1s window
+        while not self.unloaded and not panel._removed do
+            if self.selectedTab == self.rfSettings then
+                refresh()
+            end
             frameCount = 0
             task.wait(1)
         end
@@ -56166,15 +59895,15 @@ function Window:_installTouchHelp(control)
     end
     local button = self:Create("TextButton", {
         Name = "ControlHelp",
-        Text = "ⓘ  Help",
-        TextSize = 13,
+        Text = "Help",
+        TextSize = 14,
         AutoButtonColor = false,
         BackgroundTransparency = 1,
         Size = UDim2.new(1, 0, 0, 44),
         TextXAlignment = Enum.TextXAlignment.Left,
         LayoutOrder = 3,
-        Parent = descriptor.main,
-    }, { TextColor3 = "ContentColor", FontFace = "Font" })
+        Parent = descriptor.content,
+    }, { TextColor3 = "AccentStroke", FontFace = "TitleFont" })
     self:ConnectFor(control, button.MouseButton1Click, function()
         self:ShowControlHelp(control)
     end)
@@ -56227,7 +59956,7 @@ function Window:CreateDiagnostics(properties)
         local report = self:GetDiagnostics()
         handle.summary:SetContent(
             string.format(
-                "Controls: %d · Busy: %d\nInstances: %d · Connections: %d\nRecorded errors: %d\n%s",
+                "Controls: %d, busy: %d\nInstances: %d, connections: %d\nRecorded errors: %d\n%s",
                 report.counts.controls,
                 report.counts.busy,
                 report.counts.instances,
@@ -56317,7 +60046,7 @@ function Window:CreateComponentReference(properties)
             if handle.sampleTab and handle.sampleTab.tabPage then
                 handle.sampleTab:Remove()
             end
-            local sample = self:CreateTab({ name = "Example · " .. handle.selected.name })
+            local sample = self:CreateTab({ name = "Example: " .. handle.selected.name })
             sample._journeyUtility = true
             handle.sampleTab = sample
             handle.sample = reference.create(sample, handle.selected)
@@ -56475,7 +60204,7 @@ function Window:_setDataLoadState(control, status, reason)
                 Size = UDim2.fromOffset(56, 28),
                 Position = UDim2.new(1, -56, 0, 0),
                 BackgroundTransparency = 1,
-                TextSize = 13,
+                TextSize = 14,
                 Parent = control._loadHint.main,
             }, { TextColor3 = "AccentStroke", FontFace = "Font" })
             self:ConnectFor(control, control._loadRetry.MouseButton1Click, function()
@@ -56563,6 +60292,10 @@ export type NotifyProps = types.NotifyProps
 export type ToastProps = types.ToastProps
 export type ToastAction = types.ToastAction
 export type TourStep = types.TourStep
+export type TourPart = types.TourPart
+export type Tour = types.Tour
+export type PillProps = types.PillProps
+export type PopoutsProps = types.PopoutsProps
 export type PopupBox = types.PopupBox
 export type PopupOption = types.PopupOption
 export type PopupProps = types.PopupProps
@@ -56828,30 +60561,22 @@ sources["themes/amethyst"] = [=====[
 -- inherits corners, fonts and toggle/field behaviour from default.
 return {
     WindowColor = ColorSequence.new({
-        ColorSequenceKeypoint.new(0, Color3.fromRGB(22, 16, 32)),
-        ColorSequenceKeypoint.new(0.9999, Color3.fromRGB(30, 22, 46)),
-        ColorSequenceKeypoint.new(1, Color3.fromRGB(38, 28, 56)),
+        ColorSequenceKeypoint.new(0, Color3.fromRGB(23, 17, 35)),
+        ColorSequenceKeypoint.new(0.5, Color3.fromRGB(28, 20, 42)),
+        ColorSequenceKeypoint.new(1, Color3.fromRGB(33, 24, 50)),
     }),
     ShadowColor = Color3.fromRGB(12, 6, 22),
 
-    ElementStroke = Color3.fromRGB(54, 42, 74),
-    ElementGradient = ColorSequence.new({
-        ColorSequenceKeypoint.new(0, Color3.fromRGB(32, 24, 48)),
-        ColorSequenceKeypoint.new(0.9999, Color3.fromRGB(36, 28, 54)),
-        ColorSequenceKeypoint.new(1, Color3.fromRGB(36, 28, 54)),
-    }),
-    ElementStrokeGradient = ColorSequence.new({
-        ColorSequenceKeypoint.new(0, Color3.fromRGB(72, 58, 104)),
-        ColorSequenceKeypoint.new(0.9999, Color3.fromRGB(88, 72, 124)),
-        ColorSequenceKeypoint.new(1, Color3.fromRGB(72, 58, 104)),
-    }),
-    ElementStrokeHover = Color3.fromRGB(84, 68, 118),
+    ElementStroke = Color3.fromRGB(59, 46, 89),
+    ElementGradient = ColorSequence.new(Color3.fromRGB(42, 33, 64)),
+    ElementStrokeGradient = ColorSequence.new(Color3.fromRGB(70, 54, 105), Color3.fromRGB(62, 49, 94)),
+    ElementStrokeHover = Color3.fromRGB(83, 64, 124),
 
-    TabBackground = ColorSequence.new(Color3.fromRGB(54, 42, 80), Color3.fromRGB(34, 26, 52)),
-    TabStroke = ColorSequence.new(Color3.fromRGB(88, 70, 128), Color3.fromRGB(54, 42, 80)),
+    TabBackground = ColorSequence.new(Color3.fromRGB(59, 46, 89), Color3.fromRGB(50, 39, 75)),
+    TabStroke = ColorSequence.new(Color3.fromRGB(88, 69, 133), Color3.fromRGB(62, 49, 94)),
 
-    SliderBackground = Color3.fromRGB(46, 36, 68),
-    SliderBackgroundHover = Color3.fromRGB(60, 48, 90),
+    SliderBackground = Color3.fromRGB(66, 52, 99),
+    SliderBackgroundHover = Color3.fromRGB(78, 61, 117),
     SliderProgress = ColorSequence.new(Color3.fromRGB(170, 112, 248), Color3.fromRGB(138, 80, 224)),
 
     -- Violet accent for the active toggle, slider glow and popup primary button.
@@ -56860,12 +60585,12 @@ return {
 
     ToggleKnobOff = Color3.fromRGB(224, 214, 236), -- cool off-knob on the dark track
 
-    StatBackground = Color3.fromRGB(24, 18, 38),
+    StatBackground = Color3.fromRGB(27, 21, 41),
 
     DropdownHighlight = Color3.fromRGB(168, 110, 246),
 
-    NeutralButton = Color3.fromRGB(46, 36, 68),
-    NeutralButtonHover = Color3.fromRGB(60, 48, 90),
+    NeutralButton = Color3.fromRGB(61, 47, 91),
+    NeutralButtonHover = Color3.fromRGB(74, 58, 111),
     NeutralButtonStroke = Color3.fromRGB(140, 116, 190),
 }
 ]=====]
@@ -56882,30 +60607,22 @@ sources["themes/cobalt"] = [=====[
 -- differ from default and inherits the rest (corners, fonts, toggle/field behaviour) from it.
 return {
     WindowColor = ColorSequence.new({
-        ColorSequenceKeypoint.new(0, Color3.fromRGB(12, 16, 34)),
-        ColorSequenceKeypoint.new(0.9999, Color3.fromRGB(20, 26, 50)),
-        ColorSequenceKeypoint.new(1, Color3.fromRGB(28, 36, 66)),
+        ColorSequenceKeypoint.new(0, Color3.fromRGB(15, 19, 37)),
+        ColorSequenceKeypoint.new(0.5, Color3.fromRGB(18, 23, 44)),
+        ColorSequenceKeypoint.new(1, Color3.fromRGB(21, 27, 52)),
     }),
     ShadowColor = Color3.fromRGB(6, 8, 20),
 
-    ElementStroke = Color3.fromRGB(44, 52, 82),
-    ElementGradient = ColorSequence.new({
-        ColorSequenceKeypoint.new(0, Color3.fromRGB(26, 32, 58)),
-        ColorSequenceKeypoint.new(0.9999, Color3.fromRGB(30, 38, 66)),
-        ColorSequenceKeypoint.new(1, Color3.fromRGB(30, 38, 66)),
-    }),
-    ElementStrokeGradient = ColorSequence.new({
-        ColorSequenceKeypoint.new(0, Color3.fromRGB(56, 66, 104)),
-        ColorSequenceKeypoint.new(0.9999, Color3.fromRGB(70, 82, 124)),
-        ColorSequenceKeypoint.new(1, Color3.fromRGB(56, 66, 104)),
-    }),
-    ElementStrokeHover = Color3.fromRGB(64, 76, 116),
+    ElementStroke = Color3.fromRGB(41, 51, 89),
+    ElementGradient = ColorSequence.new(Color3.fromRGB(29, 37, 64)),
+    ElementStrokeGradient = ColorSequence.new(Color3.fromRGB(48, 61, 106), Color3.fromRGB(43, 54, 94)),
+    ElementStrokeHover = Color3.fromRGB(57, 72, 125),
 
-    TabBackground = ColorSequence.new(Color3.fromRGB(48, 58, 92), Color3.fromRGB(30, 38, 64)),
-    TabStroke = ColorSequence.new(Color3.fromRGB(78, 92, 140), Color3.fromRGB(48, 58, 92)),
+    TabBackground = ColorSequence.new(Color3.fromRGB(41, 51, 89), Color3.fromRGB(34, 43, 75)),
+    TabStroke = ColorSequence.new(Color3.fromRGB(61, 77, 134), Color3.fromRGB(43, 54, 94)),
 
-    SliderBackground = Color3.fromRGB(40, 48, 78),
-    SliderBackgroundHover = Color3.fromRGB(54, 64, 100),
+    SliderBackground = Color3.fromRGB(46, 58, 100),
+    SliderBackgroundHover = Color3.fromRGB(54, 68, 118),
     SliderProgress = ColorSequence.new(Color3.fromRGB(64, 132, 248), Color3.fromRGB(42, 104, 224)),
 
     -- Blue accent for the active toggle, slider glow and popup primary button.
@@ -56914,12 +60631,12 @@ return {
 
     ToggleKnobOff = Color3.fromRGB(196, 206, 232), -- cool off-knob on the dark track
 
-    StatBackground = Color3.fromRGB(20, 26, 48),
+    StatBackground = Color3.fromRGB(19, 24, 42),
 
     DropdownHighlight = Color3.fromRGB(48, 120, 240),
 
-    NeutralButton = Color3.fromRGB(40, 48, 78),
-    NeutralButtonHover = Color3.fromRGB(54, 64, 100),
+    NeutralButton = Color3.fromRGB(42, 53, 92),
+    NeutralButtonHover = Color3.fromRGB(51, 65, 112),
     NeutralButtonStroke = Color3.fromRGB(120, 138, 195), -- clearly lighter than the fill, reads at 0.85
 }
 ]=====]
@@ -56937,31 +60654,27 @@ local variables = require(script.Parent.Parent.utility.variables)
 return {
     CornerRoundness = UDim.new(0, 18),
     WindowColor = ColorSequence.new({
-        ColorSequenceKeypoint.new(0, Color3.fromRGB(10, 10, 10)),
-        ColorSequenceKeypoint.new(0.9999, Color3.fromRGB(25, 25, 25)),
-        ColorSequenceKeypoint.new(1, Color3.fromRGB(35, 35, 35)),
+        ColorSequenceKeypoint.new(0, Color3.fromRGB(20, 20, 21)),
+        ColorSequenceKeypoint.new(0.5, Color3.fromRGB(24, 24, 25)),
+        ColorSequenceKeypoint.new(1, Color3.fromRGB(28, 28, 30)),
     }),
     ShadowColor = Color3.fromRGB(20, 20, 20),
+    -- The page: a shade laid over the window's colour behind the cards, so they stand out from it.
+    -- On a light window it is held back to a tint (see Window:_pageShade).
+    PageColor = Color3.fromRGB(0, 0, 0),
+    PageTransparency = 0.6,
 
-    ElementStroke = Color3.fromRGB(35, 35, 35),
+    ElementStroke = Color3.fromRGB(53, 53, 56),
     -- Per-element fill gradient (applied over a white base)
-    ElementGradient = ColorSequence.new({
-        ColorSequenceKeypoint.new(0, Color3.fromRGB(30, 30, 30)),
-        ColorSequenceKeypoint.new(0.9999, Color3.fromRGB(35, 35, 35)),
-        ColorSequenceKeypoint.new(1, Color3.fromRGB(35, 35, 35)),
-    }),
+    ElementGradient = ColorSequence.new(Color3.fromRGB(38, 38, 40)),
     -- Subtle sheen tint for gradient strokes (dropdown cards). Kept lighter than the fill so
     -- the edge still reads low in the window, where the bg gradient is itself ~35.
-    ElementStrokeGradient = ColorSequence.new({
-        ColorSequenceKeypoint.new(0, Color3.fromRGB(48, 48, 48)),
-        ColorSequenceKeypoint.new(0.9999, Color3.fromRGB(58, 58, 58)),
-        ColorSequenceKeypoint.new(1, Color3.fromRGB(48, 48, 48)),
-    }),
+    ElementStrokeGradient = ColorSequence.new(Color3.fromRGB(63, 63, 67), Color3.fromRGB(56, 56, 59)),
     TabColor = Color3.fromRGB(255, 255, 255),
-    TabBackground = ColorSequence.new(Color3.fromRGB(50, 50, 50), Color3.fromRGB(35, 35, 35)),
-    TabStroke = ColorSequence.new(Color3.fromRGB(95, 95, 95), Color3.fromRGB(50, 50, 50)),
-    SliderBackground = Color3.fromRGB(47, 47, 47),
-    SliderBackgroundHover = Color3.fromRGB(60, 60, 60),
+    TabBackground = ColorSequence.new(Color3.fromRGB(53, 53, 56), Color3.fromRGB(45, 45, 47)),
+    TabStroke = ColorSequence.new(Color3.fromRGB(80, 80, 84), Color3.fromRGB(56, 56, 59)),
+    SliderBackground = Color3.fromRGB(60, 60, 63),
+    SliderBackgroundHover = Color3.fromRGB(70, 70, 74),
     SliderProgress = ColorSequence.new(Color3.fromRGB(0, 170, 127), Color3.fromRGB(0, 134, 98)),
     SliderStroke = Color3.fromRGB(255, 255, 255),
     ActionColor = Color3.fromRGB(255, 255, 255),
@@ -56971,11 +60684,13 @@ return {
 
     LiveAnimation = false, -- Subtly changes window gradient and shadow offset to make Rayfield feel more natural.
 
-    DarkToggleOverlay = true,
     ElementTransparency = 0,
-    ElementStrokeTransparency = 0.58,
-    ElementStrokeHoverTransparency = 0.08,
-    ElementStrokeHover = Color3.fromRGB(50, 50, 50),
+    -- Cards are told from the page by their fill, so they carry no outline. A theme that wants one
+    -- sets this below 0.5.
+    ElementStrokeTransparency = 1,
+    ElementStrokeHoverTransparency = 1,
+    ElementStrokeHover = Color3.fromRGB(74, 74, 79),
+    FieldCornerRadius = UDim.new(0, 8), -- the fields inside a card: a text box, a key, a stepper
     ElementCornerRadius = UDim.new(0, 10), -- the Concept's card radius
     ElementTextHoverColor = Color3.fromRGB(255, 255, 255),
     TitlingColor = Color3.fromRGB(255, 255, 255),
@@ -56987,15 +60702,15 @@ return {
     AccentStroke = Color3.fromRGB(32, 201, 144),
     AccentGlow = 0.72, -- shown transparency of the toggle's accent glow
 
-    StatBackground = Color3.fromRGB(25, 25, 25),
+    StatBackground = Color3.fromRGB(25, 25, 26),
     SliderHandle = Color3.fromRGB(255, 255, 255),
     PillCornerRadius = UDim.new(1, 0), -- tab pills + the collapsed icon
 
-    -- Toggle switch: track colour + transparency, and the off-knob's colour + transparency.
-    ToggleTrack = Color3.fromRGB(0, 0, 0),
-    ToggleTrackTransparency = 0.72,
+    -- Toggle switch while off: the track, then the knob. On, the whole track is the accent.
+    ToggleTrack = Color3.fromRGB(255, 255, 255),
+    ToggleTrackTransparency = 0.86,
     ToggleKnobOff = Color3.fromRGB(255, 255, 255),
-    ToggleKnobOffTransparency = 0.5,
+    ToggleKnobOffTransparency = 0.3,
 
     -- Inset fields (input, keybind box): fill, its transparency, and the soft glow behind them.
     FieldBackground = Color3.fromRGB(255, 255, 255),
@@ -57015,12 +60730,13 @@ return {
     SurfaceStroke = Color3.fromRGB(255, 255, 255), -- faint rim on window/field/toast/popup surfaces
 
     -- Popup neutral (secondary) button: rest, hover and edge.
-    NeutralButton = Color3.fromRGB(38, 38, 38),
-    NeutralButtonHover = Color3.fromRGB(54, 54, 54),
+    NeutralButton = Color3.fromRGB(55, 55, 58),
+    NeutralButtonHover = Color3.fromRGB(67, 67, 70),
     NeutralButtonStroke = Color3.fromRGB(255, 255, 255),
 
     ErrorColor = Color3.fromRGB(185, 50, 50),
     ErrorStrokeColor = Color3.fromRGB(240, 75, 75),
+    DangerText = Color3.fromRGB(255, 116, 116), -- the name of a button that cannot be taken back
 }
 ]=====]
 
@@ -57036,30 +60752,22 @@ sources["themes/ember"] = [=====[
 -- inherits corners, fonts and toggle/field behaviour from default.
 return {
     WindowColor = ColorSequence.new({
-        ColorSequenceKeypoint.new(0, Color3.fromRGB(22, 18, 16)),
-        ColorSequenceKeypoint.new(0.9999, Color3.fromRGB(32, 27, 23)),
-        ColorSequenceKeypoint.new(1, Color3.fromRGB(40, 33, 28)),
+        ColorSequenceKeypoint.new(0, Color3.fromRGB(23, 19, 17)),
+        ColorSequenceKeypoint.new(0.5, Color3.fromRGB(28, 23, 20)),
+        ColorSequenceKeypoint.new(1, Color3.fromRGB(33, 28, 24)),
     }),
     ShadowColor = Color3.fromRGB(16, 12, 8),
 
-    ElementStroke = Color3.fromRGB(54, 46, 40),
-    ElementGradient = ColorSequence.new({
-        ColorSequenceKeypoint.new(0, Color3.fromRGB(32, 27, 23)),
-        ColorSequenceKeypoint.new(0.9999, Color3.fromRGB(38, 32, 27)),
-        ColorSequenceKeypoint.new(1, Color3.fromRGB(38, 32, 27)),
-    }),
-    ElementStrokeGradient = ColorSequence.new({
-        ColorSequenceKeypoint.new(0, Color3.fromRGB(72, 62, 52)),
-        ColorSequenceKeypoint.new(0.9999, Color3.fromRGB(88, 76, 64)),
-        ColorSequenceKeypoint.new(1, Color3.fromRGB(72, 62, 52)),
-    }),
-    ElementStrokeHover = Color3.fromRGB(84, 72, 60),
+    ElementStroke = Color3.fromRGB(61, 52, 44),
+    ElementGradient = ColorSequence.new(Color3.fromRGB(44, 37, 31)),
+    ElementStrokeGradient = ColorSequence.new(Color3.fromRGB(73, 61, 52), Color3.fromRGB(65, 55, 46)),
+    ElementStrokeHover = Color3.fromRGB(86, 72, 61),
 
-    TabBackground = ColorSequence.new(Color3.fromRGB(56, 47, 40), Color3.fromRGB(36, 30, 26)),
-    TabStroke = ColorSequence.new(Color3.fromRGB(92, 78, 66), Color3.fromRGB(56, 47, 40)),
+    TabBackground = ColorSequence.new(Color3.fromRGB(61, 52, 44), Color3.fromRGB(51, 43, 37)),
+    TabStroke = ColorSequence.new(Color3.fromRGB(92, 77, 65), Color3.fromRGB(65, 55, 46)),
 
-    SliderBackground = Color3.fromRGB(48, 40, 34),
-    SliderBackgroundHover = Color3.fromRGB(62, 52, 44),
+    SliderBackground = Color3.fromRGB(69, 58, 49),
+    SliderBackgroundHover = Color3.fromRGB(81, 68, 58),
     SliderProgress = ColorSequence.new(Color3.fromRGB(244, 152, 44), Color3.fromRGB(220, 110, 24)),
 
     -- Amber accent for the active toggle, slider glow and popup primary button.
@@ -57068,12 +60776,12 @@ return {
 
     ToggleKnobOff = Color3.fromRGB(232, 224, 214), -- warm off-knob on the dark track
 
-    StatBackground = Color3.fromRGB(26, 21, 18),
+    StatBackground = Color3.fromRGB(28, 24, 20),
 
     DropdownHighlight = Color3.fromRGB(240, 142, 40),
 
-    NeutralButton = Color3.fromRGB(48, 40, 34),
-    NeutralButtonHover = Color3.fromRGB(64, 54, 46),
+    NeutralButton = Color3.fromRGB(63, 53, 45),
+    NeutralButtonHover = Color3.fromRGB(77, 65, 55),
     NeutralButtonStroke = Color3.fromRGB(150, 128, 104),
 }
 ]=====]
@@ -57090,30 +60798,22 @@ sources["themes/emerald"] = [=====[
 -- accent, inherits corners, fonts and toggle/field behaviour from default.
 return {
     WindowColor = ColorSequence.new({
-        ColorSequenceKeypoint.new(0, Color3.fromRGB(10, 18, 15)),
-        ColorSequenceKeypoint.new(0.9999, Color3.fromRGB(16, 28, 23)),
-        ColorSequenceKeypoint.new(1, Color3.fromRGB(22, 38, 31)),
+        ColorSequenceKeypoint.new(0, Color3.fromRGB(13, 22, 18)),
+        ColorSequenceKeypoint.new(0.5, Color3.fromRGB(15, 26, 22)),
+        ColorSequenceKeypoint.new(1, Color3.fromRGB(18, 31, 26)),
     }),
     ShadowColor = Color3.fromRGB(5, 12, 9),
 
-    ElementStroke = Color3.fromRGB(32, 54, 44),
-    ElementGradient = ColorSequence.new({
-        ColorSequenceKeypoint.new(0, Color3.fromRGB(18, 30, 25)),
-        ColorSequenceKeypoint.new(0.9999, Color3.fromRGB(22, 36, 30)),
-        ColorSequenceKeypoint.new(1, Color3.fromRGB(22, 36, 30)),
-    }),
-    ElementStrokeGradient = ColorSequence.new({
-        ColorSequenceKeypoint.new(0, Color3.fromRGB(44, 72, 60)),
-        ColorSequenceKeypoint.new(0.9999, Color3.fromRGB(54, 88, 74)),
-        ColorSequenceKeypoint.new(1, Color3.fromRGB(44, 72, 60)),
-    }),
-    ElementStrokeHover = Color3.fromRGB(50, 84, 70),
+    ElementStroke = Color3.fromRGB(35, 58, 48),
+    ElementGradient = ColorSequence.new(Color3.fromRGB(25, 41, 35)),
+    ElementStrokeGradient = ColorSequence.new(Color3.fromRGB(42, 69, 57), Color3.fromRGB(37, 61, 51)),
+    ElementStrokeHover = Color3.fromRGB(50, 81, 68),
 
-    TabBackground = ColorSequence.new(Color3.fromRGB(34, 58, 48), Color3.fromRGB(22, 38, 31)),
-    TabStroke = ColorSequence.new(Color3.fromRGB(54, 92, 76), Color3.fromRGB(34, 58, 48)),
+    TabBackground = ColorSequence.new(Color3.fromRGB(35, 58, 48), Color3.fromRGB(30, 49, 41)),
+    TabStroke = ColorSequence.new(Color3.fromRGB(53, 87, 72), Color3.fromRGB(37, 61, 51)),
 
-    SliderBackground = Color3.fromRGB(28, 48, 40),
-    SliderBackgroundHover = Color3.fromRGB(38, 62, 52),
+    SliderBackground = Color3.fromRGB(40, 65, 54),
+    SliderBackgroundHover = Color3.fromRGB(47, 76, 64),
     SliderProgress = ColorSequence.new(Color3.fromRGB(20, 200, 138), Color3.fromRGB(12, 160, 108)),
 
     -- Vivid emerald accent for the active toggle, slider glow and popup primary button.
@@ -57122,12 +60822,12 @@ return {
 
     ToggleKnobOff = Color3.fromRGB(214, 232, 222), -- cool off-knob on the dark track
 
-    StatBackground = Color3.fromRGB(14, 24, 20),
+    StatBackground = Color3.fromRGB(16, 27, 22),
 
     DropdownHighlight = Color3.fromRGB(20, 200, 138),
 
-    NeutralButton = Color3.fromRGB(28, 48, 40),
-    NeutralButtonHover = Color3.fromRGB(38, 62, 52),
+    NeutralButton = Color3.fromRGB(36, 60, 50),
+    NeutralButtonHover = Color3.fromRGB(44, 73, 61),
     NeutralButtonStroke = Color3.fromRGB(90, 140, 118),
 }
 ]=====]
@@ -57153,15 +60853,12 @@ return {
 
     LiveAnimation = false,
 
-    -- Opaque white elements read against the near-white window through a thin border, not a tint.
+    -- Opaque white cards on a page a shade darker than the window.
     ElementTransparency = 0,
     ElementStroke = Color3.fromRGB(218, 224, 228),
     ElementGradient = ColorSequence.new(Color3.fromRGB(255, 255, 255)),
     ElementStrokeGradient = ColorSequence.new(Color3.fromRGB(224, 230, 234), Color3.fromRGB(232, 238, 242)),
-    ElementStrokeTransparency = 0.1,
-    ElementStrokeHoverTransparency = 0,
     ElementStrokeHover = Color3.fromRGB(0, 176, 208), -- cyan edge on hover
-    DarkToggleOverlay = false, -- no dark veil; the track colour carries the switch instead
 
     -- Dark label so it reads unselected on white and stays legible on the cyan selected pill.
     TabColor = Color3.fromRGB(38, 42, 46),
@@ -57210,6 +60907,7 @@ return {
 
     ErrorColor = Color3.fromRGB(200, 60, 55),
     ErrorStrokeColor = Color3.fromRGB(240, 80, 70),
+    DangerText = Color3.fromRGB(186, 40, 36), -- the name of a button that cannot be taken back
 }
 ]=====]
 
@@ -57264,12 +60962,12 @@ return {
 
     LiveAnimation = false,
 
-    DarkToggleOverlay = true,
     ElementTransparency = 0,
     ElementStrokeTransparency = 0,
     ElementStrokeHoverTransparency = 0,
     ElementStrokeHover = Color3.fromRGB(255, 214, 10), -- the accent, not just a lighter grey -
     -- hover needs to be unmistakably a different state, not a shade away from rest
+    FieldCornerRadius = UDim.new(0, 8), -- the fields inside a card: a text box, a key, a stepper
     ElementCornerRadius = UDim.new(0, 14), -- the Concept's card radius
     ElementTextHoverColor = Color3.fromRGB(255, 214, 10),
     TitlingColor = Color3.fromRGB(255, 255, 255),
@@ -57316,6 +61014,7 @@ return {
 
     ErrorColor = Color3.fromRGB(255, 60, 60),
     ErrorStrokeColor = Color3.fromRGB(255, 130, 130),
+    DangerText = Color3.fromRGB(255, 150, 150), -- the name of a button that cannot be taken back
 }
 ]=====]
 
@@ -57332,30 +61031,22 @@ sources["themes/midnight"] = [=====[
 -- behaviour from default.
 return {
     WindowColor = ColorSequence.new({
-        ColorSequenceKeypoint.new(0, Color3.fromRGB(6, 7, 12)),
-        ColorSequenceKeypoint.new(0.9999, Color3.fromRGB(11, 12, 19)),
-        ColorSequenceKeypoint.new(1, Color3.fromRGB(16, 17, 26)),
+        ColorSequenceKeypoint.new(0, Color3.fromRGB(12, 13, 21)),
+        ColorSequenceKeypoint.new(0.5, Color3.fromRGB(15, 17, 26)),
+        ColorSequenceKeypoint.new(1, Color3.fromRGB(18, 20, 32)),
     }),
     ShadowColor = Color3.fromRGB(3, 3, 7),
 
-    ElementStroke = Color3.fromRGB(28, 29, 42),
-    ElementGradient = ColorSequence.new({
-        ColorSequenceKeypoint.new(0, Color3.fromRGB(14, 15, 23)),
-        ColorSequenceKeypoint.new(0.9999, Color3.fromRGB(17, 18, 27)),
-        ColorSequenceKeypoint.new(1, Color3.fromRGB(17, 18, 27)),
-    }),
-    ElementStrokeGradient = ColorSequence.new({
-        ColorSequenceKeypoint.new(0, Color3.fromRGB(40, 42, 60)),
-        ColorSequenceKeypoint.new(0.9999, Color3.fromRGB(50, 52, 74)),
-        ColorSequenceKeypoint.new(1, Color3.fromRGB(40, 42, 60)),
-    }),
-    ElementStrokeHover = Color3.fromRGB(46, 48, 70),
+    ElementStroke = Color3.fromRGB(40, 43, 64),
+    ElementGradient = ColorSequence.new(Color3.fromRGB(28, 30, 45)),
+    ElementStrokeGradient = ColorSequence.new(Color3.fromRGB(48, 51, 76), Color3.fromRGB(43, 45, 68)),
+    ElementStrokeHover = Color3.fromRGB(57, 60, 91),
 
-    TabBackground = ColorSequence.new(Color3.fromRGB(30, 32, 46), Color3.fromRGB(16, 17, 26)),
-    TabStroke = ColorSequence.new(Color3.fromRGB(50, 52, 76), Color3.fromRGB(30, 32, 46)),
+    TabBackground = ColorSequence.new(Color3.fromRGB(40, 43, 64), Color3.fromRGB(33, 35, 53)),
+    TabStroke = ColorSequence.new(Color3.fromRGB(61, 65, 97), Color3.fromRGB(43, 45, 68)),
 
-    SliderBackground = Color3.fromRGB(24, 25, 37),
-    SliderBackgroundHover = Color3.fromRGB(33, 35, 50),
+    SliderBackground = Color3.fromRGB(45, 48, 72),
+    SliderBackgroundHover = Color3.fromRGB(54, 57, 85),
     SliderProgress = ColorSequence.new(Color3.fromRGB(110, 128, 244), Color3.fromRGB(80, 96, 216)),
 
     -- Periwinkle accent for the active toggle, slider glow and popup primary button.
@@ -57364,12 +61055,12 @@ return {
 
     ToggleKnobOff = Color3.fromRGB(210, 210, 224), -- cool off-knob on the dark track
 
-    StatBackground = Color3.fromRGB(11, 12, 19),
+    StatBackground = Color3.fromRGB(18, 19, 28),
 
     DropdownHighlight = Color3.fromRGB(110, 128, 244),
 
-    NeutralButton = Color3.fromRGB(24, 25, 37),
-    NeutralButtonHover = Color3.fromRGB(33, 35, 50),
+    NeutralButton = Color3.fromRGB(41, 44, 66),
+    NeutralButtonHover = Color3.fromRGB(51, 54, 81),
     NeutralButtonStroke = Color3.fromRGB(84, 88, 120),
 }
 ]=====]
@@ -57386,30 +61077,22 @@ sources["themes/ocean"] = [=====[
 -- inherits corners, fonts and toggle/field behaviour from default.
 return {
     WindowColor = ColorSequence.new({
-        ColorSequenceKeypoint.new(0, Color3.fromRGB(12, 18, 26)),
-        ColorSequenceKeypoint.new(0.9999, Color3.fromRGB(18, 27, 38)),
-        ColorSequenceKeypoint.new(1, Color3.fromRGB(24, 35, 48)),
+        ColorSequenceKeypoint.new(0, Color3.fromRGB(14, 21, 29)),
+        ColorSequenceKeypoint.new(0.5, Color3.fromRGB(17, 25, 35)),
+        ColorSequenceKeypoint.new(1, Color3.fromRGB(20, 29, 41)),
     }),
     ShadowColor = Color3.fromRGB(6, 10, 16),
 
-    ElementStroke = Color3.fromRGB(38, 52, 68),
-    ElementGradient = ColorSequence.new({
-        ColorSequenceKeypoint.new(0, Color3.fromRGB(20, 29, 40)),
-        ColorSequenceKeypoint.new(0.9999, Color3.fromRGB(24, 34, 46)),
-        ColorSequenceKeypoint.new(1, Color3.fromRGB(24, 34, 46)),
-    }),
-    ElementStrokeGradient = ColorSequence.new({
-        ColorSequenceKeypoint.new(0, Color3.fromRGB(50, 68, 88)),
-        ColorSequenceKeypoint.new(0.9999, Color3.fromRGB(62, 84, 108)),
-        ColorSequenceKeypoint.new(1, Color3.fromRGB(50, 68, 88)),
-    }),
-    ElementStrokeHover = Color3.fromRGB(58, 80, 104),
+    ElementStroke = Color3.fromRGB(38, 55, 74),
+    ElementGradient = ColorSequence.new(Color3.fromRGB(28, 39, 53)),
+    ElementStrokeGradient = ColorSequence.new(Color3.fromRGB(46, 65, 87), Color3.fromRGB(41, 58, 78)),
+    ElementStrokeHover = Color3.fromRGB(54, 76, 103),
 
-    TabBackground = ColorSequence.new(Color3.fromRGB(38, 54, 72), Color3.fromRGB(24, 35, 48)),
-    TabStroke = ColorSequence.new(Color3.fromRGB(62, 88, 116), Color3.fromRGB(38, 54, 72)),
+    TabBackground = ColorSequence.new(Color3.fromRGB(38, 55, 74), Color3.fromRGB(32, 46, 62)),
+    TabStroke = ColorSequence.new(Color3.fromRGB(58, 82, 110), Color3.fromRGB(41, 58, 78)),
 
-    SliderBackground = Color3.fromRGB(32, 45, 60),
-    SliderBackgroundHover = Color3.fromRGB(42, 58, 76),
+    SliderBackground = Color3.fromRGB(43, 61, 83),
+    SliderBackgroundHover = Color3.fromRGB(51, 72, 97),
     SliderProgress = ColorSequence.new(Color3.fromRGB(64, 180, 232), Color3.fromRGB(32, 138, 196)),
 
     -- Sky-blue accent for the active toggle, slider glow and popup primary button.
@@ -57418,12 +61101,12 @@ return {
 
     ToggleKnobOff = Color3.fromRGB(210, 224, 236), -- cool off-knob on the dark track
 
-    StatBackground = Color3.fromRGB(16, 24, 34),
+    StatBackground = Color3.fromRGB(18, 25, 34),
 
     DropdownHighlight = Color3.fromRGB(56, 176, 232),
 
-    NeutralButton = Color3.fromRGB(32, 45, 60),
-    NeutralButtonHover = Color3.fromRGB(42, 58, 76),
+    NeutralButton = Color3.fromRGB(40, 56, 76),
+    NeutralButtonHover = Color3.fromRGB(48, 68, 93),
     NeutralButtonStroke = Color3.fromRGB(96, 132, 168),
 }
 ]=====]
@@ -57440,30 +61123,22 @@ sources["themes/rose"] = [=====[
 -- corners, fonts and toggle/field behaviour from default.
 return {
     WindowColor = ColorSequence.new({
-        ColorSequenceKeypoint.new(0, Color3.fromRGB(26, 18, 22)),
-        ColorSequenceKeypoint.new(0.9999, Color3.fromRGB(36, 26, 31)),
-        ColorSequenceKeypoint.new(1, Color3.fromRGB(44, 32, 38)),
+        ColorSequenceKeypoint.new(0, Color3.fromRGB(25, 18, 22)),
+        ColorSequenceKeypoint.new(0.5, Color3.fromRGB(30, 22, 26)),
+        ColorSequenceKeypoint.new(1, Color3.fromRGB(36, 26, 31)),
     }),
     ShadowColor = Color3.fromRGB(18, 10, 14),
 
-    ElementStroke = Color3.fromRGB(58, 44, 50),
-    ElementGradient = ColorSequence.new({
-        ColorSequenceKeypoint.new(0, Color3.fromRGB(34, 25, 29)),
-        ColorSequenceKeypoint.new(0.9999, Color3.fromRGB(40, 30, 34)),
-        ColorSequenceKeypoint.new(1, Color3.fromRGB(40, 30, 34)),
-    }),
-    ElementStrokeGradient = ColorSequence.new({
-        ColorSequenceKeypoint.new(0, Color3.fromRGB(76, 58, 66)),
-        ColorSequenceKeypoint.new(0.9999, Color3.fromRGB(92, 70, 80)),
-        ColorSequenceKeypoint.new(1, Color3.fromRGB(76, 58, 66)),
-    }),
-    ElementStrokeHover = Color3.fromRGB(88, 66, 74),
+    ElementStroke = Color3.fromRGB(65, 49, 55),
+    ElementGradient = ColorSequence.new(Color3.fromRGB(47, 35, 40)),
+    ElementStrokeGradient = ColorSequence.new(Color3.fromRGB(77, 58, 66), Color3.fromRGB(69, 52, 59)),
+    ElementStrokeHover = Color3.fromRGB(91, 69, 78),
 
-    TabBackground = ColorSequence.new(Color3.fromRGB(62, 46, 53), Color3.fromRGB(38, 29, 33)),
-    TabStroke = ColorSequence.new(Color3.fromRGB(102, 78, 88), Color3.fromRGB(62, 46, 53)),
+    TabBackground = ColorSequence.new(Color3.fromRGB(65, 49, 55), Color3.fromRGB(55, 41, 47)),
+    TabStroke = ColorSequence.new(Color3.fromRGB(98, 73, 83), Color3.fromRGB(69, 52, 59)),
 
-    SliderBackground = Color3.fromRGB(50, 38, 44),
-    SliderBackgroundHover = Color3.fromRGB(64, 50, 56),
+    SliderBackground = Color3.fromRGB(73, 55, 62),
+    SliderBackgroundHover = Color3.fromRGB(86, 65, 73),
     SliderProgress = ColorSequence.new(Color3.fromRGB(244, 88, 140), Color3.fromRGB(220, 60, 116)),
 
     -- Rose accent for the active toggle, slider glow and popup primary button.
@@ -57472,12 +61147,12 @@ return {
 
     ToggleKnobOff = Color3.fromRGB(236, 220, 226), -- warm off-knob on the dark track
 
-    StatBackground = Color3.fromRGB(28, 20, 24),
+    StatBackground = Color3.fromRGB(30, 23, 26),
 
     DropdownHighlight = Color3.fromRGB(240, 82, 138),
 
-    NeutralButton = Color3.fromRGB(50, 38, 44),
-    NeutralButtonHover = Color3.fromRGB(64, 50, 56),
+    NeutralButton = Color3.fromRGB(67, 50, 57),
+    NeutralButtonHover = Color3.fromRGB(82, 61, 70),
     NeutralButtonStroke = Color3.fromRGB(170, 122, 140),
 }
 ]=====]
@@ -57525,28 +61200,52 @@ export type WindowConfiguration = {
     scopeByUser: boolean?,
 }
 
--- Dev-configured splash (icon/title/optional cycling tip) played once, on the window's very
--- first Show(), before its own staged content reveal. Omit `loading` entirely on WindowProps to
--- skip the feature outright - passing it (even {}) turns it on and adds the player's Settings
--- toggle ("Loading Animation") to switch it back off per-session.
+-- The loading animation, played once on the window's first Show(): a small card with the hub's mark
+-- and its steps ticking off, which then grows into the window. `true` is the same as {}. It comes
+-- with a Settings toggle ("Loading animation") for the player; leave `loading` out for neither.
 export type LoadingProps = {
     enabled: boolean?, -- dev's own default for the Settings toggle (default true)
     icon: (string | number)?, -- defaults to the window's own `icon`
     title: string?, -- defaults to the window's own `name`
-    tips: { string }?, -- cycles like PlayGreeting's texts; omit/empty = no tip line at all
-    tipHoldTime: number?, -- seconds each tip holds before crossfading to the next (default 0.9)
-    duration: number?, -- minimum total time the splash stays up (default 1.1)
+    -- lines shown one after another under the wave, in place of the steps; with `steps` written too,
+    -- a line of their own below them
+    tips: { string }?,
+    tipHoldTime: number?, -- seconds each tip stays up (default 0.9)
+    -- what the line under the wave says as it plays; false leaves it out. The default, for a hub
+    -- without `tips`, is "Loading your settings", "Building the interface", "Almost there"
+    steps: ({ string } | boolean)?,
+    duration: number?, -- how long it stays up at least, in seconds (default 1.8)
 }
 
--- One step of a guided tour: target is whatever CreateToggle/CreateButton/etc itself returned
--- (anything with a .main), title/description are the bubble's copy for that step. Steps can
--- freely mix targets from different tabs - the tour auto-Selects whichever tab actually owns
--- the next step's target (see tour.luau's own findOwningTab), no per-step tab field needed.
-export type TourStep = {
-    target: any,
-    title: string?,
-    description: string?,
+-- The minimised window: a pill with the hub's name, and beside it a round button whose bars move
+-- while any toggle is on. Resting the mouse on it opens a card with the session.
+export type PillProps = {
+    value: ("fps" | "ping" | boolean)?, -- the reading beside the name (default "fps"); false hides it
+    bars: boolean?, -- the round button (default true)
+    card: boolean?, -- the card on hover (default true)
 }
+
+-- Sections, collapsibles and panels dragged out of the window by their heading and left on screen.
+export type PopoutsProps = {
+    stay: boolean?, -- keep them on screen while the window is hidden (default true)
+    resize: boolean?, -- let the player size them by the corner (default true)
+}
+
+-- A step the window writes itself: a name on its own in a tour, or a step's `target`.
+export type TourPart = "welcome" | "tabs" | "popout" | "search" | "settings" | "close"
+
+-- One step of a guided tour. `target` is what a CreateX call returned, a Tab, or a TourPart; the
+-- tour opens whatever it is behind and scrolls to it. Without one the step is a card in the middle.
+export type TourStep = {
+    target: any?,
+    title: string?, -- defaults to the target's own name
+    description: string?,
+    icon: (string | number)?, -- defaults to the target's own icon
+}
+
+-- `true` is every TourPart in order. A list can mix parts and steps; raising its `version` in an
+-- update plays it again for a player who has seen it.
+export type Tour = boolean | { TourStep | TourPart }
 
 -- A plain Lua signal (Window.LayoutChanged, Window.PreviewsChanged)
 export type LuaSignal<T...> = {
@@ -57606,6 +61305,10 @@ export type WindowProps = {
     updateCheck: UpdateCheckProps?,
     -- soft glows of the theme's accent from the window's edges (default true)
     ambient: boolean?,
+    -- a picture behind the whole window, under its colour; how strong it is, 0-1 (default 0.35).
+    -- The player can turn it up or down in Settings
+    backgroundImage: (string | number)?,
+    backgroundStrength: number?,
     -- the bell in the header and the notifications it keeps (default true); false leaves it out,
     -- { saveAll = true } keeps every notification, max = how many (default 40)
     inbox: (boolean | { saveAll: boolean?, max: number? })?,
@@ -57621,10 +61324,14 @@ export type WindowProps = {
     icon: (string | number)?,
     showName: string?,
     showIcon: (string | number)?,
-    loading: LoadingProps?,
-    -- guided onboarding tour, played once automatically on first show; omit entirely to skip
-    -- the feature (no Settings "Replay Tour" button either) - see tour.luau
-    tour: { TourStep }?,
+    loading: (boolean | LoadingProps)?,
+    -- the minimised window (see PillProps)
+    pill: PillProps?,
+    -- sections, collapsibles and panels the player can pull out of the window (default true)
+    popouts: (boolean | PopoutsProps)?,
+    -- the guided tour, played once per player on the first open and again from Settings. Steps that
+    -- point at controls are easier to give to Window:SetTour once the controls exist
+    tour: Tour?,
     configuration: WindowConfiguration?,
     fallbackFont: (Font | Enum.Font)?, -- built-in stand-in shown in secure mode while the brand font downloads
     locale: string?, -- pin the UI language; defaults to the player's Roblox locale
@@ -57719,6 +61426,7 @@ export type SectionProps = {
     visibleWhen: VisibleWhen?, -- shown only while this holds
     name: string?,
     icon: (string | number)?,
+    popout: boolean?, -- false keeps the player from pulling it out of the window
 }
 
 export type LabelProps = {
@@ -57826,6 +61534,7 @@ export type PanelProps = {
     onPageChanged: ((page: string) -> ())?, -- a page change the player (or SelectPage) made
     flag: string?, -- config key for the open page; derived from the name when omitted
     forgetState: boolean?, -- don't persist which page is open
+    popout: boolean?, -- false keeps the player from pulling it out of the window
 }
 
 export type PanelPage = Group -- a Panel page is a column Group; every CreateX works on it
@@ -57838,6 +61547,9 @@ export type Panel = Moveable & {
     -- like SelectPage, but a page this panel does not have YET is remembered and opened when built
     Set: (self: Panel, page: number | string | PanelPage, skipCallback: boolean?) -> boolean,
     GetPage: (self: Panel) -> string?,
+    PopOut: (self: Panel, position: UDim2?) -> boolean,
+    Dock: (self: Panel) -> (),
+    IsPoppedOut: (self: Panel) -> boolean,
 }
 
 export type GroupProps = {
@@ -57867,6 +61579,10 @@ export type GroupProps = {
 
 -- tooltip is shared by every card element (see Window:_wireTooltip): hold the mouse a moment
 -- and it fades in above the cursor, wrapping for longer text.
+-- "neutral" (default), "primary": the one thing to press here, filled in the accent, or "danger":
+-- something that cannot be undone, in red
+export type ButtonStyle = "neutral" | "primary" | "danger"
+
 export type ButtonProps = {
     visibleWhen: VisibleWhen?, -- shown only while this holds
     busyOnClick: boolean?,
@@ -57885,6 +61601,7 @@ export type ButtonProps = {
     -- to confirmText for a few seconds), the callback only fires on the confirming second click
     doubleClick: boolean?,
     confirmText: string?, -- default "Click again to confirm"
+    style: ButtonStyle?,
     callback: (() -> ())?,
 }
 
@@ -57896,6 +61613,7 @@ export type ToggleProps = {
     name: string?,
     description: string?,
     icon: (string | number)?,
+    showRunning: boolean?, -- false keeps it out of the pill's bars and its list of what is on
     tooltip: string?,
     flag: string?,
     value: boolean?,
@@ -57954,6 +61672,7 @@ export type RippleButtonProps = {
     description: string?,
     icon: (string | number)?,
     tooltip: string?,
+    style: ButtonStyle?,
     callback: (() -> ())?,
 }
 
@@ -58269,16 +61988,19 @@ export type ReorderItem = {
     badges: { DetailBadge }?,
     enabled: boolean?,
     disabledReason: string?,
+    on: boolean?, -- with `switches`: whether it starts switched on (default true)
     id: string?, -- defaults to `name` when omitted
     name: string?,
     icon: (string | number)?,
-    color: Color3?, -- tints the index badge, for a per-item category/rarity
+    color: Color3?, -- tints its icon, or a dot beside the name: a category or a rarity
 }
 
 export type ReorderListProps = {
     visibleWhen: VisibleWhen?, -- shown only while this holds
     rich: boolean?,
     showMoveButtons: boolean?,
+    -- a switch on every row: an item can be left out without losing its place
+    switches: boolean?,
     maxHeight: number?,
     onSelect: ((string?) -> ())?,
     name: string?,
@@ -58287,12 +62009,13 @@ export type ReorderListProps = {
     tooltip: string?,
     flag: string?, -- persists the ORDER (an array of ids)
     items: { string | ReorderItem }?,
-    rowHeight: number?, -- default 38, floor 26
-    showIndex: boolean?, -- the 1/2/3 badge, default true
+    rowHeight: number?, -- default 40, floor 26
+    showIndex: boolean?, -- the numbered places down the left, default true
     removable: boolean?, -- per-row remove button, default false
     emptyText: string?,
     onRemove: ((id: string) -> ())?,
-    callback: ((order: { string }) -> ())?,
+    -- the whole order, and the part of it that is switched on
+    callback: ((order: { string }, active: { string }) -> ())?,
 }
 
 export type InputProps = {
@@ -58345,7 +62068,7 @@ export type ColorPickerProps = {
     color: Color3?, -- initial colour (accepts a hex string too)
     alpha: number?, -- initial alpha 0..1 (default 1, no dedicated control in this layout - set via code)
     presets: { Color3 }?, -- quick-pick swatches under the RGB row
-    glow: boolean?, -- ambient glow behind the card (default true)
+    glow: boolean?, -- ambient glow behind the card (default false)
     forgetState: boolean?,
     callback: ((value: Color3, alpha: number) -> ())?,
 }
@@ -58365,7 +62088,7 @@ export type GradientPickerProps = {
     tooltip: string?,
     flag: string?,
     gradient: (ColorSequence | { Color3 } | { GradientStop })?, -- initial value
-    glow: boolean?, -- ambient glow behind the card (default true)
+    glow: boolean?, -- ambient glow behind the card (default false)
     forgetState: boolean?,
     callback: ((value: ColorSequence) -> ())?,
 }
@@ -58378,13 +62101,14 @@ export type HoldButtonProps = {
     tooltip: string?,
     flag: string?,
     holdDuration: number?, -- seconds the fill takes to complete (default 1)
-    danger: boolean?, -- tint the fill red instead of the accent colour
+    danger: boolean?, -- the same as style = "danger"
+    style: ButtonStyle?,
     locked: boolean?,
     callback: (() -> ())?,
 }
 
 export type ChangelogEntry = {
-    tag: string?, -- "ADDED" | "FIXED" | "CHANGED" | "REMOVED", or any custom tag
+    tag: string?, -- "Added" | "Fixed" | "Changed" | "Removed", or any custom tag
     text: string?,
 }
 
@@ -58403,6 +62127,7 @@ export type CollapsibleProps = {
     expanded: boolean?, -- start open (default false)
     flag: string?, -- config key for open/closed; derived from the name when omitted
     forgetState: boolean?, -- don't persist open/closed
+    popout: boolean?, -- false keeps the player from pulling it out of the window
 }
 
 export type SpacerProps = {
@@ -58445,7 +62170,7 @@ export type StatusCardProps = {
     width: number?, -- card width in pixels, default 260 - fixed-width by design, not full tab width
     collapsible: boolean?, -- shows the header chevron, default true
     expanded: boolean?, -- default true
-    glow: boolean?, -- ambient glow behind the card, default true
+    glow: boolean?, -- ambient glow behind the card, default false
     rows: { StatusCardRow }?,
 }
 
@@ -59285,6 +63010,10 @@ export type ReorderList = Moveable & {
     value: { string }, -- the current order, as ids
     locked: boolean,
     Get: (self: ReorderList) -> { string },
+    -- the order without what is switched off or unavailable
+    GetActive: (self: ReorderList) -> { string },
+    SetItemOn: (self: ReorderList, id: string, on: boolean, skipCallback: boolean?) -> boolean,
+    IsItemOn: (self: ReorderList, id: string) -> boolean,
     Set: (self: ReorderList, order: { string }, skipCallback: boolean?) -> (),
     Add: (self: ReorderList, item: string | ReorderItem, skipCallback: boolean?) -> boolean,
     -- RemoveItem, not Remove: Remove() destroys the element, as on every other component
@@ -59363,7 +63092,12 @@ export type StatusCard = Moveable & {
     Toggle: (self: StatusCard) -> (),
 }
 
-export type Section = Moveable & {}
+export type Section = Moveable & {
+    -- out of the window and onto the screen, with the rows under it; false when it cannot leave
+    PopOut: (self: Section, position: UDim2?) -> boolean,
+    Dock: (self: Section) -> (),
+    IsPoppedOut: (self: Section) -> boolean,
+}
 
 export type Label = Moveable & {
     Set: (self: Label, text: string) -> (),
@@ -59412,6 +63146,9 @@ export type Collapsible = Moveable & {
     SetExpanded: (self: Collapsible, expanded: boolean) -> (),
     Set: (self: Collapsible, expanded: boolean, skipAnimation: boolean?) -> (),
     Get: (self: Collapsible) -> boolean,
+    PopOut: (self: Collapsible, position: UDim2?) -> boolean,
+    Dock: (self: Collapsible) -> (),
+    IsPoppedOut: (self: Collapsible) -> boolean,
     CreateButton: (self: Collapsible, props: ButtonProps) -> Button,
     CreateFlipButton: (self: Collapsible, props: FlipButtonProps) -> FlipButton,
     CreateCopyButton: (self: Collapsible, props: CopyButtonProps) -> CopyButton,
@@ -59714,7 +63451,14 @@ export type Window = {
     PreviewsChanged: LuaSignal<(boolean)>,
     ImportConfig: (self: Window, raw: string) -> (boolean, string?),
     SetAutoloadConfig: (self: Window, name: string) -> boolean,
-    StartTour: (self: Window, steps: { TourStep }?) -> (),
+    -- plays these steps, else the window's own, else the ready-made ones; false when it cannot start
+    StartTour: (self: Window, steps: Tour?) -> boolean,
+    -- the tour of the first open, for a hub that writes it once its controls exist; before Show()
+    SetTour: (self: Window, steps: Tour?) -> (),
+    -- words of the hub's own on the minimised pill in place of the reading; nil goes back to it
+    SetPillStatus: (self: Window, text: string?) -> (),
+    -- every section, collapsible and panel left on the screen goes back into the window
+    DockAll: (self: Window) -> (),
     CreateTab: (self: Window, props: TabProps) -> Tab,
     -- Sidebar tabsMode only - a heading in the tab rail grouping the rows created after it. See
     -- tabSection.luau's own header comment for why it's inert on the top strip.
@@ -59742,6 +63486,8 @@ export type Window = {
     SetFont: (self: Window, name: string) -> (),
     -- Devlog 7 "glass window": 0 (opaque, default) to 100 (fully invisible)
     SetTransparency: (self: Window, percent: number) -> (),
+    -- a picture behind the whole window; nil takes it away. strength 0-1
+    SetBackgroundImage: (self: Window, source: (string | number)?, strength: number?) -> (),
     -- Devlog 7: frosts the game behind the window via a Lighting blur
     SetAcrylic: (self: Window, enabled: boolean, intensity: number?) -> (), -- intensity 0-1
     -- the window alone, black then white behind it, for the Rayfield Photo tool; yields ~1s
@@ -60885,13 +64631,39 @@ return {
         ["Secure mode"] = "Modo seguro",
         ["Signed in as"] = "Conectado como",
         ["Some assets couldn't be cached and won't appear."] = "Alguns recursos não puderam ser armazenados em cache e não vão aparecer.",
-        ["Tap to show"] = "Toque para mostrar",
         ["That doesn't look like a valid configuration"] = "Isso não parece ser uma configuração válida",
         ["Various"] = "Vários",
         ["Step %d of %d"] = "Passo %d de %d",
         ["Next"] = "Próximo",
         ["Finish"] = "Concluir",
-        ["Skip"] = "Pular",
+        ["Click or press %s to open"] = "Clique ou aperte %s para abrir",
+        ["Click to open"] = "Clique para abrir",
+        ["Tap to open"] = "Toque para abrir",
+        ["Session"] = "Sessão",
+        ["Players"] = "Jogadores",
+        ["Running"] = "Ativos",
+        ["Tab"] = "Aba",
+        ["Drag out of the window"] = "Arraste para fora da janela",
+        ["Out on the screen"] = "Solto na tela",
+        ["Bring back"] = "Trazer de volta",
+        ["Loading your settings"] = "Carregando suas configurações",
+        ["Building the interface"] = "Montando a interface",
+        ["Almost there"] = "Quase pronto",
+        ["Back"] = "Voltar",
+        ["Welcome to %s"] = "Boas-vindas ao %s",
+        ["A quick look at where things are. It takes a few seconds."] = "Um giro rápido para mostrar onde fica cada coisa. Leva poucos segundos.",
+        ["Tabs"] = "Abas",
+        ["Everything is grouped here. Pick a tab to see its options."] = "Tudo fica agrupado aqui. Escolha uma aba para ver as opções dela.",
+        ["Take it out of the window"] = "Tire da janela",
+        ["Drag a section by its name to leave it on the screen. Drag its corner to make it smaller."] = "Arraste uma seção pelo nome para deixar ela na tela. Puxe o canto para diminuir.",
+        ["Tap the button beside a section's name to leave it on the screen. Drag its corner to make it smaller."] = "Toque no botão ao lado do nome da seção para deixar ela na tela. Puxe o canto para diminuir.",
+        ["Search"] = "Pesquisa",
+        ["Type part of a name to jump straight to that option."] = "Digite parte de um nome para ir direto até a opção.",
+        ["Settings"] = "Configurações",
+        ["The theme, the size of the window and the key that opens it are in here."] = "O tema, o tamanho da janela e a tecla que abre ela ficam aqui.",
+        ["Close and come back"] = "Fechar e voltar",
+        ["This closes the window. Press %s or click the pill to open it again."] = "Isto fecha a janela. Aperte %s ou clique na pílula para abrir de novo.",
+        ["This closes the window. Tap the pill left on the screen to open it again."] = "Isto fecha a janela. Toque na pílula que fica na tela para abrir de novo.",
     },
     es = {
         ["%s is bound to %s. Kept %s."] = "%s está vinculado a %s. Se mantuvo %s.",
@@ -60922,13 +64694,39 @@ return {
         ["Secure mode"] = "Modo seguro",
         ["Signed in as"] = "Conectado como",
         ["Some assets couldn't be cached and won't appear."] = "Algunos recursos no se pudieron almacenar en caché y no aparecerán.",
-        ["Tap to show"] = "Toca para mostrar",
         ["That doesn't look like a valid configuration"] = "Esto no parece ser una configuración válida",
         ["Various"] = "Varios",
         ["Step %d of %d"] = "Paso %d de %d",
         ["Next"] = "Siguiente",
         ["Finish"] = "Finalizar",
-        ["Skip"] = "Omitir",
+        ["Click or press %s to open"] = "Haz clic o pulsa %s para abrir",
+        ["Click to open"] = "Haz clic para abrir",
+        ["Tap to open"] = "Toca para abrir",
+        ["Session"] = "Sesión",
+        ["Players"] = "Jugadores",
+        ["Running"] = "Activos",
+        ["Tab"] = "Pestaña",
+        ["Drag out of the window"] = "Arrástralo fuera de la ventana",
+        ["Out on the screen"] = "Suelto en la pantalla",
+        ["Bring back"] = "Traer de vuelta",
+        ["Loading your settings"] = "Cargando tu configuración",
+        ["Building the interface"] = "Creando la interfaz",
+        ["Almost there"] = "Ya casi está",
+        ["Back"] = "Atrás",
+        ["Welcome to %s"] = "Te damos la bienvenida a %s",
+        ["A quick look at where things are. It takes a few seconds."] = "Un vistazo rápido a dónde está cada cosa. Son unos segundos.",
+        ["Tabs"] = "Pestañas",
+        ["Everything is grouped here. Pick a tab to see its options."] = "Todo está agrupado aquí. Elige una pestaña para ver sus opciones.",
+        ["Take it out of the window"] = "Sácalo de la ventana",
+        ["Drag a section by its name to leave it on the screen. Drag its corner to make it smaller."] = "Arrastra una sección por su nombre para dejarla en la pantalla. Tira de la esquina para hacerla más pequeña.",
+        ["Tap the button beside a section's name to leave it on the screen. Drag its corner to make it smaller."] = "Toca el botón junto al nombre de una sección para dejarla en la pantalla. Tira de la esquina para hacerla más pequeña.",
+        ["Search"] = "Búsqueda",
+        ["Type part of a name to jump straight to that option."] = "Escribe parte de un nombre para ir directo a esa opción.",
+        ["Settings"] = "Ajustes",
+        ["The theme, the size of the window and the key that opens it are in here."] = "Aquí están el tema, el tamaño de la ventana y la tecla que la abre.",
+        ["Close and come back"] = "Cerrar y volver",
+        ["This closes the window. Press %s or click the pill to open it again."] = "Esto cierra la ventana. Pulsa %s o haz clic en la píldora para abrirla de nuevo.",
+        ["This closes the window. Tap the pill left on the screen to open it again."] = "Esto cierra la ventana. Toca la píldora que queda en la pantalla para abrirla de nuevo.",
     },
 }
 ]=====]
@@ -61196,7 +64994,7 @@ function colorSwatch.new(window, owner, opts)
         ZIndex = opts.zIndex or 3,
         Parent = opts.parent,
     })
-    window:Create("UICorner", { CornerRadius = UDim.new(0, 5), Parent = chip.frame })
+    window:Create("UICorner", { CornerRadius = UDim.new(0, 4), Parent = chip.frame })
     chip.stroke = window:Create("UIStroke", {
         Color = Color3.new(0, 0, 0),
         Transparency = 1,
@@ -61286,7 +65084,7 @@ local function popover(window)
         ZIndex = popoverZ,
         Parent = window.main,
     }, { BackgroundColor3 = "StatBackground" })
-    window:Create("UICorner", { CornerRadius = UDim.new(0, 10), Parent = frame })
+    window:Create("UICorner", { CornerRadius = UDim.new(0, 8), Parent = frame })
     window:Create("UIStroke", {
         Transparency = 0.85,
         ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
@@ -61344,11 +65142,11 @@ local function popover(window)
         Position = UDim2.new(0, pad, 1, -pad),
         AnchorPoint = Vector2.new(0, 1),
         BackgroundTransparency = 0.94,
-        TextSize = 13,
+        TextSize = 14,
         ZIndex = popoverZ + 2,
         Parent = frame,
     }, { BackgroundColor3 = "ContentColor", TextColor3 = "ContentColor", FontFace = "Font" })
-    window:Create("UICorner", { CornerRadius = UDim.new(0, 6), Parent = popoverState.hex })
+    window:Create("UICorner", { CornerRadius = UDim.new(0, 8), Parent = popoverState.hex })
     window:Connect(popoverState.hex.FocusLost, function()
         local chip = window._openSwatch
         if chip then
@@ -61391,6 +65189,7 @@ function colorSwatch._open(window, chip)
     state.editor:SetColor(h, s, v, false)
     state.hex.Text = "#" .. string.upper(chip.value:ToHex())
 
+    state.frame.Parent = if window:_isFloating(chip.owner) then window:_popoutTop() else window.main
     colorSwatch._place(window, chip)
     -- the page scrolling (or the window moving) carries the chip: the picker goes with it
     if state.follow then
@@ -61410,8 +65209,9 @@ end
 -- room under it.
 function colorSwatch._place(window, chip)
     local state = window._swatchPopover
-    local main = window.main
-    local scale = if main.Size.X.Offset > 0 then main.AbsoluteSize.X / main.Size.X.Offset else 1
+    -- the window, or the whole screen for a chip on a section pulled out of it
+    local main = state.frame.Parent
+    local scale = if main == window.main and main.Size.X.Offset > 0 then main.AbsoluteSize.X / main.Size.X.Offset else 1
     scale = if scale > 0 then scale else 1
     local chipAt = (chip.frame.AbsolutePosition - main.AbsolutePosition) / scale
     local chipSize = chip.frame.AbsoluteSize / scale
@@ -61487,10 +65287,30 @@ function colors.toColorSequence(color: Color3 | ColorSequence): ColorSequence
     return if typeof(color) == "ColorSequence" then color else ColorSequence.new(color)
 end
 
--- Choose the candidate with the stronger measured contrast, keeping the existing near-black style.
+-- Text on a filled colour: white wherever it reads (3:1), near-black on the lighter fills. The
+-- ratio alone calls near-black the stronger one on every mid green, blue and red, where to the eye
+-- it is the dimmer of the two and the button looks switched off.
 function colors.contrastText(color: Color3): Color3
-    local dark, light = Color3.fromRGB(20, 20, 20), Color3.new(1, 1, 1)
-    return if colors.contrastRatio(dark, color) >= colors.contrastRatio(light, color) then dark else light
+    local light = Color3.new(1, 1, 1)
+    return if colors.contrastRatio(light, color) >= 3 then light else Color3.fromRGB(20, 20, 20)
+end
+
+-- The knob on a lit switch, the ring on a chosen swatch: white wherever it can be seen, which is
+-- everywhere but on a very light accent. A mark is a large shape, so it needs less contrast than
+-- the text contrastText picks for.
+function colors.markOn(fill: Color3): Color3
+    local light = Color3.new(1, 1, 1)
+    return if colors.contrastRatio(light, fill) >= 1.9 then light else Color3.fromRGB(20, 20, 20)
+end
+
+-- A switch in either state: its track's fill and transparency, then its knob's. The whole track
+-- takes the accent when it is on - only the knob used to, on a track that looked the same both
+-- ways, so telling on from off meant reading which side the knob sat on.
+function colors.switchLook(theme: { [string]: any }, on: boolean): (Color3, number, Color3, number)
+    if on then
+        return theme.AccentColor, 0, colors.markOn(theme.AccentColor), 0
+    end
+    return theme.ToggleTrack, theme.ToggleTrackTransparency, theme.ToggleKnobOff, theme.ToggleKnobOffTransparency
 end
 
 -- Preserve a semantic/accent color when readable, otherwise use readable neutral text.
@@ -61541,7 +65361,7 @@ reference.entries = {
     {
         name = "CreateButton",
         code = 'local control = tab:CreateButton({name = "Button"})',
-        properties = 'export type ButtonProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    busyOnClick: boolean?,\n    actionOptions: {\n        busyText: string?,\n        successText: string?,\n        errorText: string?,\n        onComplete: ((boolean, any) -> ())?,\n    }?,\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    locked: boolean?,\n    -- a cheap destructive-action confirm: the first click just arms the button (its title flips\n    -- to confirmText for a few seconds), the callback only fires on the confirming second click\n    doubleClick: boolean?,\n    confirmText: string?, -- default "Click again to confirm"\n    callback: (() -> ())?,\n}',
+        properties = 'export type ButtonProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    busyOnClick: boolean?,\n    actionOptions: {\n        busyText: string?,\n        successText: string?,\n        errorText: string?,\n        onComplete: ((boolean, any) -> ())?,\n    }?,\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    locked: boolean?,\n    -- a cheap destructive-action confirm: the first click just arms the button (its title flips\n    -- to confirmText for a few seconds), the callback only fires on the confirming second click\n    doubleClick: boolean?,\n    confirmText: string?, -- default "Click again to confirm"\n    style: ButtonStyle?,\n    callback: (() -> ())?,\n}',
         methods = "export type Button = Moveable & {\n    locked: boolean,\n    SetLocked: (self: Button, locked: boolean, reason: string?) -> (),\n    -- Shared Lock/Unlock/IsLocked naming, aliased into SetLocked - see lockable.luau.\n    Lock: (self: Button, reason: string?) -> (),\n    Unlock: (self: Button) -> (),\n    IsLocked: (self: Button) -> boolean,\n}",
         props = { name = "Button" },
     },
@@ -61562,21 +65382,21 @@ reference.entries = {
     {
         name = "CreateRippleButton",
         code = 'local control = tab:CreateRippleButton({name = "RippleButton"})',
-        properties = "export type RippleButtonProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    callback: (() -> ())?,\n}",
+        properties = "export type RippleButtonProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    style: ButtonStyle?,\n    callback: (() -> ())?,\n}",
         methods = "export type RippleButton = Moveable & {}",
         props = { name = "RippleButton" },
     },
     {
         name = "CreateToggle",
         code = 'local control = tab:CreateToggle({name = "Toggle"})',
-        properties = "export type ToggleProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    -- true: a row in the window's Keybind panel (made with defaults if there is none); or a panel\n    keybindPanel: (boolean | KeybindPanel)?,\n    keybindPanelGroup: string?, -- the row's section header in that panel\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    flag: string?,\n    value: boolean?,\n    locked: boolean?,\n    forgetState: boolean?,\n    callback: ((value: boolean) -> ())?,\n    -- a small colour chip beside the switch that opens a picker; saved under colorFlag (default\n    -- the toggle's flag and \"Color\")\n    color: (Color3 | string)?,\n    colorFlag: string?,\n    colorCallback: ((color: Color3) -> ())?,\n}",
+        properties = "export type ToggleProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    -- true: a row in the window's Keybind panel (made with defaults if there is none); or a panel\n    keybindPanel: (boolean | KeybindPanel)?,\n    keybindPanelGroup: string?, -- the row's section header in that panel\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    showRunning: boolean?, -- false keeps it out of the pill's bars and its list of what is on\n    tooltip: string?,\n    flag: string?,\n    value: boolean?,\n    locked: boolean?,\n    forgetState: boolean?,\n    callback: ((value: boolean) -> ())?,\n    -- a small colour chip beside the switch that opens a picker; saved under colorFlag (default\n    -- the toggle's flag and \"Color\")\n    color: (Color3 | string)?,\n    colorFlag: string?,\n    colorCallback: ((color: Color3) -> ())?,\n}",
         methods = "export type Toggle = Moveable & {\n    value: boolean,\n    locked: boolean,\n    Set: (self: Toggle, value: boolean, skipCallback: boolean?) -> (),\n    SetLocked: (self: Toggle, locked: boolean, reason: string?) -> (),\n    -- Element Locking (ported from upstream Rayfield Gen2 1.2): shared Lock/Unlock/IsLocked\n    -- naming, aliased into this component's own SetLocked - see lockable.luau's own comment.\n    Lock: (self: Toggle, reason: string?) -> (),\n    Unlock: (self: Toggle) -> (),\n    IsLocked: (self: Toggle) -> boolean,\n\n    -- Runs fn(toggle) on a repeating timer for as long as this toggle is on; fn can return a\n    -- number to override the wait before the next call instead of `interval` (default 0.5s).\n    -- Managed and error-isolated per tick - see toggle.luau's own comment on why this beats a\n    -- hand-rolled while loop in the toggle's own callback.\n    Loop: (self: Toggle, fn: (toggle: any) -> number?, interval: number?) -> (),\n    color: Color3?, -- the chip's colour, when it has one\n    SetColor: (self: Toggle, color: Color3 | string, skipCallback: boolean?) -> (),\n}",
         props = { name = "Toggle" },
     },
     {
         name = "CreateSwitch",
         code = 'local control = tab:CreateSwitch({name = "Switch"})',
-        properties = "export type ToggleProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    -- true: a row in the window's Keybind panel (made with defaults if there is none); or a panel\n    keybindPanel: (boolean | KeybindPanel)?,\n    keybindPanelGroup: string?, -- the row's section header in that panel\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    flag: string?,\n    value: boolean?,\n    locked: boolean?,\n    forgetState: boolean?,\n    callback: ((value: boolean) -> ())?,\n    -- a small colour chip beside the switch that opens a picker; saved under colorFlag (default\n    -- the toggle's flag and \"Color\")\n    color: (Color3 | string)?,\n    colorFlag: string?,\n    colorCallback: ((color: Color3) -> ())?,\n}",
+        properties = "export type ToggleProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    -- true: a row in the window's Keybind panel (made with defaults if there is none); or a panel\n    keybindPanel: (boolean | KeybindPanel)?,\n    keybindPanelGroup: string?, -- the row's section header in that panel\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    showRunning: boolean?, -- false keeps it out of the pill's bars and its list of what is on\n    tooltip: string?,\n    flag: string?,\n    value: boolean?,\n    locked: boolean?,\n    forgetState: boolean?,\n    callback: ((value: boolean) -> ())?,\n    -- a small colour chip beside the switch that opens a picker; saved under colorFlag (default\n    -- the toggle's flag and \"Color\")\n    color: (Color3 | string)?,\n    colorFlag: string?,\n    colorCallback: ((color: Color3) -> ())?,\n}",
         methods = "export type Toggle = Moveable & {\n    value: boolean,\n    locked: boolean,\n    Set: (self: Toggle, value: boolean, skipCallback: boolean?) -> (),\n    SetLocked: (self: Toggle, locked: boolean, reason: string?) -> (),\n    -- Element Locking (ported from upstream Rayfield Gen2 1.2): shared Lock/Unlock/IsLocked\n    -- naming, aliased into this component's own SetLocked - see lockable.luau's own comment.\n    Lock: (self: Toggle, reason: string?) -> (),\n    Unlock: (self: Toggle) -> (),\n    IsLocked: (self: Toggle) -> boolean,\n\n    -- Runs fn(toggle) on a repeating timer for as long as this toggle is on; fn can return a\n    -- number to override the wait before the next call instead of `interval` (default 0.5s).\n    -- Managed and error-isolated per tick - see toggle.luau's own comment on why this beats a\n    -- hand-rolled while loop in the toggle's own callback.\n    Loop: (self: Toggle, fn: (toggle: any) -> number?, interval: number?) -> (),\n    color: Color3?, -- the chip's colour, when it has one\n    SetColor: (self: Toggle, color: Color3 | string, skipCallback: boolean?) -> (),\n}",
         props = { name = "Switch" },
     },
@@ -61590,8 +65410,8 @@ reference.entries = {
     {
         name = "CreateSection",
         code = 'local control = tab:CreateSection({name = "Section"})',
-        properties = "export type SectionProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    name: string?,\n    icon: (string | number)?,\n}",
-        methods = "export type Section = Moveable & {}",
+        properties = "export type SectionProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    name: string?,\n    icon: (string | number)?,\n    popout: boolean?, -- false keeps the player from pulling it out of the window\n}",
+        methods = "export type Section = Moveable & {\n    -- out of the window and onto the screen, with the rows under it; false when it cannot leave\n    PopOut: (self: Section, position: UDim2?) -> boolean,\n    Dock: (self: Section) -> (),\n    IsPoppedOut: (self: Section) -> boolean,\n}",
         props = { name = "Section" },
     },
     {
@@ -61625,7 +65445,7 @@ reference.entries = {
     {
         name = "CreateStatusCard",
         code = 'local control = tab:CreateStatusCard({name = "StatusCard"})',
-        properties = 'export type StatusCardProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    name: string?, -- header title, default "Status"\n    icon: (string | number)?,\n    width: number?, -- card width in pixels, default 260 - fixed-width by design, not full tab width\n    collapsible: boolean?, -- shows the header chevron, default true\n    expanded: boolean?, -- default true\n    glow: boolean?, -- ambient glow behind the card, default true\n    rows: { StatusCardRow }?,\n}',
+        properties = 'export type StatusCardProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    name: string?, -- header title, default "Status"\n    icon: (string | number)?,\n    width: number?, -- card width in pixels, default 260 - fixed-width by design, not full tab width\n    collapsible: boolean?, -- shows the header chevron, default true\n    expanded: boolean?, -- default true\n    glow: boolean?, -- ambient glow behind the card, default false\n    rows: { StatusCardRow }?,\n}',
         methods = "export type StatusCard = Moveable & {\n    expanded: boolean,\n    SetRow: (self: StatusCard, key: string, value: string, muted: boolean?) -> (),\n    AddRow: (self: StatusCard, row: StatusCardRow, index: number?) -> (),\n    RemoveRow: (self: StatusCard, key: string) -> (),\n    Set: (self: StatusCard, rows: { StatusCardRow }) -> (),\n    SetExpanded: (self: StatusCard, expanded: boolean) -> (),\n    Toggle: (self: StatusCard) -> (),\n}",
         props = { name = "StatusCard" },
     },
@@ -61653,8 +65473,8 @@ reference.entries = {
     {
         name = "CreateReorderList",
         code = 'local control = tab:CreateReorderList({name = "ReorderList"})',
-        properties = "export type ReorderListProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    rich: boolean?,\n    showMoveButtons: boolean?,\n    maxHeight: number?,\n    onSelect: ((string?) -> ())?,\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    flag: string?, -- persists the ORDER (an array of ids)\n    items: { string | ReorderItem }?,\n    rowHeight: number?, -- default 38, floor 26\n    showIndex: boolean?, -- the 1/2/3 badge, default true\n    removable: boolean?, -- per-row remove button, default false\n    emptyText: string?,\n    onRemove: ((id: string) -> ())?,\n    callback: ((order: { string }) -> ())?,\n}",
-        methods = "export type ReorderList = Moveable & {\n    SelectItem: (self: ReorderList, id: string?, silent: boolean?) -> boolean,\n    GetSelectedItem: (self: ReorderList) -> string?,\n    OnSelectionChanged: (self: ReorderList, callback: (string?) -> ()) -> () -> (),\n    MoveItem: (self: ReorderList, id: string, position: number) -> boolean,\n    -- follow a grid's selection: ticked items append, unticked leave, manual order is kept\n    BindTo: (\n        self: ReorderList,\n        grid: ItemGrid,\n        options: { map: ((item: any) -> (string | ReorderItem)?)? }?\n    ) -> () -> (),\n    Unbind: (self: ReorderList) -> (),\n    value: { string }, -- the current order, as ids\n    locked: boolean,\n    Get: (self: ReorderList) -> { string },\n    Set: (self: ReorderList, order: { string }, skipCallback: boolean?) -> (),\n    Add: (self: ReorderList, item: string | ReorderItem, skipCallback: boolean?) -> boolean,\n    -- RemoveItem, not Remove: Remove() destroys the element, as on every other component\n    RemoveItem: (self: ReorderList, id: string, skipCallback: boolean?) -> boolean,\n    Refresh: (self: ReorderList, items: { string | ReorderItem }, skipCallback: boolean?) -> (),\n    Lock: (self: ReorderList, reason: string?) -> (),\n    Unlock: (self: ReorderList) -> (),\n    IsLocked: (self: ReorderList) -> boolean,\n}",
+        properties = "export type ReorderListProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    rich: boolean?,\n    showMoveButtons: boolean?,\n    -- a switch on every row: an item can be left out without losing its place\n    switches: boolean?,\n    maxHeight: number?,\n    onSelect: ((string?) -> ())?,\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    flag: string?, -- persists the ORDER (an array of ids)\n    items: { string | ReorderItem }?,\n    rowHeight: number?, -- default 40, floor 26\n    showIndex: boolean?, -- the numbered places down the left, default true\n    removable: boolean?, -- per-row remove button, default false\n    emptyText: string?,\n    onRemove: ((id: string) -> ())?,\n    -- the whole order, and the part of it that is switched on\n    callback: ((order: { string }, active: { string }) -> ())?,\n}",
+        methods = "export type ReorderList = Moveable & {\n    SelectItem: (self: ReorderList, id: string?, silent: boolean?) -> boolean,\n    GetSelectedItem: (self: ReorderList) -> string?,\n    OnSelectionChanged: (self: ReorderList, callback: (string?) -> ()) -> () -> (),\n    MoveItem: (self: ReorderList, id: string, position: number) -> boolean,\n    -- follow a grid's selection: ticked items append, unticked leave, manual order is kept\n    BindTo: (\n        self: ReorderList,\n        grid: ItemGrid,\n        options: { map: ((item: any) -> (string | ReorderItem)?)? }?\n    ) -> () -> (),\n    Unbind: (self: ReorderList) -> (),\n    value: { string }, -- the current order, as ids\n    locked: boolean,\n    Get: (self: ReorderList) -> { string },\n    -- the order without what is switched off or unavailable\n    GetActive: (self: ReorderList) -> { string },\n    SetItemOn: (self: ReorderList, id: string, on: boolean, skipCallback: boolean?) -> boolean,\n    IsItemOn: (self: ReorderList, id: string) -> boolean,\n    Set: (self: ReorderList, order: { string }, skipCallback: boolean?) -> (),\n    Add: (self: ReorderList, item: string | ReorderItem, skipCallback: boolean?) -> boolean,\n    -- RemoveItem, not Remove: Remove() destroys the element, as on every other component\n    RemoveItem: (self: ReorderList, id: string, skipCallback: boolean?) -> boolean,\n    Refresh: (self: ReorderList, items: { string | ReorderItem }, skipCallback: boolean?) -> (),\n    Lock: (self: ReorderList, reason: string?) -> (),\n    Unlock: (self: ReorderList) -> (),\n    IsLocked: (self: ReorderList) -> boolean,\n}",
         props = { name = "ReorderList" },
     },
     {
@@ -61825,14 +65645,14 @@ reference.entries = {
     {
         name = "CreateColorPicker",
         code = 'local control = tab:CreateColorPicker({name = "ColorPicker"})',
-        properties = 'export type ColorPickerProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    callbackPolicy: ("live" | "throttle" | "commit")?,\n    callbackInterval: number?,\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    flag: string?,\n    color: Color3?, -- initial colour (accepts a hex string too)\n    alpha: number?, -- initial alpha 0..1 (default 1, no dedicated control in this layout - set via code)\n    presets: { Color3 }?, -- quick-pick swatches under the RGB row\n    glow: boolean?, -- ambient glow behind the card (default true)\n    forgetState: boolean?,\n    callback: ((value: Color3, alpha: number) -> ())?,\n}',
+        properties = 'export type ColorPickerProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    callbackPolicy: ("live" | "throttle" | "commit")?,\n    callbackInterval: number?,\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    flag: string?,\n    color: Color3?, -- initial colour (accepts a hex string too)\n    alpha: number?, -- initial alpha 0..1 (default 1, no dedicated control in this layout - set via code)\n    presets: { Color3 }?, -- quick-pick swatches under the RGB row\n    glow: boolean?, -- ambient glow behind the card (default false)\n    forgetState: boolean?,\n    callback: ((value: Color3, alpha: number) -> ())?,\n}',
         methods = "export type ColorPicker = Moveable & {\n    value: Color3,\n    alpha: number,\n    locked: boolean,\n    Set: (self: ColorPicker, value: Color3 | string, skipCallback: boolean?) -> (),\n    SetAlpha: (self: ColorPicker, alpha: number, skipCallback: boolean?) -> (),\n    SetGlow: (self: ColorPicker, shown: boolean) -> (),\n    -- Element Locking (ported from upstream Rayfield Gen2 1.2): dims the element and covers it\n    -- with an input-blocking scrim. `reason` replaces its description while locked.\n    Lock: (self: ColorPicker, reason: string?) -> (),\n    Unlock: (self: ColorPicker) -> (),\n    IsLocked: (self: ColorPicker) -> boolean,\n}",
         props = { name = "ColorPicker" },
     },
     {
         name = "CreateGradientPicker",
         code = 'local control = tab:CreateGradientPicker({name = "GradientPicker"})',
-        properties = 'export type GradientPickerProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    callbackPolicy: ("live" | "throttle" | "commit")?,\n    callbackInterval: number?,\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    flag: string?,\n    gradient: (ColorSequence | { Color3 } | { GradientStop })?, -- initial value\n    glow: boolean?, -- ambient glow behind the card (default true)\n    forgetState: boolean?,\n    callback: ((value: ColorSequence) -> ())?,\n}',
+        properties = 'export type GradientPickerProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    callbackPolicy: ("live" | "throttle" | "commit")?,\n    callbackInterval: number?,\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    flag: string?,\n    gradient: (ColorSequence | { Color3 } | { GradientStop })?, -- initial value\n    glow: boolean?, -- ambient glow behind the card (default false)\n    forgetState: boolean?,\n    callback: ((value: ColorSequence) -> ())?,\n}',
         methods = "export type GradientPicker = Moveable & {\n    value: ColorSequence,\n    Set: (self: GradientPicker, value: ColorSequence | { Color3 } | { GradientStop }, skipCallback: boolean?) -> (),\n    SetGlow: (self: GradientPicker, shown: boolean) -> (),\n}",
         props = { name = "GradientPicker" },
     },
@@ -61860,22 +65680,22 @@ reference.entries = {
     {
         name = "CreatePanel",
         code = 'local control = tab:CreatePanel({name = "Panel"})\nlocal page = control:CreatePage({name = "First"})\npage:CreateLabel({text = "Page content"})',
-        properties = 'export type PanelProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    showPagePills: boolean?, -- false when a separate selector owns page navigation\n    -- page pills that do not fit beside the title: "text" (default) clips and scrolls them with\n    -- faded edges, "icons" shows icon-only pills with the name as a tooltip, "auto" switches to\n    -- icons only while names do not fit. Identical to before whenever everything fits.\n    pageTabs: ("text" | "icons" | "auto")?,\n    name: string?, -- the card\'s instance name; the header shows the CURRENT page, not this\n    onPageChanged: ((page: string) -> ())?, -- a page change the player (or SelectPage) made\n    flag: string?, -- config key for the open page; derived from the name when omitted\n    forgetState: boolean?, -- don\'t persist which page is open\n}',
-        methods = "export type Panel = Moveable & {\n    -- the first page created is the one the panel opens on\n    CreatePage: (self: Panel, props: { name: string?, icon: (string | number)? }) -> PanelPage,\n    -- by index, by name, or by the page object; false for a page this panel does not have\n    SelectPage: (self: Panel, page: number | string | PanelPage, skipCallback: boolean?) -> boolean,\n    -- like SelectPage, but a page this panel does not have YET is remembered and opened when built\n    Set: (self: Panel, page: number | string | PanelPage, skipCallback: boolean?) -> boolean,\n    GetPage: (self: Panel) -> string?,\n}",
+        properties = 'export type PanelProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    showPagePills: boolean?, -- false when a separate selector owns page navigation\n    -- page pills that do not fit beside the title: "text" (default) clips and scrolls them with\n    -- faded edges, "icons" shows icon-only pills with the name as a tooltip, "auto" switches to\n    -- icons only while names do not fit. Identical to before whenever everything fits.\n    pageTabs: ("text" | "icons" | "auto")?,\n    name: string?, -- the card\'s instance name; the header shows the CURRENT page, not this\n    onPageChanged: ((page: string) -> ())?, -- a page change the player (or SelectPage) made\n    flag: string?, -- config key for the open page; derived from the name when omitted\n    forgetState: boolean?, -- don\'t persist which page is open\n    popout: boolean?, -- false keeps the player from pulling it out of the window\n}',
+        methods = "export type Panel = Moveable & {\n    -- the first page created is the one the panel opens on\n    CreatePage: (self: Panel, props: { name: string?, icon: (string | number)? }) -> PanelPage,\n    -- by index, by name, or by the page object; false for a page this panel does not have\n    SelectPage: (self: Panel, page: number | string | PanelPage, skipCallback: boolean?) -> boolean,\n    -- like SelectPage, but a page this panel does not have YET is remembered and opened when built\n    Set: (self: Panel, page: number | string | PanelPage, skipCallback: boolean?) -> boolean,\n    GetPage: (self: Panel) -> string?,\n    PopOut: (self: Panel, position: UDim2?) -> boolean,\n    Dock: (self: Panel) -> (),\n    IsPoppedOut: (self: Panel) -> boolean,\n}",
         props = { name = "Panel" },
     },
     {
         name = "CreateHoldButton",
         code = 'local control = tab:CreateHoldButton({name = "HoldButton"})',
-        properties = "export type HoldButtonProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    flag: string?,\n    holdDuration: number?, -- seconds the fill takes to complete (default 1)\n    danger: boolean?, -- tint the fill red instead of the accent colour\n    locked: boolean?,\n    callback: (() -> ())?,\n}",
+        properties = 'export type HoldButtonProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    name: string?,\n    description: string?,\n    icon: (string | number)?,\n    tooltip: string?,\n    flag: string?,\n    holdDuration: number?, -- seconds the fill takes to complete (default 1)\n    danger: boolean?, -- the same as style = "danger"\n    style: ButtonStyle?,\n    locked: boolean?,\n    callback: (() -> ())?,\n}',
         methods = "export type HoldButton = Moveable & {\n    locked: boolean,\n    SetLocked: (self: HoldButton, locked: boolean, reason: string?) -> (),\n    -- Shared Lock/Unlock/IsLocked naming, aliased into SetLocked - see lockable.luau.\n    Lock: (self: HoldButton, reason: string?) -> (),\n    Unlock: (self: HoldButton) -> (),\n    IsLocked: (self: HoldButton) -> boolean,\n}",
         props = { name = "HoldButton" },
     },
     {
         name = "CreateCollapsible",
         code = 'local control = tab:CreateCollapsible({name = "Collapsible"})',
-        properties = "export type CollapsibleProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    name: string?,\n    icon: (string | number)?,\n    expanded: boolean?, -- start open (default false)\n    flag: string?, -- config key for open/closed; derived from the name when omitted\n    forgetState: boolean?, -- don't persist open/closed\n}",
-        methods = "export type Collapsible = Moveable & {\n    expanded: boolean,\n    Toggle: (self: Collapsible) -> (),\n    SetExpanded: (self: Collapsible, expanded: boolean) -> (),\n    Set: (self: Collapsible, expanded: boolean, skipAnimation: boolean?) -> (),\n    Get: (self: Collapsible) -> boolean,\n    CreateButton: (self: Collapsible, props: ButtonProps) -> Button,\n    CreateFlipButton: (self: Collapsible, props: FlipButtonProps) -> FlipButton,\n    CreateCopyButton: (self: Collapsible, props: CopyButtonProps) -> CopyButton,\n    CreateRippleButton: (self: Collapsible, props: RippleButtonProps) -> RippleButton,\n    CreateToggle: (self: Collapsible, props: ToggleProps) -> Toggle,\n    CreateSwitch: (self: Collapsible, props: ToggleProps) -> Toggle,\n    CreateCheckbox: (self: Collapsible, props: CheckboxProps) -> Checkbox,\n    CreateSlider: (self: Collapsible, props: SliderProps) -> Slider,\n    CreateDropdown: (self: Collapsible, props: DropdownProps) -> Dropdown,\n    CreatePlayerDropdown: (self: Collapsible, props: PlayerDropdownProps) -> PlayerDropdown,\n    CreateReorderList: (self: Collapsible, props: ReorderListProps) -> ReorderList,\n    CreateItemGrid: (self: Collapsible, props: ItemGridProps) -> ItemGrid,\n    CreateListPicker: (self: Collapsible, props: ListPickerProps) -> ListPicker,\n    CreateTabbox: (self: Collapsible, props: TabboxProps) -> Tabbox,\n    CreatePanel: (self: Collapsible, props: PanelProps) -> Panel,\n    CreateInput: (self: Collapsible, props: InputProps) -> Input,\n    CreateKeybind: (self: Collapsible, props: KeybindProps) -> Keybind,\n    CreateColorPicker: (self: Collapsible, props: ColorPickerProps) -> ColorPicker,\n    CreateGradientPicker: (self: Collapsible, props: GradientPickerProps?) -> GradientPicker,\n    CreateStat: (self: Collapsible, props: StatProps) -> Stat,\n    CreateStatusCard: (self: Collapsible, props: StatusCardProps) -> StatusCard,\n    CreateSection: (self: Collapsible, props: SectionProps) -> Section,\n    CreateLabel: (self: Collapsible, props: LabelProps?) -> Label,\n    CreateParagraph: (self: Collapsible, props: ParagraphProps?) -> Paragraph,\n    CreateRichText: (self: Collapsible, props: RichTextProps?) -> RichText,\n    CreateInfoPanel: (self: Collapsible, props: InfoPanelProps?) -> InfoPanel,\n    CreateDivider: (self: Collapsible, props: DividerProps?) -> Divider,\n    CreateProgressBar: (self: Collapsible, props: ProgressBarProps) -> ProgressBar,\n    CreateConsole: (self: Collapsible, props: ConsoleProps) -> Console,\n    CreateChart: (self: Collapsible, props: ChartProps) -> Chart,\n    CreateStackedChart: (self: Collapsible, props: StackedChartProps) -> StackedChart,\n    CreateTarget: (self: Collapsible, props: TargetProps) -> Target,\n    CreateItemPicker: (self: Collapsible, props: ItemPickerProps) -> ItemPicker,\n    CreateItemDetails: (self: Collapsible, props: ItemDetailsProps?) -> ItemDetails,\n    CreateDashboard: (self: Collapsible, props: DashboardProps?) -> Dashboard,\n    CreateESPPreview: (self: Collapsible, props: ESPPreviewProps?) -> ESPPreview,\n    CreateSkinPreview: (self: Collapsible, props: SkinPreviewProps?) -> SkinPreview,\n    CreateColorSwatch: (self: Collapsible, props: ColorSwatchProps) -> ColorSwatch,\n    CreateCountdown: (self: Collapsible, props: CountdownProps) -> Countdown,\n    CreateFAQ: (self: Collapsible, props: FAQProps) -> FAQ,\n    CreateTable: (self: Collapsible, props: TableProps) -> Table,\n    CreateStepper: (self: Collapsible, props: StepperProps) -> Stepper,\n    CreateScrollHint: (self: Collapsible, props: ScrollHintProps?) -> ScrollHint,\n    CreateSegmentedPicker: (self: Collapsible, props: SegmentedPickerProps?) -> SegmentedPicker,\n    CreateShimmerLabel: (self: Collapsible, props: ShimmerLabelProps?) -> ShimmerLabel,\n    CreateGroup: (self: Collapsible, props: GroupProps?) -> Group,\n    -- a row of columns in one call; the columns are in row.columns\n    CreateColumns: (self: Collapsible, props: GroupProps?) -> Group,\n    CreateHoldButton: (self: Collapsible, props: HoldButtonProps?) -> HoldButton,\n    CreateCollapsible: (self: Collapsible, props: CollapsibleProps?) -> Collapsible,\n    CreateChangelog: (self: Collapsible, props: ChangelogProps?) -> Changelog,\n    CreateSpacer: (self: Collapsible, props: SpacerProps?) -> Spacer,\n}",
+        properties = "export type CollapsibleProps = {\n    visibleWhen: VisibleWhen?, -- shown only while this holds\n    name: string?,\n    icon: (string | number)?,\n    expanded: boolean?, -- start open (default false)\n    flag: string?, -- config key for open/closed; derived from the name when omitted\n    forgetState: boolean?, -- don't persist open/closed\n    popout: boolean?, -- false keeps the player from pulling it out of the window\n}",
+        methods = "export type Collapsible = Moveable & {\n    expanded: boolean,\n    Toggle: (self: Collapsible) -> (),\n    SetExpanded: (self: Collapsible, expanded: boolean) -> (),\n    Set: (self: Collapsible, expanded: boolean, skipAnimation: boolean?) -> (),\n    Get: (self: Collapsible) -> boolean,\n    PopOut: (self: Collapsible, position: UDim2?) -> boolean,\n    Dock: (self: Collapsible) -> (),\n    IsPoppedOut: (self: Collapsible) -> boolean,\n    CreateButton: (self: Collapsible, props: ButtonProps) -> Button,\n    CreateFlipButton: (self: Collapsible, props: FlipButtonProps) -> FlipButton,\n    CreateCopyButton: (self: Collapsible, props: CopyButtonProps) -> CopyButton,\n    CreateRippleButton: (self: Collapsible, props: RippleButtonProps) -> RippleButton,\n    CreateToggle: (self: Collapsible, props: ToggleProps) -> Toggle,\n    CreateSwitch: (self: Collapsible, props: ToggleProps) -> Toggle,\n    CreateCheckbox: (self: Collapsible, props: CheckboxProps) -> Checkbox,\n    CreateSlider: (self: Collapsible, props: SliderProps) -> Slider,\n    CreateDropdown: (self: Collapsible, props: DropdownProps) -> Dropdown,\n    CreatePlayerDropdown: (self: Collapsible, props: PlayerDropdownProps) -> PlayerDropdown,\n    CreateReorderList: (self: Collapsible, props: ReorderListProps) -> ReorderList,\n    CreateItemGrid: (self: Collapsible, props: ItemGridProps) -> ItemGrid,\n    CreateListPicker: (self: Collapsible, props: ListPickerProps) -> ListPicker,\n    CreateTabbox: (self: Collapsible, props: TabboxProps) -> Tabbox,\n    CreatePanel: (self: Collapsible, props: PanelProps) -> Panel,\n    CreateInput: (self: Collapsible, props: InputProps) -> Input,\n    CreateKeybind: (self: Collapsible, props: KeybindProps) -> Keybind,\n    CreateColorPicker: (self: Collapsible, props: ColorPickerProps) -> ColorPicker,\n    CreateGradientPicker: (self: Collapsible, props: GradientPickerProps?) -> GradientPicker,\n    CreateStat: (self: Collapsible, props: StatProps) -> Stat,\n    CreateStatusCard: (self: Collapsible, props: StatusCardProps) -> StatusCard,\n    CreateSection: (self: Collapsible, props: SectionProps) -> Section,\n    CreateLabel: (self: Collapsible, props: LabelProps?) -> Label,\n    CreateParagraph: (self: Collapsible, props: ParagraphProps?) -> Paragraph,\n    CreateRichText: (self: Collapsible, props: RichTextProps?) -> RichText,\n    CreateInfoPanel: (self: Collapsible, props: InfoPanelProps?) -> InfoPanel,\n    CreateDivider: (self: Collapsible, props: DividerProps?) -> Divider,\n    CreateProgressBar: (self: Collapsible, props: ProgressBarProps) -> ProgressBar,\n    CreateConsole: (self: Collapsible, props: ConsoleProps) -> Console,\n    CreateChart: (self: Collapsible, props: ChartProps) -> Chart,\n    CreateStackedChart: (self: Collapsible, props: StackedChartProps) -> StackedChart,\n    CreateTarget: (self: Collapsible, props: TargetProps) -> Target,\n    CreateItemPicker: (self: Collapsible, props: ItemPickerProps) -> ItemPicker,\n    CreateItemDetails: (self: Collapsible, props: ItemDetailsProps?) -> ItemDetails,\n    CreateDashboard: (self: Collapsible, props: DashboardProps?) -> Dashboard,\n    CreateESPPreview: (self: Collapsible, props: ESPPreviewProps?) -> ESPPreview,\n    CreateSkinPreview: (self: Collapsible, props: SkinPreviewProps?) -> SkinPreview,\n    CreateColorSwatch: (self: Collapsible, props: ColorSwatchProps) -> ColorSwatch,\n    CreateCountdown: (self: Collapsible, props: CountdownProps) -> Countdown,\n    CreateFAQ: (self: Collapsible, props: FAQProps) -> FAQ,\n    CreateTable: (self: Collapsible, props: TableProps) -> Table,\n    CreateStepper: (self: Collapsible, props: StepperProps) -> Stepper,\n    CreateScrollHint: (self: Collapsible, props: ScrollHintProps?) -> ScrollHint,\n    CreateSegmentedPicker: (self: Collapsible, props: SegmentedPickerProps?) -> SegmentedPicker,\n    CreateShimmerLabel: (self: Collapsible, props: ShimmerLabelProps?) -> ShimmerLabel,\n    CreateGroup: (self: Collapsible, props: GroupProps?) -> Group,\n    -- a row of columns in one call; the columns are in row.columns\n    CreateColumns: (self: Collapsible, props: GroupProps?) -> Group,\n    CreateHoldButton: (self: Collapsible, props: HoldButtonProps?) -> HoldButton,\n    CreateCollapsible: (self: Collapsible, props: CollapsibleProps?) -> Collapsible,\n    CreateChangelog: (self: Collapsible, props: ChangelogProps?) -> Changelog,\n    CreateSpacer: (self: Collapsible, props: SpacerProps?) -> Spacer,\n}",
         props = { name = "Collapsible" },
     },
     {
@@ -62196,23 +66016,6 @@ constants.accent = {
     onStroke = Color3.fromRGB(32, 201, 144),
 }
 
--- Stat card accents per direction (fill drives the card + glow, stroke is the brighter edge).
-constants.statAccents = {
-    positive = {
-        fill = ColorSequence.new(Color3.fromRGB(0, 170, 127), Color3.fromRGB(0, 134, 98)),
-        stroke = ColorSequence.new(Color3.fromRGB(0, 213, 156), Color3.fromRGB(0, 189, 135)),
-    },
-    negative = {
-        fill = ColorSequence.new(Color3.fromRGB(172, 47, 47), Color3.fromRGB(135, 37, 37)),
-        stroke = ColorSequence.new(Color3.fromRGB(255, 75, 75), Color3.fromRGB(244, 67, 67)),
-    },
-    -- Neutral matches RF2's default green stat exactly
-    neutral = {
-        fill = ColorSequence.new(Color3.fromRGB(0, 170, 127), Color3.fromRGB(0, 134, 98)),
-        stroke = ColorSequence.new(Color3.fromRGB(0, 213, 156), Color3.fromRGB(0, 189, 135)),
-    },
-}
-
 -- Named stacking layers for window furniture (assumes Global ZIndexBehavior)
 constants.zIndex = {
     bottomFade = 100,
@@ -62221,10 +66024,6 @@ constants.zIndex = {
     -- sweeps across - live-caught the fade painting straight over the grip's arc, tinting it
     -- with a grey diagonal wash, since bottomFade (100) outranked the grip's old ZIndex (20)
     resizeGrip = 1100,
-    -- the loading splash (icon/title/tip, first-show only): above ordinary window content, same
-    -- reasoning as greeting below - plays before any of it has faded in yet, but a defensive
-    -- tier beats relying on paint order matching build order
-    loading = 1150,
     -- the greeting intro overlay: above ordinary window content (topbar, tabs, elements all sit
     -- near the default 1) but below notification/toast/restore/tooltip, which should still be
     -- able to show over it in the rare case one fires while a greeting is playing
@@ -62249,8 +66048,13 @@ constants.zIndex = {
 constants.displayOrder = {
     window = 99999,
     banner = 100000,
+    loading = 100005, -- the first open's animation, on a gui of its own
+    -- sections pulled out of the window, one gui each, and what floats over them (a tooltip, a
+    -- colour picker)
+    popout = 100010,
+    popoutTop = 100080,
     -- modal popups sit above everything, dim included
-    popup = 100001,
+    popup = 100100,
 }
 
 return constants
@@ -62586,6 +66390,7 @@ function contract.install(window, control)
             if index then
                 table.remove(host.elements, index)
             end
+            window:_queueBlocks(host)
             if host._reflowRow then
                 host:_reflowRow()
             end
@@ -62849,11 +66654,7 @@ function feedback.text(control)
     local status = control._status
     if status and status.kind ~= "idle" then
         return status.text
-            .. (
-                if status.progress ~= nil
-                    then " · " .. tostring(math.floor(status.progress * 100 + 0.5)) .. "%"
-                    else ""
-            )
+            .. (if status.progress ~= nil then " " .. tostring(math.floor(status.progress * 100 + 0.5)) .. "%" else "")
     end
     return nil
 end
@@ -62864,7 +66665,7 @@ function feedback.render(control)
         return
     end
     local text = feedback.text(control)
-    local shown = control._shown ~= false and not control._userHidden and not window.hidden
+    local shown = control._shown ~= false and not control._userHidden and not window:_asleep(control)
     if text or control._feedbackBase then
         feedback.capture(control)
         -- Compact rows retain their height: hover/ShowHelp exposes status; a blocked card also opens help on tap.
@@ -62881,10 +66682,10 @@ function feedback.render(control)
                 bindings.TextTransparency = {
                     "SecondaryTextTransparency",
                     function(value)
-                        if control._shown == false or control._userHidden or window.hidden then
+                        if control._shown == false or control._userHidden or window:_asleep(control) then
                             return 1
                         end
-                        return if feedback.text(control) then 0 else value
+                        return if feedback.text(control) and not control.locked then 0 else value
                     end,
                 }
                 bindings.TextColor3 = {
@@ -62918,7 +66719,7 @@ function feedback.render(control)
                 :Create(descriptor.titleLabel, TweenInfo.new(0.12), {
                     TextColor3 = color,
                     TextTransparency = if shown
-                        then (if text then 0 else window.theme.SecondaryTextTransparency)
+                        then (if text and not control.locked then 0 else window.theme.SecondaryTextTransparency)
                         else 1,
                 })
                 :Play()
@@ -62943,7 +66744,7 @@ function feedback.render(control)
         end)
         window:ConnectFor(control, shield.MouseEnter, function()
             local message = feedback.text(control)
-            if message and window:_interactive() then
+            if message and window:_interactive(control) then
                 window:_showTooltip(message)
             end
         end)
@@ -64309,7 +68110,7 @@ function hsvEditor.build(window, owner, parent, opts)
     -- Saturation/Value square: hue-tinted base, a white->clear saturation gradient (left->right)
     -- layered on top, and a clear->black value gradient (top->bottom) over that.
     local square = window:Create("Frame", {
-        Size = UDim2.fromOffset(squareSize, squareSize),
+        Size = UDim2.new(1, 0, 0, squareSize),
         BackgroundColor3 = Color3.fromHSV(hue, 1, 1),
         BorderSizePixel = 0,
 
@@ -64317,7 +68118,7 @@ function hsvEditor.build(window, owner, parent, opts)
 
         Parent = root,
     })
-    window:Create("UICorner", { CornerRadius = UDim.new(0, 10), Parent = square })
+    window:Create("UICorner", { CornerRadius = UDim.new(0, 8), Parent = square })
     local squareStroke = window:Create("UIStroke", {
         Color = Color3.fromRGB(255, 255, 255),
 
@@ -64335,7 +68136,7 @@ function hsvEditor.build(window, owner, parent, opts)
 
         Parent = square,
     })
-    window:Create("UICorner", { CornerRadius = UDim.new(0, 10), Parent = satOverlay })
+    window:Create("UICorner", { CornerRadius = UDim.new(0, 8), Parent = satOverlay })
     window:Create("UIGradient", {
         Transparency = NumberSequence.new({
             NumberSequenceKeypoint.new(0, 0),
@@ -64353,7 +68154,7 @@ function hsvEditor.build(window, owner, parent, opts)
 
         Parent = square,
     })
-    window:Create("UICorner", { CornerRadius = UDim.new(0, 10), Parent = valOverlay })
+    window:Create("UICorner", { CornerRadius = UDim.new(0, 8), Parent = valOverlay })
     window:Create("UIGradient", {
         Rotation = 90,
         Transparency = NumberSequence.new({
@@ -64461,6 +68262,14 @@ function hsvEditor.build(window, owner, parent, opts)
             variables.tweenService:Create(cursor, moveInfo, { Position = satPos, BackgroundColor3 = swatch }):Play()
             variables.tweenService:Create(hueHandle, moveInfo, { Position = huePos, BackgroundColor3 = mapHue }):Play()
         end
+    end
+
+    -- Place the editor and size it: as wide as asked, with a colour map this tall over the rail.
+    function controller:SetBounds(position: UDim2, width: UDim, mapHeight: number)
+        root.Position = position
+        root.Size = UDim2.new(width, UDim.new(0, mapHeight + gap + hueHeight))
+        square.Size = UDim2.new(1, 0, 0, mapHeight)
+        hueBar.Position = UDim2.fromOffset(0, mapHeight + gap)
     end
 
     function controller:SetColor(h, s, v, animate)
@@ -65465,7 +69274,7 @@ function presentation.thumbnail(window, owner, parent, size, connect)
         { Name = "Thumbnail", Size = UDim2.fromOffset(size, size), BorderSizePixel = 0, Parent = parent },
         { BackgroundColor3 = "StatBackground" }
     )
-    window:Create("UICorner", { CornerRadius = UDim.new(0, 10), Parent = frame })
+    window:Create("UICorner", { CornerRadius = UDim.new(0, 8), Parent = frame })
     local fallback = window:Create("TextLabel", {
         Text = "?",
         TextSize = math.floor(size * 0.35),
@@ -65478,7 +69287,7 @@ function presentation.thumbnail(window, owner, parent, size, connect)
         "ImageLabel",
         { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ScaleType = Enum.ScaleType.Fit, Parent = frame }
     )
-    window:Create("UICorner", { CornerRadius = UDim.new(0, 10), Parent = picture })
+    window:Create("UICorner", { CornerRadius = UDim.new(0, 8), Parent = picture })
     local function refresh()
         fallback.Visible = not picture.IsLoaded or picture.Image == ""
     end
@@ -65510,16 +69319,16 @@ function presentation.badge(window, parent, spec, height)
         Name = "Badge",
         Text = tostring(spec.text or ""),
         RichText = false,
-        TextSize = if height < 20 then 10 else 11,
+        TextSize = 12,
         TextTruncate = Enum.TextTruncate.AtEnd,
         AutomaticSize = Enum.AutomaticSize.X,
         Size = UDim2.fromOffset(0, height),
         BorderSizePixel = 0,
         BackgroundTransparency = 0.85,
         Parent = parent,
-    }, { TextColor3 = "ContentColor", BackgroundColor3 = "ContentColor", FontFace = "Font" })
+    }, { TextColor3 = "ContentColor", BackgroundColor3 = "ContentColor", FontFace = "TitleFont" })
     window:Create("UIPadding", { PaddingLeft = UDim.new(0, 7), PaddingRight = UDim.new(0, 7), Parent = label })
-    window:Create("UICorner", { CornerRadius = UDim.new(0, 6), Parent = label })
+    window:Create("UICorner", { CornerRadius = UDim.new(0, 8), Parent = label })
     local constraint = window:Create("UISizeConstraint", { MaxSize = Vector2.new(10000, height), Parent = label })
     local function fit()
         local width = parent.AbsoluteSize.X
@@ -65947,8 +69756,8 @@ local function moveable<T>(class: T): T
                 if self.descriptor and self.descriptor.main then
                     self.window:_setPageChildVisible(self.descriptor.main, true)
                 end
-                if self.window and not self.window.hidden then
-                    self:_setShown(true, self.window:_interactive())
+                if self.window and not self.window:_asleep(self) then
+                    self:_setShown(true, self.window:_interactive(self))
                 end
             else
                 self._userHidden = true
@@ -67221,37 +71030,42 @@ local windowSizing = require(script.Parent.windowSizing)
 
 local persistenceSettings = {}
 
-type SettingsWindow = {
-    settings: {
-        toggleKeybind: EnumItem,
-        mouseOverride: boolean,
-        keepOnScreen: boolean,
-        welcomeToast: boolean,
-        haptics: boolean,
-        soundEffects: boolean,
-        uiScale: number,
-        mobileUiScale: number?,
-        densityByWindow: { [string]: string }?,
-        favoritesByWindow: { [string]: { [string]: boolean } }?,
-        customThemesByWindow: { [string]: { [string]: string } }?,
-        tourSeen: boolean,
-        resizeGripEnabled: boolean,
-        loadingAnimationEnabled: boolean,
-        customWindowSize: { X: number, Y: number }?,
-        windowPositions: { [string]: { X: number, Y: number } }?,
-        -- where the collapsed pill was left, per window name, and where a HUD chip was dragged,
-        -- per "window name/chip key" - same shape as windowPositions, same file
-        collapsedPositions: { [string]: { X: number, Y: number } }?,
-        hudPositions: { [string]: { X: number, Y: number } }?,
-        -- a Dashboard's switches and run count, per window name
-        dashboards: { [string]: { [string]: any } }?,
-        -- the inbox's entries, per window name - see inbox.luau
-        inboxes: { [string]: { any } }?,
-        -- the Keybind panel's player preferences, per window name - see keybindpanel.luau
-        keybindPanels: { [string]: { [string]: any } }?,
-        theme: string?,
-    },
-}
+type SettingsWindow =
+    {
+        settings: {
+            toggleKeybind: EnumItem,
+            mouseOverride: boolean,
+            keepOnScreen: boolean,
+            welcomeToast: boolean,
+            haptics: boolean,
+            soundEffects: boolean,
+            uiScale: number,
+            mobileUiScale: number?,
+            densityByWindow: { [string]: string }?,
+            favoritesByWindow: { [string]: { [string]: boolean } }?,
+            customThemesByWindow: { [string]: { [string]: string } }?,
+            tourSeen: boolean,
+            toursSeen: { [string]: number | string }?,
+            resizeGripEnabled: boolean,
+            loadingAnimationEnabled: boolean,
+            customWindowSize: { X: number, Y: number }?,
+            windowPositions: { [string]: { X: number, Y: number } }?,
+            -- where the collapsed pill was left, per window name, and where a HUD chip was dragged,
+            -- per "window name/chip key" - same shape as windowPositions, same file
+            collapsedPositions: { [string]: { X: number, Y: number } }?,
+            hudPositions: { [string]: { X: number, Y: number } }?,
+            popouts: {
+                [string]: { [string]: { X: number, Y: number, out: boolean, W: number?, H: number?, Zoom: number? } },
+            }?,
+            -- a Dashboard's switches and run count, per window name
+            dashboards: { [string]: { [string]: any } }?,
+            -- the inbox's entries, per window name - see inbox.luau
+            inboxes: { [string]: { any } }?,
+            -- the Keybind panel's player preferences, per window name - see keybindpanel.luau
+            keybindPanels: { [string]: { [string]: any } }?,
+            theme: string?,
+        },
+    }
 
 type DecodedSettings = {
     toggleKeybind: { [number]: unknown }?,
@@ -67266,12 +71080,14 @@ type DecodedSettings = {
     favoritesByWindow: unknown?,
     customThemesByWindow: unknown?,
     tourSeen: unknown?,
+    toursSeen: { [unknown]: unknown }?,
     resizeGripEnabled: unknown?,
     loadingAnimationEnabled: unknown?,
     customWindowSize: { X: unknown?, Y: unknown? }?,
     windowPositions: { [unknown]: unknown }?,
     collapsedPositions: { [unknown]: unknown }?,
     hudPositions: { [unknown]: unknown }?,
+    popouts: { [unknown]: unknown }?,
     dashboards: { [unknown]: unknown }?,
     inboxes: { [unknown]: unknown }?,
     theme: unknown?,
@@ -67294,6 +71110,11 @@ local function readPositionMap(raw: unknown?): { [string]: { X: number, Y: numbe
         end
     end
     return positions
+end
+
+-- a length or a scale out of the same file, or nil
+local function readSize(raw: unknown?): number?
+    return if type(raw) == "number" and raw > 0 and raw < 10000 then raw else nil
 end
 
 function persistenceSettings.getSettingsPath(): (string, string)
@@ -67319,6 +71140,7 @@ function persistenceSettings.saveSettings(window: SettingsWindow): boolean
         favoritesByWindow = window.settings.favoritesByWindow,
         customThemesByWindow = window.settings.customThemesByWindow,
         tourSeen = window.settings.tourSeen,
+        toursSeen = window.settings.toursSeen,
         resizeGripEnabled = window.settings.resizeGripEnabled,
         loadingAnimationEnabled = window.settings.loadingAnimationEnabled,
         -- nil (never manually resized, or reset via the grip's double-click) just omits the key -
@@ -67332,6 +71154,7 @@ function persistenceSettings.saveSettings(window: SettingsWindow): boolean
         windowPositions = window.settings.windowPositions,
         collapsedPositions = window.settings.collapsedPositions,
         hudPositions = window.settings.hudPositions,
+        popouts = window.settings.popouts,
         dashboards = window.settings.dashboards,
         inboxes = window.settings.inboxes,
         keybindPanels = window.settings.keybindPanels,
@@ -67476,6 +71299,15 @@ function persistenceSettings.loadSettings(window: SettingsWindow): boolean
     if type(settings.tourSeen) == "boolean" then
         window.settings.tourSeen = settings.tourSeen
     end
+    if type(settings.toursSeen) == "table" then
+        local seen: { [string]: number | string } = {}
+        for name, version in settings.toursSeen do
+            if type(name) == "string" and (type(version) == "number" or type(version) == "string") then
+                seen[name] = version :: any
+            end
+        end
+        window.settings.toursSeen = seen
+    end
 
     if type(settings.resizeGripEnabled) == "boolean" then
         window.settings.resizeGripEnabled = settings.resizeGripEnabled
@@ -67493,6 +71325,30 @@ function persistenceSettings.loadSettings(window: SettingsWindow): boolean
     window.settings.collapsedPositions = readPositionMap(settings.collapsedPositions)
         or window.settings.collapsedPositions
     window.settings.hudPositions = readPositionMap(settings.hudPositions) or window.settings.hudPositions
+
+    -- per window name: the sections left out on the screen, and where
+    if type(settings.popouts) == "table" then
+        local popouts = {}
+        for name, panels in settings.popouts do
+            local spots = if type(name) == "string" then readPositionMap(panels) else nil
+            if spots then
+                local out = {}
+                for key, spot in spots do
+                    local raw = (panels :: any)[key]
+                    out[key] = {
+                        X = spot.X,
+                        Y = spot.Y,
+                        out = raw.out ~= false,
+                        W = readSize(raw.W),
+                        H = readSize(raw.H),
+                        Zoom = readSize(raw.Zoom),
+                    }
+                end
+                popouts[name :: string] = out
+            end
+        end
+        window.settings.popouts = popouts
+    end
 
     -- per window name: the panel's switches, size and collapsed state, only what reads right
     if type((settings :: any).keybindPanels) == "table" then
@@ -67609,11 +71465,238 @@ sources["utility/pickerChrome"] = [=====[
 -- Shared inspector fields for solid colors and gradient stops.
 local chrome = {}
 local locale = require(script.Parent.locale)
+local constants = require(script.Parent.constants)
+local colors = require(script.Parent.colors)
+local clipboard = require(script.Parent.clipboard)
+local variables = require(script.Parent.variables)
 
-chrome.inset = 14
-chrome.gap = 12
-chrome.square = 136
+chrome.inset = constants.elementInset
+chrome.columnGap = 18
 chrome.fieldHeight = 46
+chrome.hueHeight = 12
+chrome.hueGap = 12
+-- below this card width the fields go under the colour map instead of beside it
+chrome.narrowWidth = 410
+
+-- the swatches a picker offers when it is not given any
+chrome.presets = {
+    Color3.fromRGB(255, 255, 255),
+    Color3.fromRGB(255, 59, 48),
+    Color3.fromRGB(255, 149, 0),
+    Color3.fromRGB(255, 214, 10),
+    Color3.fromRGB(52, 199, 89),
+    Color3.fromRGB(10, 132, 255),
+    Color3.fromRGB(175, 82, 222),
+}
+
+local dotSize = 24
+local dotStep = 32
+local dividerRoom = 17
+local maxRecent = 8
+
+-- The two columns of an open picker: the colour map on the left, everything typed or picked on the
+-- right. Returns the open height. `head` is room kept above both (the gradient's own bar), and
+-- `formHeight` what the right column needs - the map is as tall as the column beside it.
+function chrome.arrange(picker, head: number, formHeight: number): number
+    local width = picker.main.AbsoluteSize.X
+    local narrow = width > 0 and width < chrome.narrowWidth
+    picker._layoutMode = if narrow then "narrow" else "wide"
+    local pad, gap = chrome.inset, chrome.columnGap
+    local top = picker.window:GetDensityMetrics().rowHeight + 6 + head
+    local rail = chrome.hueGap + chrome.hueHeight
+    if narrow then
+        local map = 120
+        picker.hsv:SetBounds(UDim2.fromOffset(pad, top), UDim.new(1, -pad * 2), map)
+        local below = top + map + rail + 14
+        picker.form.Position = UDim2.fromOffset(pad, below)
+        picker.form.Size = UDim2.new(1, -pad * 2, 0, formHeight)
+        return below + formHeight + pad
+    end
+    local split = 0.44
+    picker.hsv:SetBounds(UDim2.fromOffset(pad, top), UDim.new(split, -(2 * pad * split + gap / 2)), formHeight - rail)
+    picker.form.Position = UDim2.new(split, pad * (1 - 2 * split) + gap / 2, 0, top)
+    picker.form.Size = UDim2.new(1 - split, -(2 * pad * (1 - split) + gap / 2), 0, formHeight)
+    return top + formHeight + pad
+end
+
+-- How wide the right column is, for what has to be laid out in pixels.
+function chrome.formWidth(picker): number
+    local width = picker.main.AbsoluteSize.X
+    local content = width - chrome.inset * 2
+    return if picker._layoutMode == "narrow" then content else content * 0.56 - chrome.columnGap / 2
+end
+
+-- Keep a colour the player settled on, newest first, for every picker in the window to offer.
+function chrome.remember(window, color: Color3)
+    local recent = window._recentColors or {}
+    window._recentColors = recent
+    local hex = color:ToHex()
+    for index = #recent, 1, -1 do
+        if recent[index]:ToHex() == hex then
+            table.remove(recent, index)
+        end
+    end
+    table.insert(recent, 1, color)
+    recent[maxRecent + 1] = nil
+end
+
+-- One row of round swatches: the picker's presets, then the colours used lately. The one that is
+-- the current colour carries a tick.
+function chrome.palette(window, owner, parent, presets: { Color3 }, onPick: (Color3) -> ())
+    local palette = { shown = false, dots = {}, presets = presets, width = 0 }
+    palette.root = window:Create("Frame", {
+        Name = "Palette",
+        Size = UDim2.new(1, 0, 0, dotSize),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        Parent = parent,
+    })
+    palette.divider = window:Create("Frame", {
+        Name = "Divider",
+        Size = UDim2.fromOffset(1, dotSize - 8),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        Visible = false,
+        Parent = palette.root,
+    }, { BackgroundColor3 = "ContentColor" })
+
+    local function dot(index: number)
+        local entry = palette.dots[index]
+        if entry then
+            return entry
+        end
+        local frame = window:Create("TextButton", {
+            Name = "Swatch",
+            Size = UDim2.fromOffset(dotSize, dotSize),
+            BackgroundTransparency = 1,
+            BorderSizePixel = 0,
+            Text = "",
+            AutoButtonColor = false,
+            Visible = false,
+            ZIndex = 3,
+            Parent = palette.root,
+        })
+        window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = frame })
+        -- so a swatch as dark as the card still has an edge
+        local edge = window:Create("UIStroke", {
+            Transparency = 1,
+            ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+            Parent = frame,
+        }, { Color = "ContentColor" })
+        local tick = window:Create("ImageLabel", {
+            Image = "rbxassetid://" .. tostring(constants.icons.tick),
+            Size = UDim2.fromOffset(14, 14),
+            Position = UDim2.fromScale(0.5, 0.5),
+            AnchorPoint = Vector2.new(0.5, 0.5),
+            BackgroundTransparency = 1,
+            BorderSizePixel = 0,
+            ImageTransparency = 1,
+            ZIndex = 4,
+            Parent = frame,
+        })
+        entry = { frame = frame, edge = edge, tick = tick }
+        palette.dots[index] = entry
+        window:ConnectFor(owner, frame.MouseButton1Click, function()
+            if not owner.locked and entry.color then
+                onPick(entry.color)
+            end
+        end)
+        return entry
+    end
+
+    -- Lay the row out for the room it has: every preset, and as many recent colours as fit after.
+    function palette:Layout(width: number)
+        self.width = width
+        local count = #self.presets
+        local step = if width > 0 and count > 1
+            then math.min(dotStep, math.max(1, (width - dotSize) / (count - 1)))
+            else dotStep
+        for index, color in self.presets do
+            local entry = dot(index)
+            entry.color = color
+            entry.frame.BackgroundColor3 = color
+            entry.frame.Position = UDim2.fromOffset((index - 1) * step, 0)
+            entry.frame.Visible = true
+        end
+        local recent = window._recentColors or {}
+        local start = count * dotStep - (dotStep - dotSize) + dividerRoom
+        local room = math.max(0, math.floor((width - start - dotSize) / dotStep) + 1)
+        local used = math.min(#recent, room)
+        self.divider.Visible = used > 0
+        self.divider.Position = UDim2.fromOffset(start - math.ceil(dividerRoom / 2), 4)
+        for index = 1, math.max(used, #self.dots - count) do
+            local entry = dot(count + index)
+            entry.color = if index <= used then recent[index] else nil
+            entry.frame.Visible = entry.color ~= nil
+            if entry.color then
+                entry.frame.BackgroundColor3 = entry.color
+                entry.frame.Position = UDim2.fromOffset(start + (index - 1) * dotStep, 0)
+            end
+        end
+        self:_paint()
+    end
+
+    function palette:Mark(color: Color3?)
+        self.marked = color and color:ToHex()
+        self:_paint()
+    end
+
+    function palette:_paint(info: TweenInfo?)
+        for _, entry in self.dots do
+            local marked = self.shown and entry.color ~= nil and entry.color:ToHex() == self.marked
+            entry.tick.ImageColor3 = if entry.color then colors.markOn(entry.color) else Color3.new(1, 1, 1)
+            entry.tick.ImageTransparency = if marked then 0 else 1
+            entry.edge.Transparency = if self.shown then 0.82 else 1
+            local fill = if self.shown then 0 else 1
+            if info then
+                variables.tweenService:Create(entry.frame, info, { BackgroundTransparency = fill }):Play()
+            else
+                entry.frame.BackgroundTransparency = fill
+            end
+        end
+        self.divider.BackgroundTransparency = if self.shown then 0.85 else 1
+    end
+
+    function palette:SetShown(shown: boolean, info: TweenInfo?)
+        self.shown = shown
+        self:_paint(info)
+    end
+
+    return palette
+end
+
+-- A copy glyph inside a field's right end; it turns into a tick once the text is on the clipboard.
+function chrome.copyButton(window, owner, field)
+    local button = window:Create("ImageButton", {
+        Name = "Copy",
+        Image = "rbxassetid://" .. tostring(constants.icons.copy),
+        Size = UDim2.fromOffset(14, 14),
+        Position = UDim2.new(1, -9, 0.5, 0),
+        AnchorPoint = Vector2.new(1, 0.5),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        ImageTransparency = 1,
+        ZIndex = 5,
+        Parent = field.well,
+    }, { ImageColor3 = "ContentColor" })
+    field.input.Size = UDim2.new(1, -36, 1, 0)
+    field.copy = button
+    local token = 0
+    window:ConnectFor(owner, button.MouseButton1Click, function()
+        if not clipboard.copy(field.input.Text) then
+            return
+        end
+        token += 1
+        local mine = token
+        button.Image = "rbxassetid://" .. tostring(constants.icons.tick)
+        task.delay(1.2, function()
+            if token == mine and button.Parent then
+                button.Image = "rbxassetid://" .. tostring(constants.icons.copy)
+            end
+        end)
+    end)
+    return button
+end
 
 function chrome.field(window, owner, parent, caption)
     local field = { shown = false, invalid = false, focused = false, caption = caption }
@@ -67626,7 +71709,7 @@ function chrome.field(window, owner, parent, caption)
     field.label = window:Create("TextLabel", {
         Text = locale.t(caption),
         Size = UDim2.new(1, 0, 0, 12),
-        TextSize = 11,
+        TextSize = 12,
         TextXAlignment = Enum.TextXAlignment.Left,
         BackgroundTransparency = 1,
         BorderSizePixel = 0,
@@ -67641,7 +71724,7 @@ function chrome.field(window, owner, parent, caption)
         BorderSizePixel = 0,
         Parent = field.root,
     }, { BackgroundColor3 = "FieldBackground" })
-    window:Create("UICorner", { CornerRadius = UDim.new(0, 7), Parent = field.well })
+    window:Create("UICorner", { Parent = field.well }, { CornerRadius = "FieldCornerRadius" })
     field.stroke = window:Create("UIStroke", { Transparency = 1, Parent = field.well }, { Color = "SurfaceStroke" })
     field.input = window:Create("TextBox", {
         Text = "",
@@ -67670,7 +71753,10 @@ function chrome.field(window, owner, parent, caption)
             then theme.ErrorStrokeColor
             elseif self.focused then theme.AccentStroke
             else theme.SurfaceStroke
-        window:_bindLocale(self.label, "Text", self.caption .. (if self.invalid then " · Invalid" else ""))
+        if self.copy then
+            self.copy.ImageTransparency = if self.shown then 0.4 else 1
+        end
+        window:_bindLocale(self.label, "Text", if self.invalid then "Not valid" else self.caption)
     end
     function field:SetVisible(shown)
         self.shown = shown
@@ -68245,6 +72331,8 @@ sources["utility/sparkline"] = [=====[
 -- thickness of the line because two steep segments part by a pixel whatever the segments do.
 --
 --   local trace = sparkline.new(window, someFrame, { thickness = 2, maxPoints = 24 })
+--   -- minSpan: the least the scale covers, so a steady reading draws a steady line
+--   -- area = true: the space under the line lightly filled in the same colour
 --   trace:Push(value)
 --   trace:Reveal(0.55, true) -- with the element's own reveal
 
@@ -68262,6 +72350,8 @@ function sparkline.new(window, container, options)
         container = container,
         thickness = options.thickness or 2,
         maxPoints = math.clamp(options.maxPoints or 24, 2, 120),
+        minSpan = options.minSpan or 0,
+        area = options.area == true,
         color = options.color or Color3.fromRGB(255, 255, 255),
         -- Drawn above whatever the container sits on. This project runs Global ZIndexBehavior, where
         -- a child does not inherit its parent order: pieces left at the default 1 were drawn UNDER a
@@ -68271,6 +72361,7 @@ function sparkline.new(window, container, options)
         points = {},
         marks = {},
         joints = {},
+        columns = {},
     }, sparkline)
     return self
 end
@@ -68344,6 +72435,33 @@ function sparkline:_piece(pool: { any }, index: number, size: UDim2)
     return piece
 end
 
+-- One strip of the filled area: the line's colour, fading out towards the floor.
+function sparkline:_column(index: number)
+    local column = self.columns[index]
+    if column then
+        return column
+    end
+    column = self.window:Create("Frame", {
+        Name = "Area",
+        BorderSizePixel = 0,
+        BackgroundColor3 = self.color,
+        BackgroundTransparency = 1,
+        ZIndex = self.zIndex,
+
+        Parent = self.container,
+    })
+    self.window:Create("UIGradient", {
+        Rotation = 90,
+        Transparency = NumberSequence.new({
+            NumberSequenceKeypoint.new(0, 0.7),
+            NumberSequenceKeypoint.new(1, 1),
+        }),
+        Parent = column,
+    })
+    self.columns[index] = column
+    return column
+end
+
 local function hideFrom(pool, index: number)
     for i = index, #pool do
         pool[i].Visible = false
@@ -68357,6 +72475,7 @@ function sparkline:_redraw(animate: boolean?)
     if count < 2 or width <= 0 or height <= 0 then
         hideFrom(self.marks, 1)
         hideFrom(self.joints, 1)
+        hideFrom(self.columns, 1)
         return
     end
 
@@ -68370,12 +72489,32 @@ function sparkline:_redraw(animate: boolean?)
         local pad = math.max(math.abs(high) * 0.1, 1)
         low, high = low - pad, high + pad
     end
+    if high - low < self.minSpan then
+        local pad = (self.minSpan - (high - low)) / 2
+        low, high = low - pad, high + pad
+    end
 
     local inset = self.thickness / 2 + 1 -- so the line's own width never clips at top or bottom
     local usable = math.max(height - inset * 2, 1)
     local step = width / (count - 1)
     local function yOf(value: number): number
         return inset + usable - ((value - low) / (high - low)) * usable
+    end
+
+    if self.area then
+        -- strips a couple of pixels wide, each as tall as the line is over its middle
+        local strips = math.max(math.floor(width / 2), 1)
+        for index = 1, strips do
+            local column = self:_column(index)
+            local at = (index - 0.5) / strips * (count - 1)
+            local before = math.min(math.floor(at) + 1, count - 1)
+            local value = self.points[before] + (self.points[before + 1] - self.points[before]) * (at - (before - 1))
+            local top = yOf(value)
+            column.Visible = true
+            column.Position = UDim2.fromScale((index - 1) / strips, 0) + UDim2.fromOffset(0, top)
+            column.Size = UDim2.new(1 / strips, 0, 0, math.max(height - top, 0))
+        end
+        hideFrom(self.columns, strips + 1)
     end
 
     for index = 1, count - 1 do
@@ -68404,7 +72543,7 @@ function sparkline:_redraw(animate: boolean?)
 end
 
 function sparkline:_paint(animate: boolean?)
-    for _, pool in { self.marks, self.joints } do
+    for _, pool in { self.columns, self.marks, self.joints } do
         for _, piece in pool do
             if piece.Visible then
                 local goal = { BackgroundColor3 = self.color, BackgroundTransparency = self.transparency }
