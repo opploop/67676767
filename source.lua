@@ -8267,21 +8267,19 @@ end
 function Descriptor:_attach(element, attached: boolean, bottom: string)
     local window = self.window
     if attached and not self.card then
-        self.cardHolder, self.card, self.cardOverlay = window:_buildDescriptionCard(element, self)
+        self.cardHolder, self.card, self.cardOverlay, self.cardSweep = window:_buildDescriptionCard(element, self)
     end
     if not self.card then
         return
     end
     local climb = if not attached then 0 elseif element._isOpen then 0 else element.descriptionPull or pull
-    if attached then
-        window:_shapeCard(self.card, "flat", bottom)
-        if self.cardOverlay then
-            window:_shapeCard(self.cardOverlay, "flat", bottom)
+    for _, part in { self.card, self.cardOverlay or false, self.cardSweep or false } do
+        if part then
+            if attached then
+                window:_shapeCard(part, "flat", bottom)
+            end
+            part.Visible = attached
         end
-    end
-    self.card.Visible = attached
-    if self.cardOverlay then
-        self.cardOverlay.Visible = attached
     end
     if self._attached == attached and self._climb == climb then
         return
@@ -15785,8 +15783,7 @@ function HoldButton:_buildFillLayer(parent)
 
     self.fill = self.window:Create("Frame", {
         Size = UDim2.new(0, 0, 1, 0),
-        BackgroundColor3 = Color3.fromRGB(255, 255, 255),
-        BackgroundTransparency = 0.75,
+        BackgroundTransparency = 0.75, -- (no colour here: one of its own would win over the theme's)
         BorderSizePixel = 0,
 
         Parent = self.fillClip,
@@ -15796,6 +15793,8 @@ function HoldButton:_buildFillLayer(parent)
             elseif self.style == "primary" then "ContentColor"
             else "AccentColor",
     })
+
+    self.cardSweep = self.fill -- a description under the row fills along with it (windowBlocks.luau)
 
     -- ClipsDescendants clips to fillClip's plain rectangular bounds regardless of its own
     -- UICorner - a UICorner only shapes how a frame draws ITSELF, not the clip region it casts
@@ -51724,7 +51723,29 @@ function Window:_buildDescriptionCard(element, descriptor)
             overlay.BackgroundTransparency = lit.BackgroundTransparency
         end)
     end
-    return holder, card, overlay
+
+    -- what fills the row from side to side (a hold on its way) goes on down here at the same width
+    local sweep = element.cardSweep
+    local rest
+    if sweep then
+        rest = self:Create("Frame", {
+            Name = "Sweep",
+            Position = position,
+            Size = UDim2.new(sweep.Size.X, size.Y),
+            BorderSizePixel = 0,
+            BackgroundColor3 = sweep.BackgroundColor3,
+            BackgroundTransparency = sweep.BackgroundTransparency,
+            Parent = holder,
+        })
+        self:_trackCorner(rest, self:Create("UICorner", { Parent = rest }))
+        self:ConnectFor(element, sweep:GetPropertyChangedSignal("Size"), function()
+            rest.Size = UDim2.new(sweep.Size.X, size.Y)
+        end)
+        self:ConnectFor(element, sweep:GetPropertyChangedSignal("BackgroundColor3"), function()
+            rest.BackgroundColor3 = sweep.BackgroundColor3
+        end)
+    end
+    return holder, card, overlay, rest
 end
 
 return Window
