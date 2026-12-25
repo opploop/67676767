@@ -2943,6 +2943,9 @@ local chrome = {}
 -- carries the pill's background, so shrinking main IS becoming the pill - nothing to hand off to,
 -- nothing to swap.
 function chrome.buildCollapsedFace(window)
+    if window._musicWanted then
+        window._music = require(script.Parent.music).new(window)
+    end
     window._pill = require(script.Parent.pill).new(window, window._pillOptions)
 end
 
@@ -27553,6 +27556,2169 @@ moveable(MultiChart)
 return MultiChart
 ]=====]
 
+sources["components/music"] = [=====[
+--!nonstrict
+
+-- Copyright (c) 2026 Corridon Capital
+-- This Source Code Form is subject to the terms of the Mozilla Public
+-- License, v. 2.0. If a copy of the MPL was not distributed with this
+-- file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+-- The music panel: what opens out of the bars beside the minimised window.
+--
+--   deck    what is playing: its cover, a wave that is also the seek bar, and the controls. The wave
+--           starts as a shape made from the song's name and becomes the song's own as it is heard.
+--   shelf   the search field, what it finds, and the playlists (see musicShelf.luau)
+--
+-- The two stand one over the other, or lie side by side: the player picks with the button on the deck,
+-- and the choice is kept.
+--
+--   CreateWindow({ music = true })
+--   Window:SetMusicOpen(true)   -- from a button of the hub's own
+--
+-- What plays the songs is utility/musicPlayer.luau; it goes on with the panel closed.
+
+local Music = {}
+Music.__index = Music
+Music.__type = "Music"
+
+local utility = script.Parent.Parent.utility
+local variables = require(utility.variables)
+local constants = require(utility.constants)
+local colors = require(utility.colors)
+local functions = require(utility.functions)
+local image = require(utility.image)
+local locale = require(utility.locale)
+local sources = require(utility.musicSources)
+local musicPlayer = require(utility.musicPlayer)
+local hapticEngine = require(utility.HapticEngine)
+local soundEngine = require(utility.sound)
+local loading = require(script.Parent.loading)
+local Pill = require(script.Parent.pill)
+local Shelf = require(script.Parent.musicShelf)
+
+Music.width = 348
+Music.pad = 16
+-- one gui of its own, so its layers only have to agree with each other
+Music.layer = { back = 1, art = 2, surface = 3, content = 4, press = 5, veil = 8 }
+
+local layer = Music.layer
+local width, pad = Music.width, Music.pad
+local corner = 20
+local coverSize = 64
+local waveTop, waveHeight = pad + coverSize + 14, 40
+local waveBars, waveBar = 46, 3
+local timeTop = waveTop + waveHeight + 6
+local controlTop = timeTop + 18 + 10
+local playSize, buttonSize = 46, 36
+local deckHeight = controlTop + playSize + 4
+local volumeWidth = 96
+local margin, gap = 8, 8
+local minList, maxList = 104, 270
+local wideWidth, wideHeight = width * 2 - pad, 288 -- the panel lying down
+
+local leaveTime = 0.35 -- how long the pointer has to be gone before it folds
+
+local growInfo = TweenInfo.new(0.42, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+-- slow to start, so what is on the panel has faded before its corners close in on it
+local foldTime = 0.26
+local foldInfo = TweenInfo.new(foldTime, Enum.EasingStyle.Quad, Enum.EasingDirection.InOut)
+-- how long the panel is an empty shape: at the start of opening, and from here on when it folds
+local bareTime = 0.08
+local fadeInfo = TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+
+local function play(instance, info, goals)
+    local tween = variables.tweenService:Create(instance, info, goals)
+    tween:Play()
+    return tween
+end
+
+local function bold()
+    return variables.brandFont(Enum.FontWeight.Bold)
+end
+
+local function clock(seconds: number): string
+    seconds = math.max(math.floor(seconds), 0)
+    return string.format("%d:%02d", math.floor(seconds / 60), seconds % 60)
+end
+Music.clock = clock
+
+function Music.new(window)
+    local self = setmetatable({
+        window = window,
+        open = false,
+        pinned = false,
+        _heard = {},
+        _waiting = {}, -- covers still to be fetched
+        _fetching = 0,
+        _covers = {},
+    }, Music)
+    self.player = musicPlayer.new(window.screenGui)
+    self.library = self.player.library
+    self.player:onChanged(function()
+        if not window.unloaded then
+            self:_playerChanged()
+        end
+    end)
+    window:OnUnload(function()
+        self.player:destroy()
+    end)
+    window:Connect(variables.runService.RenderStepped, function(delta)
+        local pill = window._pill
+        if self.open or (pill and pill.shown) then
+            self:_step(tonumber(delta) or 1 / 60)
+        end
+    end)
+    return self
+end
+
+-- Pieces ---------------------------------------------------------------------------------------------
+
+function Music:text(parent, properties, dim: number?, strong: boolean?)
+    properties.BackgroundTransparency = 1
+    properties.TextTransparency = dim or 0
+    properties.TextTruncate = Enum.TextTruncate.AtEnd
+    properties.TextXAlignment = properties.TextXAlignment or Enum.TextXAlignment.Left
+    properties.ZIndex = layer.content
+    properties.Parent = parent
+    if strong then
+        properties.FontFace = bold()
+    end
+    return self.window:Create(
+        "TextLabel",
+        properties,
+        if strong then { TextColor3 = "TitlingColor" } else { TextColor3 = "ContentColor", FontFace = "Font" }
+    )
+end
+
+function Music:icon(parent, name: string, size: number, properties)
+    properties = properties or {}
+    properties.Name = "Icon"
+    properties.AnchorPoint = properties.AnchorPoint or Vector2.new(0.5, 0.5)
+    properties.Position = properties.Position or UDim2.fromScale(0.5, 0.5)
+    properties.Size = UDim2.fromOffset(size, size)
+    properties.BackgroundTransparency = 1
+    properties.ZIndex = layer.content
+    properties.Parent = parent
+    local label = self.window:Create("ImageLabel", properties, { ImageColor3 = "ContentColor" })
+    image.assign(label, "Image", name)
+    return label
+end
+
+-- A round button that is only its glyph until the pointer is on it.
+function Music:button(parent, name: string, size: number, iconName: string, iconSize: number, position: UDim2, onClick)
+    local window = self.window
+    local button = window:Create("TextButton", {
+        Name = name,
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = position,
+        Size = UDim2.fromOffset(size, size),
+        BackgroundTransparency = 1,
+        AutoButtonColor = false,
+        Text = "",
+        ZIndex = layer.surface,
+        Parent = parent,
+    }, { BackgroundColor3 = "ContentColor" })
+    window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = button })
+    local icon = self:icon(button, iconName, iconSize, { ImageTransparency = 0.25 })
+    window:Connect(button.MouseEnter, function()
+        play(button, fadeInfo, { BackgroundTransparency = 0.9 })
+    end)
+    window:Connect(button.MouseLeave, function()
+        play(button, fadeInfo, { BackgroundTransparency = 1 })
+    end)
+    window:Connect(button.MouseButton1Click, function()
+        hapticEngine.click()
+        soundEngine.click()
+        onClick()
+    end)
+    return { button = button, icon = icon, name = iconName }
+end
+
+function Music:setIcon(entry, name: string)
+    if entry.name ~= name then
+        entry.name = name
+        image.assign(entry.icon, "Image", name)
+    end
+end
+
+-- The accent as it reads on the panel: some themes keep one too close to their own ground.
+function Music:accent(): Color3
+    local theme = self.window.theme
+    return colors.tinted(theme.AccentStroke or theme.AccentColor, colors.flatten(theme.WindowColor), 3)
+end
+
+-- A track's picture, once it is here. A few at a time: a long playlist asks for a lot of them.
+function Music:cover(track, onReady: (uri: string?) -> ())
+    local address = track.cover
+    if not address then
+        onReady(nil)
+        return
+    end
+    local known = self._covers[address]
+    if known ~= nil then
+        onReady(known or nil)
+        return
+    end
+    table.insert(self._waiting, 1, { track = track, ready = onReady })
+    -- rows that scrolled by long ago are not worth a download
+    if #self._waiting > 24 then
+        table.remove(self._waiting)
+    end
+    local function pump()
+        while self._fetching < 3 and #self._waiting > 0 do
+            local entry = table.remove(self._waiting, 1)
+            self._fetching += 1
+            task.spawn(function()
+                local ok, uri = pcall(sources.cover, entry.track)
+                self._fetching -= 1
+                self._covers[entry.track.cover] = if ok then uri or false else false
+                if not self.window.unloaded then
+                    entry.ready(if ok then uri else nil)
+                    pump()
+                end
+            end)
+        end
+    end
+    pump()
+end
+
+-- Building ------------------------------------------------------------------------------------------
+
+function Music:_build()
+    if self.gui then
+        return
+    end
+    local window = self.window
+    self.gui = window:_popoutGui(constants.displayOrder.popout + 60)
+    self.gui.Name = "Music"
+    self.gui.Enabled = false
+
+    local root = window:Create("Frame", {
+        Name = "MusicPanel",
+        BackgroundColor3 = Color3.fromRGB(255, 255, 255),
+        BorderSizePixel = 0,
+        Active = true, -- a press between two buttons is not a press on the game
+        ZIndex = layer.back,
+        Parent = self.gui,
+    })
+    self.root = root
+    self.corners = { window:Create("UICorner", { CornerRadius = UDim.new(0, corner), Parent = root }) }
+    window:Create("UIGradient", { Rotation = 270, Parent = root }, {
+        Color = { "WindowColor", functions.toColorSequence },
+    })
+    self.stroke = window:Create("UIStroke", {
+        Thickness = 1,
+        Transparency = 1,
+        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+        Parent = root,
+    }, { Color = "SurfaceStroke" })
+    self.shadow = window:CreateGlow(root, "ShadowColor", 26, 1)
+
+    -- laid out at its full size: the panel grows around it rather than squeezing it. This cuts
+    -- square, and the panel is round, so nothing on it may reach a corner (the backdrop has the
+    -- panel's own size and corners)
+    self.clip = window:Create("Frame", {
+        Name = "Clip",
+        BackgroundTransparency = 1,
+        Size = UDim2.fromScale(1, 1),
+        ClipsDescendants = true,
+        ZIndex = layer.back,
+        Parent = root,
+    })
+    self.veil = window:Create("Frame", {
+        Name = "Veil",
+        BackgroundColor3 = Color3.fromRGB(255, 255, 255),
+        BorderSizePixel = 0,
+        Size = UDim2.fromScale(1, 1),
+        ZIndex = layer.veil,
+        Parent = root,
+    })
+    window:Create("UIGradient", { Rotation = 270, Parent = self.veil }, {
+        Color = { "WindowColor", functions.toColorSequence },
+    })
+    table.insert(self.corners, window:Create("UICorner", { CornerRadius = UDim.new(0, corner), Parent = self.veil }))
+
+    self.deck = window:Create("Frame", {
+        Name = "Deck",
+        BackgroundTransparency = 1,
+        Size = UDim2.fromOffset(width, 0),
+        ClipsDescendants = true,
+        ZIndex = layer.back,
+        Parent = self.clip,
+    })
+    self:_buildDeck()
+    self.shelf = Shelf.new(self, self.clip)
+
+    window:OnThemeChanged(function()
+        self:_paint()
+        self.shelf:refresh()
+    end)
+    self:_wire()
+    self:_playerChanged()
+end
+
+function Music:_buildDeck()
+    local window, deck = self.window, self.deck
+
+    -- the cover again, large and faint, so the panel takes on the song's colours
+    self.backdrop = window:Create("ImageLabel", {
+        Name = "Backdrop",
+        BackgroundTransparency = 1,
+        Size = UDim2.fromScale(1, 1),
+        ScaleType = Enum.ScaleType.Crop,
+        ImageTransparency = 1,
+        ZIndex = layer.back,
+        Parent = self.clip, -- the whole panel's, also when the shelf stands beside the deck
+    })
+    table.insert(
+        self.corners,
+        window:Create("UICorner", { CornerRadius = UDim.new(0, corner), Parent = self.backdrop })
+    )
+    self.backdropLimit = window:Create("UISizeConstraint", { Parent = self.backdrop })
+    window:Create("UIGradient", {
+        Rotation = 90,
+        Transparency = NumberSequence.new({
+            NumberSequenceKeypoint.new(0, 0),
+            NumberSequenceKeypoint.new(0.45, 0.45),
+            NumberSequenceKeypoint.new(1, 1),
+        }),
+        Parent = self.backdrop,
+    })
+
+    local tile = window:Create("Frame", {
+        Name = "Cover",
+        Position = UDim2.fromOffset(pad, pad),
+        Size = UDim2.fromOffset(coverSize, coverSize),
+        BackgroundTransparency = 0.9,
+        BorderSizePixel = 0,
+        ZIndex = layer.art,
+        Parent = deck,
+    }, { BackgroundColor3 = "ContentColor" })
+    window:Create("UICorner", { CornerRadius = UDim.new(0, 12), Parent = tile })
+    self.coverIcon = self:icon(tile, "lucide:music", 26, { ImageTransparency = 0.45 })
+    self.coverImage = window:Create("ImageLabel", {
+        Name = "Picture",
+        BackgroundTransparency = 1,
+        Size = UDim2.fromScale(1, 1),
+        ScaleType = Enum.ScaleType.Crop,
+        ImageTransparency = 1,
+        ZIndex = layer.content,
+        Parent = tile,
+    })
+    window:Create("UICorner", { CornerRadius = UDim.new(0, 12), Parent = self.coverImage })
+
+    local left = pad + coverSize + 12
+    local room = width - left - pad - 30
+    self.titleLabel = self:text(deck, {
+        Name = "Title",
+        Text = "",
+        Position = UDim2.fromOffset(left, pad + 3),
+        Size = UDim2.fromOffset(room, 21),
+        TextSize = 17,
+    }, 0, true)
+    self.artistLabel = self:text(deck, {
+        Name = "Artist",
+        Text = "",
+        Position = UDim2.fromOffset(left, pad + 24),
+        Size = UDim2.fromOffset(room, 18),
+        TextSize = 14,
+    }, 0.3)
+    self.sourceIcon = self:icon(deck, "lucide:music", 13, {
+        AnchorPoint = Vector2.new(0, 0.5),
+        Position = UDim2.fromOffset(left, pad + 53),
+        ImageTransparency = 0.45,
+    })
+    self.sourceLabel = self:text(deck, {
+        Name = "Source",
+        Text = "",
+        Position = UDim2.fromOffset(left + 18, pad + 44),
+        Size = UDim2.fromOffset(room - 18, 18),
+        TextSize = 13,
+    }, 0.45)
+
+    self.like = self:button(
+        deck,
+        "Like",
+        32,
+        "lucide:heart",
+        18,
+        UDim2.fromOffset(width - pad - 12, pad + 13),
+        function()
+            local track = self.player.current
+            if track then
+                self.library:setLiked(track, not self.library:liked(track))
+                self:_paint()
+                self.shelf:refresh()
+            end
+        end
+    )
+
+    self.turn = self:button(
+        deck,
+        "Turn",
+        32,
+        "lucide:columns-2",
+        16,
+        UDim2.fromOffset(width - pad - 12, pad + 49),
+        function()
+            self.library.sideways = not self._wide
+            self.library:save()
+            self:_layout(growInfo)
+            self:_paint()
+        end
+    )
+
+    -- the wave
+    local wave = window:Create("Frame", {
+        Name = "Wave",
+        Position = UDim2.fromOffset(pad, waveTop),
+        Size = UDim2.fromOffset(width - pad * 2, waveHeight),
+        BackgroundTransparency = 1,
+        ZIndex = layer.surface,
+        Parent = deck,
+    })
+    self.wave = wave
+    self.waveBars = {}
+    local step = (width - pad * 2) / waveBars
+    for index = 1, waveBars do
+        local bar = window:Create("Frame", {
+            Name = "Bar",
+            AnchorPoint = Vector2.new(0.5, 0.5),
+            Position = UDim2.new(0, (index - 0.5) * step, 0.5, 0),
+            Size = UDim2.fromOffset(waveBar, waveBar),
+            BorderSizePixel = 0,
+            ZIndex = layer.content,
+            Parent = wave,
+        })
+        window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = bar })
+        self.waveBars[index] = bar
+    end
+    self.wavePress = self:_slider(wave, UDim2.new(1, 8, 1, 8), function(share, done)
+        local _, length = self.player:time()
+        if length > 0 then
+            self._seeking = if done then nil else share
+            if done then
+                self.player:seek(share * length)
+            end
+            self:_drawWave()
+        end
+    end)
+
+    self.nowLabel = self:text(deck, {
+        Name = "Now",
+        Text = "0:00",
+        Position = UDim2.fromOffset(pad, timeTop),
+        Size = UDim2.fromOffset(60, 18),
+        TextSize = 13,
+    }, 0.4)
+    self.lengthLabel = self:text(deck, {
+        Name = "Length",
+        Text = "",
+        AnchorPoint = Vector2.new(1, 0),
+        Position = UDim2.fromOffset(width - pad, timeTop),
+        Size = UDim2.fromOffset(60, 18),
+        TextSize = 13,
+        TextXAlignment = Enum.TextXAlignment.Right,
+    }, 0.4)
+
+    self:_buildVolume()
+    self:_buildControls()
+end
+
+-- A strip that is dragged from one end to the other. `onMove` gets 0 to 1, and true on release.
+function Music:_slider(host, size: UDim2, onMove: (share: number, done: boolean) -> ())
+    local window = self.window
+    local press = window:Create("TextButton", {
+        Name = "Press",
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.fromScale(0.5, 0.5),
+        Size = size,
+        BackgroundTransparency = 1,
+        Text = "",
+        ZIndex = layer.press,
+        Parent = host,
+    })
+    local held = false
+    local function share(input): number
+        local across = host.AbsoluteSize.X
+        return if across > 0 then math.clamp((input.Position.X - host.AbsolutePosition.X) / across, 0, 1) else 0
+    end
+    window:Connect(press.InputBegan, function(input)
+        local kind = input.UserInputType
+        if kind == Enum.UserInputType.MouseButton1 or kind == Enum.UserInputType.Touch then
+            held = true
+            onMove(share(input), false)
+        end
+    end)
+    window:Connect(variables.userInputService.InputChanged, function(input)
+        local kind = input.UserInputType
+        if held and (kind == Enum.UserInputType.MouseMovement or kind == Enum.UserInputType.Touch) then
+            onMove(share(input), false)
+        end
+    end)
+    window:Connect(variables.userInputService.InputEnded, function(input)
+        local kind = input.UserInputType
+        if held and (kind == Enum.UserInputType.MouseButton1 or kind == Enum.UserInputType.Touch) then
+            held = false
+            onMove(share(input), true)
+        end
+    end)
+    return press
+end
+
+function Music:_buildVolume()
+    local window, deck = self.window, self.deck
+    local left = (width - volumeWidth) / 2 + 12
+    self.speaker = self:button(
+        deck,
+        "Mute",
+        26,
+        "lucide:volume-2",
+        16,
+        UDim2.fromOffset(left - 19, timeTop + 9),
+        function()
+            local volume = self.library.volume
+            if volume > 0 then
+                self._loudBefore = volume
+                self.player:setVolume(0)
+            else
+                self.player:setVolume(self._loudBefore or 0.5)
+            end
+            self:_paintVolume()
+        end
+    )
+    local track = window:Create("Frame", {
+        Name = "Volume",
+        AnchorPoint = Vector2.new(0, 0.5),
+        Position = UDim2.fromOffset(left, timeTop + 9),
+        Size = UDim2.fromOffset(volumeWidth, 4),
+        BackgroundTransparency = 0.82,
+        BorderSizePixel = 0,
+        ZIndex = layer.surface,
+        Parent = deck,
+    }, { BackgroundColor3 = "ContentColor" })
+    window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = track })
+    self.volumeFill = window:Create("Frame", {
+        Name = "Fill",
+        Size = UDim2.fromScale(0.5, 1),
+        BackgroundTransparency = 0.25,
+        BorderSizePixel = 0,
+        ZIndex = layer.content,
+        Parent = track,
+    }, { BackgroundColor3 = "ContentColor" })
+    window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = self.volumeFill })
+    self.volumeKnob = window:Create("Frame", {
+        Name = "Knob",
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.fromScale(0.5, 0.5),
+        Size = UDim2.fromOffset(10, 10),
+        BorderSizePixel = 0,
+        ZIndex = layer.content,
+        Parent = track,
+    }, { BackgroundColor3 = "ContentColor" })
+    window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = self.volumeKnob })
+    self:_slider(track, UDim2.new(1, 12, 0, 22), function(share, done)
+        self.player:setVolume(share, not done)
+        self:_paintVolume()
+    end)
+end
+
+function Music:_buildControls()
+    local window, deck, player = self.window, self.deck, self.player
+    local middle, line = width / 2, controlTop + playSize / 2
+    local near, far = playSize / 2 + 12 + buttonSize / 2, playSize / 2 + 12 + buttonSize * 1.5 + 14
+
+    self.shuffle = self:button(
+        deck,
+        "Shuffle",
+        buttonSize,
+        "lucide:shuffle",
+        18,
+        UDim2.fromOffset(middle - far, line),
+        function()
+            player:setShuffle(not self.library.shuffle)
+        end
+    )
+    self:button(deck, "Previous", buttonSize, "lucide:skip-back", 20, UDim2.fromOffset(middle - near, line), function()
+        player:previous()
+    end)
+    self:button(deck, "Next", buttonSize, "lucide:skip-forward", 20, UDim2.fromOffset(middle + near, line), function()
+        player:next()
+    end)
+    self.repeatButton = self:button(
+        deck,
+        "Repeat",
+        buttonSize,
+        "lucide:repeat",
+        18,
+        UDim2.fromOffset(middle + far, line),
+        function()
+            local following = { off = "all", all = "one", one = "off" }
+            player:setRepeat(following[self.library.repeatMode])
+        end
+    )
+
+    local disc = window:Create("TextButton", {
+        Name = "Play",
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.fromOffset(middle, line),
+        Size = UDim2.fromOffset(playSize, playSize),
+        BorderSizePixel = 0,
+        AutoButtonColor = false,
+        Text = "",
+        ZIndex = layer.surface,
+        Parent = deck,
+    }, { BackgroundColor3 = "AccentColor" })
+    window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = disc })
+    self.playDisc = disc
+    self.playScale = window:Create("UIScale", { Parent = disc })
+    self.playIcon = { icon = self:icon(disc, "lucide:play", 20), name = "lucide:play" }
+    window:Connect(disc.MouseEnter, function()
+        play(self.playScale, fadeInfo, { Scale = 1.06 })
+    end)
+    window:Connect(disc.MouseLeave, function()
+        play(self.playScale, fadeInfo, { Scale = 1 })
+    end)
+    window:Connect(disc.MouseButton1Click, function()
+        hapticEngine.click()
+        soundEngine.click()
+        player:toggle()
+    end)
+end
+
+-- Showing what plays --------------------------------------------------------------------------------
+
+function Music:_playerChanged()
+    local player = self.player
+    local track = player.current
+    if track ~= self._shown then
+        self._shown = track
+        self._heardShape = {}
+        if track then
+            self._shape = loading.wave(track.title .. track.artist, waveBars)
+            self:_showCover(track)
+            self:_announce(track)
+        end
+        if self.gui then
+            self:_layout(growInfo)
+        end
+    end
+    if self.window._pill then
+        self.window._pill:_syncRunning()
+    end
+    if self.gui then
+        self:_paint()
+        self.shelf:refresh()
+    end
+end
+
+-- The song's name on the minimised window for a few seconds, in place of the hub's.
+function Music:_announce(track)
+    local pill = self.window._pill
+    if not pill then
+        return
+    end
+    pill:SetHeadline(track.title)
+    task.delay(4, function()
+        if self._shown == track and not self.window.unloaded then
+            pill:SetHeadline(nil)
+        end
+    end)
+end
+
+function Music:_showCover(track)
+    if not self.gui then
+        return
+    end
+    self.coverImage.ImageTransparency = 1
+    self.backdrop.ImageTransparency = 1
+    self:cover(track, function(uri)
+        if self._shown ~= track or not uri then
+            return
+        end
+        -- a picture on this disk: not an id for image.assign to look up
+        self.coverImage.Image = uri
+        self.backdrop.Image = uri
+        play(self.coverImage, fadeInfo, { ImageTransparency = 0 })
+        play(self.backdrop, growInfo, { ImageTransparency = 0.75 })
+    end)
+end
+
+-- Everything on the deck that is a state rather than a movement.
+function Music:_paint()
+    if not self.gui then
+        return
+    end
+    local player, theme = self.player, self.window.theme
+    local accent = self:accent()
+    local track = player.current
+    if track then
+        local from = player.playing or track
+        local kind = sources.kinds[from.source]
+        self.titleLabel.Text = track.title
+        self.artistLabel.Text = track.artist
+        self.sourceLabel.Text = if player.note
+            then locale.resolve(player.note)
+            elseif player.state == "loading" then locale.resolve("Loading")
+            elseif player.standIn and not kind.preview then string.format(
+                locale.resolve("Playing it from %s"),
+                locale.resolve(player.standIn)
+            )
+            elseif kind.preview then string.format(locale.resolve("%s, 30-second preview"), kind.name)
+            else locale.resolve(kind.name)
+        image.assign(
+            self.sourceIcon,
+            "Image",
+            if player.note and player._over then "lucide:circle-alert" else kind.icon
+        )
+        local liked = self.library:liked(track)
+        self.like.icon.ImageColor3 = if liked then accent else theme.ContentColor
+        self.like.icon.ImageTransparency = if liked then 0 else 0.35
+    end
+
+    self:setIcon(self.turn, if self._wide then "lucide:rows-2" else "lucide:columns-2")
+
+    local busy = player.state == "loading"
+    self:setIcon(
+        self.playIcon,
+        if busy then "lucide:loader-circle" elseif player.state == "playing" then "lucide:pause" else "lucide:play"
+    )
+    self.playIcon.icon.ImageColor3 = colors.markOn(theme.AccentColor)
+    -- the triangle's weight is on its left; centred by its box it sits off the disc's middle
+    self.playIcon.icon.Position = UDim2.new(0.5, if self.playIcon.name == "lucide:play" then 1 else 0, 0.5, 0)
+    if not busy then
+        self.playIcon.icon.Rotation = 0
+    end
+
+    for entry, on in { [self.shuffle] = self.library.shuffle, [self.repeatButton] = self.library.repeatMode ~= "off" } do
+        entry.icon.ImageColor3 = if on then accent else theme.ContentColor
+        entry.icon.ImageTransparency = if on then 0 else 0.45
+    end
+    self:setIcon(self.repeatButton, if self.library.repeatMode == "one" then "lucide:repeat-1" else "lucide:repeat")
+    self:_paintVolume()
+    self:_drawWave()
+end
+
+function Music:_paintVolume()
+    local volume = self.library.volume
+    self.volumeFill.Size = UDim2.fromScale(volume, 1)
+    self.volumeKnob.Position = UDim2.fromScale(volume, 0.5)
+    self:setIcon(
+        self.speaker,
+        if volume <= 0 then "lucide:volume-x" elseif volume < 0.5 then "lucide:volume-1" else "lucide:volume-2"
+    )
+end
+
+function Music:_drawWave()
+    if not self._shape or not self.gui then
+        return
+    end
+    local position, length = self.player:time()
+    local played = if self._seeking then self._seeking elseif length > 0 then position / length else 0
+    local theme = self.window.theme
+    local accent = self:accent()
+    local level = self.player:level()
+    local head = played * waveBars
+    if level and not self._seeking then
+        -- what was heard under each bar, so the shape behind the head is the song's own
+        local index = math.clamp(math.ceil(head), 1, waveBars)
+        self._heardShape[index] = math.max((self._heardShape[index] or 0) * 0.995, level)
+    end
+    for index, bar in self.waveBars do
+        local own = self._heardShape[index]
+        local rest = if own then 0.14 + own * 0.78 else self._shape[index] * 0.62
+        if level and not self._seeking then
+            local near = math.exp(-(((index - head) / 2.2) ^ 2))
+            rest = rest * (1 - near) + near * (0.16 + 0.84 * level * (0.75 + 0.25 * math.cos(index * 2.3)))
+        end
+        local on = index - 0.5 <= head
+        bar.Size = UDim2.fromOffset(waveBar, math.max(waveBar, math.floor(rest * waveHeight + 0.5)))
+        bar.BackgroundColor3 = if on then accent else theme.ContentColor
+        bar.BackgroundTransparency = if on then 0 else 0.76
+    end
+    self.nowLabel.Text = clock(if self._seeking then played * length else position)
+    self.lengthLabel.Text = if length > 0 then clock(length) else ""
+end
+
+-- How loud the song is for the bar `index` of the minimised window: each one hears it a moment after
+-- the one before it, so a beat runs through them. nil when nothing plays.
+function Music:barLevel(index: number): number?
+    return if self.player.state == "playing" then self._heard[1 + (index - 1) * 3] or 0 else nil
+end
+
+function Music:isPlaying(): boolean
+    return self.player.state == "playing"
+end
+
+-- Once a frame while the window is minimised or the panel is open.
+function Music:_step(delta: number)
+    local level = self.player:level()
+    table.insert(self._heard, 1, level or 0)
+    if #self._heard > 24 then
+        table.remove(self._heard)
+    end
+    if self.open then
+        if level then
+            self:_drawWave()
+        end
+        if self.player.state == "loading" then
+            self.playIcon.icon.Rotation = (self.playIcon.icon.Rotation + delta * 300) % 360
+        end
+        self.shelf:step(delta)
+    end
+    local pill, uis = self.window._pill, variables.userInputService
+    self:_hover(
+        delta,
+        pill.shown
+            and not pill._pressed
+            and not self.window.animating
+            and not self.window:_isTouchOnly()
+            and uis.MouseBehavior ~= Enum.MouseBehavior.LockCenter
+            and pill:_overBars(uis:GetMouseLocation())
+    )
+end
+
+-- Where it goes -------------------------------------------------------------------------------------
+
+function Music:_hover(delta: number, overBars: boolean)
+    if overBars or (self.open and self:_over()) then
+        self._goneFor = 0
+        local mouse = variables.userInputService:GetMouseLocation()
+        if overBars and not self.open and not self._shooed and Pill.rested(self, mouse, delta) then
+            self:SetOpen(true)
+        end
+        return
+    end
+    self._shooed = false
+    self._restedAt = nil
+    self._goneFor = (self._goneFor or 0) + delta
+    if self.open and not self.pinned and self._goneFor >= leaveTime then
+        self:SetOpen(false)
+    end
+end
+
+-- Is the pointer on the panel, or in the gap between it and the bars?
+function Music:_over(): boolean
+    if self.window:_isTouchOnly() then
+        return false
+    end
+    local mouse, rect = variables.userInputService:GetMouseLocation(), self._rect
+    return rect ~= nil
+        and mouse.X >= rect.X - 4
+        and mouse.X <= rect.X + rect.Width + 4
+        and mouse.Y >= rect.Y - gap - 2
+        and mouse.Y <= rect.Y + rect.Height + gap + 2
+end
+
+-- The panel's place: under the minimised window (over it when that is low on the screen), or in the
+-- middle when the window is open. Beside each other rather than stacked where the screen is short.
+function Music:_layout(info: TweenInfo?)
+    local window = self.window
+    local screen = window.screenGui.AbsoluteSize
+    if screen.X <= 0 or screen.Y <= 0 then
+        screen = Vector2.new(1280, 720)
+    end
+    local deckShown = self.player.current ~= nil
+    local pill = window._pill
+    local top, bottom, middle = margin, screen.Y - margin, screen.X / 2
+    local above = false
+    if pill and pill.shown then
+        local centre, size = pill:_rect()
+        middle = centre.X + pill:_bubbleReach() / 2
+        above = centre.Y > screen.Y * 0.6
+        if above then
+            bottom = centre.Y - size.Y / 2 - gap
+        else
+            top = centre.Y + size.Y / 2 + gap
+        end
+    end
+    local room = math.max(bottom - top, 120)
+
+    local shelfTop = Shelf.headHeight
+    local list = self.shelf:wantedHeight(minList, maxList)
+    -- what was chosen, as long as the screen has the room for it
+    local canLie = screen.X >= wideWidth + margin * 2
+    local canStand = room >= deckHeight + shelfTop + minList + pad / 2
+    local lying = self.library.sideways
+    if lying == nil then
+        lying = room < deckHeight + shelfTop + 180
+    end
+    local wide = deckShown and canLie and (lying or not canStand)
+    self._wide = wide
+    self.turn.button.Visible = canLie and canStand
+    local panelWidth, height, shelfAt
+    if wide then
+        panelWidth, height = wideWidth, math.min(room, wideHeight)
+        shelfAt = Vector2.new(width - pad, 0)
+    else
+        panelWidth = math.min(width, screen.X - margin * 2)
+        shelfAt = Vector2.new(0, if deckShown then deckHeight else 0)
+        height = math.min(room, shelfAt.Y + shelfTop + list + pad / 2)
+    end
+    local x = math.clamp(middle - panelWidth / 2, margin, math.max(margin, screen.X - panelWidth - margin))
+    local y = if pill and pill.shown then (if above then bottom - height else top) else (screen.Y - height) / 2
+    self._rect = { X = x, Y = y, Width = panelWidth, Height = height }
+
+    self.backdropLimit.MaxSize = Vector2.new(math.huge, if wide then math.huge else deckHeight)
+    self.shelf:setListHeight(height - shelfAt.Y - shelfTop - pad / 2)
+    local goals = {
+        [self.deck] = {
+            Position = UDim2.fromOffset(0, if wide then math.max((height - deckHeight - pad / 2) / 2, 0) else 0),
+            Size = UDim2.fromOffset(width, if deckShown then deckHeight else 0),
+        },
+        [self.shelf.frame] = { Position = UDim2.fromOffset(shelfAt.X, shelfAt.Y) },
+    }
+    if self.open then
+        goals[self.root] = { Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(panelWidth, height) }
+    end
+    for instance, goal in goals do
+        if info and self.open and self.gui.Enabled then
+            play(instance, info, goal)
+        else
+            for property, value in goal do
+                instance[property] = value
+            end
+        end
+    end
+end
+
+-- The bars' own place, which the panel grows out of and folds back into.
+function Music:_barsRect(): (UDim2, UDim2, number)
+    local pill = self.window._pill
+    if pill and pill.shown and pill.bubble then
+        local centre, size = pill:_rect()
+        local side = size.Y
+        local x = if pill.bubble.AnchorPoint.X == 0
+            then centre.X + size.X / 2 + pill.bubble.Position.X.Offset
+            else centre.X - size.X / 2 + pill.bubble.Position.X.Offset - side
+        return UDim2.fromOffset(x, centre.Y - side / 2), UDim2.fromOffset(side, side), side / 2
+    end
+    local rect = self._rect
+    return UDim2.fromOffset(rect.X + rect.Width * 0.04, rect.Y + 14),
+        UDim2.fromOffset(rect.Width * 0.92, rect.Height * 0.92),
+        corner
+end
+
+-- Open or folded. Pinned stays open until a press outside it.
+function Music:SetOpen(open: boolean, pinned: boolean?)
+    if self.window.unloaded then
+        return
+    end
+    if open == self.open then
+        self.pinned = open and (pinned == true or self.pinned)
+        return
+    end
+    if open then
+        local first = self.gui == nil
+        self:_build()
+        if not first then
+            -- another hub may have saved a playlist since
+            self.library:load()
+        end
+        if first and self._shown then
+            self:_showCover(self._shown)
+        end
+    end
+    self.pinned = open and pinned == true
+    self._goneFor, self._restedAt = 0, nil
+    self._turn = (self._turn or 0) + 1
+    local turn = self._turn
+    local function later(seconds: number, run: () -> ())
+        task.delay(seconds, function()
+            if self._turn == turn and not self.window.unloaded then
+                run()
+            end
+        end)
+    end
+    if open then
+        self.shelf:refresh()
+        self:_layout()
+        self:_paint()
+        local position, size, round = self:_barsRect()
+        if not self.gui.Enabled then
+            self.root.Position, self.root.Size = position, size
+            self:_round(round)
+            self:_dim(1)
+        end
+        self.veil.BackgroundTransparency = 0
+        self.clip.Visible = false
+        self.gui.Enabled = true
+        self.open = true
+        self:_layout(growInfo)
+        self:_round(corner, growInfo)
+        self:_dim(0, TweenInfo.new(bareTime))
+        later(bareTime, function()
+            self.clip.Visible = true
+            play(self.veil, fadeInfo, { BackgroundTransparency = 1 })
+        end)
+        return
+    end
+    self.open = false
+    self.shelf:blur()
+    local position, size, round = self:_barsRect()
+    play(self.root, foldInfo, { Position = position, Size = size })
+    self:_round(round, foldInfo)
+    play(self.veil, TweenInfo.new(bareTime), { BackgroundTransparency = 0 })
+    later(bareTime, function()
+        self.clip.Visible = false
+    end)
+    -- and it is gone by the time it is on the bars, so they are there under it
+    later(foldTime - bareTime, function()
+        self:_dim(1, TweenInfo.new(bareTime))
+        play(self.veil, TweenInfo.new(bareTime), { BackgroundTransparency = 1 })
+    end)
+    later(foldTime, function()
+        self.gui.Enabled = false
+    end)
+end
+
+-- Everything as round as the panel, or it shows past the panel's corners.
+function Music:_round(radius: number, info: TweenInfo?)
+    for _, each in self.corners do
+        if info then
+            play(each, info, { CornerRadius = UDim.new(0, radius) })
+        else
+            each.CornerRadius = UDim.new(0, radius)
+        end
+    end
+end
+
+-- The empty shape: there at 0, gone at 1.
+function Music:_dim(gone: number, info: TweenInfo?)
+    local shadow = math.min((self.window._shadowTransparency or 0.6) + 0.05, 1)
+    for instance, goal in
+        {
+            [self.root] = { BackgroundTransparency = gone },
+            [self.stroke] = { Transparency = 0.86 + 0.14 * gone },
+            [self.shadow] = { Transparency = shadow + (1 - shadow) * gone },
+        }
+    do
+        for property, value in goal do
+            if info then
+                play(instance, info, { [property] = value })
+            else
+                instance[property] = value
+            end
+        end
+    end
+end
+
+function Music:_wire()
+    local window, uis = self.window, variables.userInputService
+    window:Connect(uis.InputBegan, function(input)
+        local kind = input.UserInputType
+        if not self.open or (kind ~= Enum.UserInputType.MouseButton1 and kind ~= Enum.UserInputType.Touch) then
+            return
+        end
+        local at = if kind == Enum.UserInputType.Touch
+            then Vector2.new(input.Position.X, input.Position.Y) + self:_inset()
+            else uis:GetMouseLocation()
+        local rect = self._rect
+        if at.X >= rect.X and at.X <= rect.X + rect.Width and at.Y >= rect.Y and at.Y <= rect.Y + rect.Height then
+            -- a press on it means it is being used, so the pointer may leave
+            self.pinned = true
+        elseif self.pinned and not (window._pill and window._pill:_overBars(at)) then
+            self:SetOpen(false)
+        end
+    end)
+    window:Connect(window.screenGui:GetPropertyChangedSignal("AbsoluteSize"), function()
+        if self.open then
+            self:_layout()
+        end
+    end)
+end
+
+function Music:_inset(): Vector2
+    local ok, inset = pcall(function()
+        return (game:GetService("GuiService"):GetGuiInset())
+    end)
+    return if ok and typeof(inset) == "Vector2" then inset else Vector2.zero
+end
+
+-- A click on the bars.
+function Music:press()
+    if self.open and self.pinned then
+        self._shooed = true -- the pointer is still on them, and must leave before it opens again
+        self:SetOpen(false)
+    else
+        self:SetOpen(true, true)
+    end
+end
+
+return Music
+]=====]
+
+sources["components/musicShelf"] = [=====[
+--!nonstrict
+
+-- Copyright (c) 2026 Corridon Capital
+-- This Source Code Form is subject to the terms of the Mozilla Public
+-- License, v. 2.0. If a copy of the MPL was not distributed with this
+-- file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+-- The lower half of the music panel (see music.luau): a field that searches or takes a link, and one
+-- list under it that shows whatever is being looked at - the playlists, one of them, what comes next,
+-- what the search found, or where to put a song.
+--
+-- The list only builds the rows that fit on screen and moves them along as it scrolls, so a playlist
+-- of a thousand songs costs what one of six does.
+
+local Shelf = {}
+Shelf.__index = Shelf
+
+local utility = script.Parent.Parent.utility
+local variables = require(utility.variables)
+local functions = require(utility.functions)
+local locale = require(utility.locale)
+local sources = require(utility.musicSources)
+local musicLibrary = require(utility.musicLibrary)
+local hapticEngine = require(utility.HapticEngine)
+local soundEngine = require(utility.sound)
+
+local width, pad = 348, 16
+local inner = width - pad * 2
+local layer = { surface = 3, content = 4, press = 5 }
+local fieldHeight = 38
+local headGap = 8
+Shelf.headHeight = pad + fieldHeight + headGap
+local barHeight = 34
+local rowHeight, tileSize = 50, 38
+local typeDelay = 0.45
+
+local quick = TweenInfo.new(0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+
+local function play(instance, goals)
+    variables.tweenService:Create(instance, quick, goals):Play()
+end
+
+local function click()
+    hapticEngine.click()
+    soundEngine.click()
+end
+
+local function songs(count: number): string
+    return if count == 1 then locale.resolve("1 song") else string.format(locale.resolve("%d songs"), count)
+end
+
+function Shelf.new(music, parent)
+    local window = music.window
+    local self = setmetatable({
+        music = music,
+        window = window,
+        player = music.player,
+        library = music.library,
+        view = { kind = "home" },
+        items = {},
+        rows = {},
+        chips = {},
+        listHeight = 200,
+        _search = 0,
+    }, Shelf)
+    self.frame = window:Create("Frame", {
+        Name = "Shelf",
+        BackgroundTransparency = 1,
+        Size = UDim2.new(0, width, 1, 0),
+        ZIndex = layer.surface,
+        Parent = parent,
+    })
+    self:_buildField()
+    self:_buildBar()
+    self:_buildList()
+    self:_buildForm()
+    return self
+end
+
+-- Building ------------------------------------------------------------------------------------------
+
+function Shelf:_box(name: string, parent, position: UDim2, placeholder: string)
+    local window = self.window
+    local field = window:Create("Frame", {
+        Name = name,
+        Position = position,
+        Size = UDim2.fromOffset(inner, fieldHeight),
+        BorderSizePixel = 0,
+        ZIndex = layer.surface,
+        Parent = parent,
+    }, { BackgroundColor3 = "FieldBackground", BackgroundTransparency = "FieldTransparency" })
+    window:Create("UICorner", { CornerRadius = UDim.new(0, 12), Parent = field })
+    local stroke = window:Create("UIStroke", {
+        Thickness = 1,
+        Transparency = 1,
+        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+        Parent = field,
+    }, { Color = "ContentColor" })
+    local input = window:Create("TextBox", {
+        Name = "Input",
+        Text = "",
+        PlaceholderText = locale.t(placeholder),
+        Position = UDim2.fromOffset(12, 0),
+        Size = UDim2.new(1, -24, 1, 0),
+        BackgroundTransparency = 1,
+        TextSize = 14,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+        ClearTextOnFocus = false,
+        ClipsDescendants = true,
+        ZIndex = layer.press,
+        Parent = field,
+    }, { TextColor3 = "ContentColor", FontFace = "Font", PlaceholderColor3 = "PlaceholderColor" })
+    window:Connect(input.Focused, function()
+        self.music.pinned = true
+        play(stroke, { Transparency = 0.6 })
+    end)
+    window:Connect(input.FocusLost, function()
+        play(stroke, { Transparency = 1 })
+    end)
+    return field, input
+end
+
+function Shelf:_buildField()
+    local window, music = self.window, self.music
+    local field, input = self:_box("Search", self.frame, UDim2.fromOffset(pad, pad), "Search a song or paste a link")
+    self.input = input
+    input.Position = UDim2.fromOffset(38, 0)
+    input.Size = UDim2.new(1, -72, 1, 0)
+    self.searchIcon = {
+        name = "lucide:search",
+        icon = music:icon(
+            field,
+            "lucide:search",
+            16,
+            { Position = UDim2.new(0, 21, 0.5, 0), ImageTransparency = 0.35 }
+        ),
+    }
+    self.clear = music:button(field, "Clear", 28, "lucide:x", 15, UDim2.new(1, -19, 0.5, 0), function()
+        self.input.Text = ""
+        self:go({ kind = "home" })
+    end)
+    self.clear.button.ZIndex = layer.press + 1
+    self.clear.icon.ZIndex = layer.press + 1
+    self.clear.button.Visible = false
+
+    window:Connect(input:GetPropertyChangedSignal("Text"), function()
+        local text = input.Text
+        self.clear.button.Visible = text ~= ""
+        self._typed = (self._typed or 0) + 1
+        local typed = self._typed
+        if string.match(text, "^%s*$") then
+            if self.view.kind == "results" then
+                self:go({ kind = "home" })
+            end
+            return
+        end
+        -- a pasted link has nothing more to wait for
+        task.delay(if sources.parse(text) then 0 else typeDelay, function()
+            if typed == self._typed and not window.unloaded then
+                self:search(text)
+            end
+        end)
+    end)
+    window:Connect(input.FocusLost, function(entered)
+        if entered and not string.match(input.Text, "^%s*$") then
+            self._typed = (self._typed or 0) + 1
+            self:search(input.Text)
+        end
+    end)
+end
+
+-- The strip between the field and the list: where you are and what can be done here, or the sources
+-- a search can be narrowed to.
+function Shelf:_buildBar()
+    local window, music = self.window, self.music
+    local bar = window:Create("Frame", {
+        Name = "Bar",
+        Position = UDim2.fromOffset(0, Shelf.headHeight),
+        Size = UDim2.fromOffset(width, barHeight),
+        BackgroundTransparency = 1,
+        Visible = false,
+        ZIndex = layer.surface,
+        Parent = self.frame,
+    })
+    self.bar = bar
+    self.back = music:button(bar, "Back", 30, "lucide:arrow-left", 17, UDim2.fromOffset(pad + 11, 15), function()
+        self:up()
+    end)
+    self.barTitle = music:text(bar, {
+        Name = "Title",
+        Text = "",
+        Position = UDim2.fromOffset(pad + 34, 5),
+        Size = UDim2.fromOffset(150, 20),
+        TextSize = 15,
+    }, 0, true)
+    self.tools = {}
+    for place, tool in
+        {
+            { "Delete", "lucide:trash-2" },
+            { "Rename", "lucide:pencil" },
+            { "Shuffle", "lucide:shuffle" },
+            { "Play", "lucide:play" },
+        }
+    do
+        self.tools[tool[1]] = music:button(
+            bar,
+            tool[1],
+            30,
+            tool[2],
+            16,
+            UDim2.fromOffset(width - pad - 13 - (place - 1) * 33, 15),
+            function()
+                self:_useTool(tool[1])
+            end
+        )
+    end
+
+    self.chipStrip = window:Create("ScrollingFrame", {
+        Name = "Sources",
+        Position = UDim2.fromOffset(pad, 0),
+        Size = UDim2.fromOffset(inner, 28),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        ScrollBarThickness = 0,
+        ScrollingDirection = Enum.ScrollingDirection.X,
+        CanvasSize = UDim2.new(),
+        Visible = false,
+        ZIndex = layer.surface,
+        Parent = bar,
+    })
+    local offered = { { id = nil, name = "All" } }
+    for _, id in sources.order do
+        if sources.kinds[id].search then
+            table.insert(offered, { id = id, name = sources.kinds[id].name })
+        end
+    end
+    self.filterChips = self:_chips(self.chipStrip, offered, function(id)
+        self.view.filter = id
+        self:refresh()
+    end)
+end
+
+-- A row of choices, one of them taken. Returns a painter.
+function Shelf:_chips(parent, offered, onPick)
+    local window = self.window
+    local chips = {}
+    local left, line, room = 0, 0, inner
+    local function textSize(choice): number
+        return math.ceil(functions.textWidth(window.theme.Font, 13, locale.resolve(choice.name)))
+    end
+    local around = 20
+    if parent == self.chipStrip then
+        -- one line: a little closer together when that is what it takes to see them all
+        local total = -6
+        for _, choice in offered do
+            total += textSize(choice) + 6
+        end
+        around = math.clamp(math.floor((room - total) / #offered), 12, 20)
+    end
+    for _, choice in offered do
+        local size = textSize(choice) + around
+        if parent ~= self.chipStrip and left + size > room then
+            left, line = 0, line + 1
+        end
+        local chip = window:Create("TextButton", {
+            Name = choice.name,
+            Text = locale.t(choice.name),
+            Position = UDim2.fromOffset(left, line * 34),
+            Size = UDim2.fromOffset(size, 28),
+            BorderSizePixel = 0,
+            AutoButtonColor = false,
+            TextSize = 13,
+            ZIndex = layer.press,
+            Parent = parent,
+        }, { FontFace = "Font", BackgroundColor3 = "ContentColor", TextColor3 = "ContentColor" })
+        window:Create("UICorner", { CornerRadius = UDim.new(0, 9), Parent = chip })
+        window:Connect(chip.MouseButton1Click, function()
+            click()
+            onPick(choice.id)
+        end)
+        table.insert(chips, { chip = chip, id = choice.id })
+        left += size + 6
+    end
+    if parent == self.chipStrip then
+        parent.CanvasSize = UDim2.fromOffset(left - 6, 0)
+    end
+    return {
+        height = line * 34 + 28,
+        paint = function(id)
+            for _, entry in chips do
+                local on = entry.id == id
+                entry.chip.BackgroundTransparency = if on then 0.8 else 0.94
+                entry.chip.TextTransparency = if on then 0 else 0.4
+            end
+        end,
+    }
+end
+
+function Shelf:_buildList()
+    local window = self.window
+    self.list = window:Create("ScrollingFrame", {
+        Name = "List",
+        Position = UDim2.fromOffset(pad - 6, Shelf.headHeight),
+        Size = UDim2.fromOffset(inner + 12, 200),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        ScrollBarThickness = 3,
+        ScrollBarImageTransparency = 0.7,
+        ScrollingDirection = Enum.ScrollingDirection.Y,
+        CanvasSize = UDim2.new(),
+        ZIndex = layer.surface,
+        Parent = self.frame,
+    }, { ScrollBarImageColor3 = "ContentColor" })
+    window:Connect(self.list:GetPropertyChangedSignal("CanvasPosition"), function()
+        self:_place()
+    end)
+    self.empty = window:Create("TextLabel", {
+        Name = "Empty",
+        AnchorPoint = Vector2.new(0.5, 0),
+        Size = UDim2.fromOffset(inner - 40, 70),
+        BackgroundTransparency = 1,
+        Text = "",
+        TextSize = 14,
+        TextTransparency = 0.35,
+        TextWrapped = true,
+        Visible = false,
+        ZIndex = layer.content,
+        Parent = self.frame,
+    }, { TextColor3 = "ContentColor", FontFace = "Font" })
+end
+
+-- Naming a playlist, and choosing what it takes.
+function Shelf:_buildForm()
+    local window, music = self.window, self.music
+    self.form = window:Create("Frame", {
+        Name = "Form",
+        Position = UDim2.fromOffset(0, Shelf.headHeight + barHeight),
+        Size = UDim2.new(0, width, 1, 0),
+        BackgroundTransparency = 1,
+        Visible = false,
+        ZIndex = layer.surface,
+        Parent = self.frame,
+    })
+    local _, input = self:_box("Name", self.form, UDim2.fromOffset(pad, 0), "Playlist name")
+    self.nameInput = input
+    self.formLabel = music:text(self.form, {
+        Name = "Takes",
+        Text = locale.t("Songs from"),
+        Position = UDim2.fromOffset(pad + 1, fieldHeight + 10),
+        Size = UDim2.fromOffset(inner, 18),
+        TextSize = 13,
+    }, 0.35)
+    self.formChips = window:Create("Frame", {
+        Name = "Choices",
+        Position = UDim2.fromOffset(pad, fieldHeight + 34),
+        Size = UDim2.fromOffset(inner, 62),
+        BackgroundTransparency = 1,
+        ZIndex = layer.surface,
+        Parent = self.form,
+    })
+    local offered = { { id = nil, name = "Anywhere" } }
+    for _, id in sources.order do
+        table.insert(offered, { id = id, name = sources.kinds[id].name })
+    end
+    self.sourceChips = self:_chips(self.formChips, offered, function(id)
+        self.view.source = id
+        self.sourceChips.paint(id)
+    end)
+    self.formButton = window:Create("TextButton", {
+        Name = "Save",
+        Size = UDim2.fromOffset(inner, 38),
+        BorderSizePixel = 0,
+        AutoButtonColor = false,
+        Text = "",
+        TextSize = 14,
+        FontFace = variables.brandFont(Enum.FontWeight.Bold),
+        ZIndex = layer.press,
+        Parent = self.form,
+    }, { BackgroundColor3 = "AccentColor" })
+    window:Create("UICorner", { CornerRadius = UDim.new(0, 12), Parent = self.formButton })
+    window:Connect(self.formButton.MouseButton1Click, function()
+        click()
+        self:_save()
+    end)
+    window:Connect(input.FocusLost, function(entered)
+        if entered and self.form.Visible then
+            self:_save()
+        end
+    end)
+end
+
+-- Going from one view to another --------------------------------------------------------------------
+
+function Shelf:go(view)
+    view.from = view.from or (if view.kind ~= "home" then self.view else nil)
+    self.view = view
+    self._deleting = false
+    self.list.CanvasPosition = Vector2.zero
+    if view.kind == "form" then
+        local playlist = view.id and self.library:get(view.id)
+        self.nameInput.Text = if playlist then playlist.name else ""
+        self.sourceChips.paint(view.source)
+    end
+    self:refresh()
+end
+
+function Shelf:up()
+    local from = self.view.from
+    if from and from.kind ~= "results" and self.input.Text ~= "" then
+        self.input.Text = ""
+    end
+    from = from or { kind = "home" }
+    self.view = from
+    self._deleting = false
+    self.list.CanvasPosition = Vector2.zero
+    self:refresh()
+end
+
+function Shelf:_save()
+    local view = self.view
+    if view.kind ~= "form" then
+        return
+    end
+    if view.id then
+        self.library:rename(view.id, self.nameInput.Text)
+        self:up()
+        return
+    end
+    local playlist = self.library:create(self.nameInput.Text, view.source)
+    if view.track and self.library:accepts(playlist, view.track) then
+        self.library:add(playlist.id, { view.track })
+    end
+    self:go({ kind = "playlist", id = playlist.id, from = { kind = "home" } })
+end
+
+function Shelf:_useTool(tool: string)
+    local view = self.view
+    if tool == "Delete" then
+        -- the first press asks, the second one within three seconds does it
+        if self._deleting then
+            self.library:delete(view.id)
+            self:go({ kind = "home" })
+            return
+        end
+        self._deleting = true
+        self:refresh()
+        task.delay(3, function()
+            if self._deleting and self.view == view and not self.window.unloaded then
+                self._deleting = false
+                self:refresh()
+            end
+        end)
+    elseif tool == "Rename" then
+        self:go({ kind = "form", id = view.id })
+    else
+        local tracks = self:_tracks()
+        if tool == "Shuffle" then
+            if not self.library.shuffle then
+                self.player:setShuffle(true)
+            end
+            self.player:play(tracks)
+        else
+            self.player:play(tracks, 1)
+        end
+    end
+end
+
+function Shelf:_tracks()
+    local tracks = {}
+    for _, item in self.items do
+        if item.track then
+            table.insert(tracks, item.track)
+        end
+    end
+    return tracks
+end
+
+-- Searching -----------------------------------------------------------------------------------------
+
+function Shelf:search(text: string)
+    text = string.gsub(string.gsub(text, "^%s+", ""), "%s+$", "")
+    if self.view.kind == "results" and self.view.text == text then
+        return
+    end
+    self._search += 1
+    local token = self._search
+    local view = {
+        kind = "results",
+        text = text,
+        lists = {},
+        left = 1,
+        from = { kind = "home" },
+        filter = if self.view.kind == "results" then self.view.filter else nil,
+    }
+    self:go(view)
+    local function current()
+        return token == self._search and not self.window.unloaded
+    end
+    local function arrived(list, problem)
+        if not current() then
+            return
+        end
+        view.left -= 1
+        view.problem = view.problem or problem
+        if list then
+            table.insert(view.lists, list)
+        end
+        if self.view == view then
+            self:refresh()
+        end
+    end
+    local function everywhere(query: string)
+        view.query = query
+        local from = {}
+        for _, id in sources.order do
+            if sources.kinds[id].search then
+                table.insert(from, id)
+            end
+        end
+        view.left += #from
+        for _, id in from do
+            task.spawn(function()
+                local ok, list, problem = pcall(sources.search, id, query)
+                arrived(if ok then list else nil, if ok then problem else "No answer from the server")
+            end)
+        end
+    end
+
+    local link = sources.parse(text)
+    task.spawn(function()
+        if not link then
+            everywhere(text)
+            arrived()
+        elseif link.named then
+            local title, artist = sources.name(link)
+            if not current() then
+                return
+            end
+            if title then
+                view.wanted = { source = link.source, id = link.id, title = title, artist = artist or "" }
+                view.named = if artist and artist ~= "" then artist .. ", " .. title else title
+                everywhere((artist or "") .. " " .. title)
+                arrived()
+            else
+                arrived(nil, "That link doesn't open")
+            end
+        else
+            local track, problem = sources.describe(link)
+            arrived(if track then { track } else nil, problem)
+        end
+    end)
+end
+
+-- What each view holds ------------------------------------------------------------------------------
+
+local views = {}
+
+function views.home(self)
+    local items = {}
+    local following = self.player:upNext()
+    if #following > 0 then
+        table.insert(items, {
+            icon = "lucide:list-end",
+            title = locale.resolve("Up next"),
+            sub = songs(#following),
+            view = { kind = "queue" },
+        })
+    end
+    for _, playlist in self.library.playlists do
+        local sub = songs(#playlist.tracks)
+        if playlist.source then
+            sub = locale.resolve(sources.kinds[playlist.source].name) .. ", " .. sub
+        end
+        local liked = playlist.id == musicLibrary.likedId
+        table.insert(items, {
+            icon = if liked then "lucide:heart" else "lucide:list-music",
+            lit = liked,
+            cover = if liked then nil else playlist.tracks[1],
+            title = if liked then locale.resolve(playlist.name) else playlist.name,
+            sub = sub,
+            view = { kind = "playlist", id = playlist.id },
+            playlist = playlist,
+        })
+    end
+    table.insert(items, {
+        icon = "lucide:folder",
+        title = locale.resolve("My files"),
+        sub = locale.resolve("Songs you put in a folder"),
+        view = { kind = "files" },
+    })
+    table.insert(items, {
+        icon = "lucide:plus",
+        title = locale.resolve("New playlist"),
+        view = { kind = "form" },
+    })
+    return items, nil, nil
+end
+
+local function trackItems(tracks, action: string)
+    local items = {}
+    for index, track in tracks do
+        items[index] = { track = track, action = action, index = index }
+    end
+    return items
+end
+
+function views.playlist(self)
+    local playlist = self.library:get(self.view.id)
+    if not playlist then
+        return {}, "", ""
+    end
+    local liked = playlist.id == musicLibrary.likedId
+    return trackItems(playlist.tracks, "remove"),
+        if liked then locale.resolve(playlist.name) else playlist.name,
+        locale.resolve(
+            if liked
+                then "Press the heart on a song and it stays here."
+                else "Nothing here yet. Search a song and press the plus to add it."
+        )
+end
+
+function views.queue(self)
+    local items = {}
+    for index, track in self.player:upNext() do
+        items[index] = { track = track, place = self.player.at + index }
+    end
+    return items, locale.resolve("Up next"), locale.resolve("Nothing comes after this song.")
+end
+
+function views.files(self)
+    return trackItems(self.view.found or {}, "add"),
+        locale.resolve("My files"),
+        if sources.canPlayFiles()
+            then string.format(
+                locale.resolve("Put mp3 or ogg files in %s, in your executor's workspace folder."),
+                sources.root("Files")
+            )
+            else locale.resolve("This executor can't play downloaded files")
+end
+
+function views.results(self)
+    local view = self.view
+    local tracks = {}
+    for _, track in sources.merge(view.query or "", view.lists, view.wanted) do
+        if not view.filter or track.source == view.filter then
+            table.insert(tracks, track)
+        end
+    end
+    local empty
+    if view.left > 0 then
+        empty = locale.resolve("Searching")
+    elseif view.problem and #tracks == 0 then
+        empty = locale.resolve(view.problem)
+    elseif view.named then
+        empty = string.format(locale.resolve("Couldn't find %s anywhere that plays in the game."), view.named)
+    else
+        empty = locale.resolve("Nothing found. Try the song's name with the artist's.")
+    end
+    return trackItems(tracks, "add"), nil, empty
+end
+
+-- Where a song can go.
+function views.pick(self)
+    local track = self.view.track
+    local items = {
+        {
+            icon = "lucide:list-end",
+            title = locale.resolve("Play next"),
+            run = function()
+                self.player:playNext(track)
+                self:up()
+            end,
+        },
+    }
+    for _, playlist in self.library.playlists do
+        local there = self.library:find(playlist, track) ~= nil
+        local takes = self.library:accepts(playlist, track)
+        local liked = playlist.id == musicLibrary.likedId
+        table.insert(items, {
+            icon = if liked then "lucide:heart" else "lucide:list-music",
+            cover = if liked then nil else playlist.tracks[1],
+            title = if liked then locale.resolve(playlist.name) else playlist.name,
+            sub = if takes
+                then songs(#playlist.tracks)
+                else string.format(
+                    locale.resolve("Only takes songs from %s"),
+                    locale.resolve(sources.kinds[playlist.source].name)
+                ),
+            faded = not takes,
+            ticked = there,
+            run = if takes
+                then function()
+                    if there then
+                        self.library:remove(playlist.id, track)
+                    else
+                        self.library:add(playlist.id, { track })
+                    end
+                    self.music:_paint()
+                    self:refresh()
+                end
+                else nil,
+        })
+    end
+    table.insert(items, {
+        icon = "lucide:plus",
+        title = locale.resolve("New playlist"),
+        view = { kind = "form", track = track, source = nil },
+    })
+    return items, locale.resolve("Add to playlist"), nil
+end
+
+function views.form(self)
+    return {}, locale.resolve(if self.view.id then "Rename playlist" else "New playlist"), nil
+end
+
+function Shelf:refresh()
+    local view = self.view
+    if view.kind == "files" and not view.found then
+        view.found = sources.files()
+    end
+    local items, title, empty = views[view.kind](self)
+    self.items = items
+
+    local isForm, isResults = view.kind == "form", view.kind == "results"
+    local hasBar = view.kind ~= "home"
+    self.bar.Visible = hasBar
+    self.chipStrip.Visible = isResults
+    self.back.button.Visible = hasBar and not isResults
+    self.barTitle.Visible = hasBar and not isResults
+    if isResults then
+        self.filterChips.paint(view.filter)
+    end
+    local ownPlaylist = view.kind == "playlist" and view.id ~= musicLibrary.likedId
+    local listed = (view.kind == "playlist" or view.kind == "files") and #items > 0
+    self.tools.Play.button.Visible = listed
+    self.tools.Shuffle.button.Visible = listed and #items > 1
+    self.tools.Rename.button.Visible = ownPlaylist and not self._deleting
+    self.tools.Delete.button.Visible = ownPlaylist
+    -- where there is nothing to delete, play and shuffle stand at the edge
+    local edge = if ownPlaylist then 2 else 0
+    self.tools.Shuffle.button.Position = UDim2.fromOffset(width - pad - 13 - edge * 33, 15)
+    self.tools.Play.button.Position = UDim2.fromOffset(width - pad - 13 - (edge + 1) * 33, 15)
+    self.barTitle.Text = if self._deleting then locale.resolve("Press again to delete") else title or ""
+    self.barTitle.Size = UDim2.fromOffset(if ownPlaylist then 140 elseif listed then 210 else 270, 20)
+    local theme = self.window.theme
+    self.barTitle.TextColor3 = if self._deleting then theme.DangerText else theme.TitlingColor
+    self.tools.Delete.icon.ImageColor3 = if self._deleting then theme.DangerText else theme.ContentColor
+
+    self.form.Visible = isForm
+    self.list.Visible = not isForm
+    if isForm then
+        local renaming = view.id ~= nil
+        self.formLabel.Visible, self.formChips.Visible = not renaming, not renaming
+        self.formButton.Position = UDim2.fromOffset(
+            pad,
+            if renaming then fieldHeight + 10 else fieldHeight + 34 + self.sourceChips.height + 12
+        )
+        self.formButton.Text = locale.resolve(if renaming then "Save name" else "Create playlist")
+        self.formButton.TextColor3 = functions.contrastText(theme.AccentColor)
+    end
+    self.empty.Visible = not isForm and #items == 0 and empty ~= nil
+    self.empty.Text = empty or ""
+    self:_arrange()
+
+    if self._viewShown ~= view or self._countShown ~= #items then
+        self._viewShown, self._countShown = view, #items
+        if self.music.open then
+            self.music:_layout(TweenInfo.new(0.28, Enum.EasingStyle.Quint, Enum.EasingDirection.Out))
+        end
+    end
+end
+
+-- The list ------------------------------------------------------------------------------------------
+
+function Shelf:_listTop(): number
+    return Shelf.headHeight + (if self.view.kind == "home" then 0 else barHeight)
+end
+
+-- How tall the part under the field would like to be.
+function Shelf:wantedHeight(least: number, most: number): number
+    local above = self:_listTop() - Shelf.headHeight
+    if self.view.kind == "form" then
+        return above + (if self.view.id then fieldHeight + 56 else fieldHeight + 34 + self.sourceChips.height + 58)
+    elseif self.view.kind == "home" or self.view.kind == "pick" then
+        return math.clamp(#self.items * rowHeight + above, least, most)
+    end
+    return most
+end
+
+function Shelf:setListHeight(height: number)
+    self.listHeight = math.max(height, 40)
+    self:_arrange()
+end
+
+function Shelf:_arrange()
+    local top = self:_listTop()
+    local height = math.max(self.listHeight - (top - Shelf.headHeight), 40)
+    self.list.Position = UDim2.fromOffset(pad - 6, top)
+    self.list.Size = UDim2.fromOffset(inner + 12, height)
+    self.list.CanvasSize = UDim2.fromOffset(0, #self.items * rowHeight)
+    self.empty.Position = UDim2.fromOffset(width / 2, top + math.max((height - 70) / 2 - 8, 0))
+    self._listShown = height
+    self:_place()
+end
+
+function Shelf:_row()
+    local window, music = self.window, self.music
+    local row: any = {}
+    local frame = window:Create("TextButton", {
+        Name = "Row",
+        Size = UDim2.new(1, -4, 0, rowHeight - 2),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        AutoButtonColor = false,
+        Text = "",
+        ZIndex = layer.surface,
+        Parent = self.list,
+    }, { BackgroundColor3 = "ContentColor" })
+    row.frame = frame
+    window:Create("UICorner", { CornerRadius = UDim.new(0, 11), Parent = frame })
+    local tile = window:Create("Frame", {
+        Name = "Tile",
+        Position = UDim2.fromOffset(6, (rowHeight - 2 - tileSize) / 2),
+        Size = UDim2.fromOffset(tileSize, tileSize),
+        BackgroundTransparency = 0.92,
+        BorderSizePixel = 0,
+        ZIndex = layer.surface,
+        Parent = frame,
+    }, { BackgroundColor3 = "ContentColor" })
+    window:Create("UICorner", { CornerRadius = UDim.new(0, 9), Parent = tile })
+    row.icon = { icon = music:icon(tile, "lucide:music", 18), name = "lucide:music" }
+    row.picture = window:Create("ImageLabel", {
+        Name = "Picture",
+        BackgroundTransparency = 1,
+        Size = UDim2.fromScale(1, 1),
+        ScaleType = Enum.ScaleType.Crop,
+        ImageTransparency = 1,
+        ZIndex = layer.content,
+        Parent = tile,
+    })
+    window:Create("UICorner", { CornerRadius = UDim.new(0, 9), Parent = row.picture })
+    -- the bars that jump on the row that is playing
+    row.shade = window:Create("Frame", {
+        Name = "Playing",
+        BackgroundTransparency = 0.45,
+        BackgroundColor3 = Color3.new(0, 0, 0),
+        BorderSizePixel = 0,
+        Size = UDim2.fromScale(1, 1),
+        Visible = false,
+        ZIndex = layer.press,
+        Parent = tile,
+    })
+    window:Create("UICorner", { CornerRadius = UDim.new(0, 9), Parent = row.shade })
+    row.bars = {}
+    for index = 1, 3 do
+        local bar = window:Create("Frame", {
+            Name = "Bar",
+            AnchorPoint = Vector2.new(0.5, 1),
+            Position = UDim2.new(0.5, (index - 2) * 6, 0.5, 8),
+            Size = UDim2.fromOffset(3, 4),
+            BackgroundColor3 = Color3.new(1, 1, 1),
+            BorderSizePixel = 0,
+            ZIndex = layer.press + 1,
+            Parent = row.shade,
+        })
+        window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = bar })
+        row.bars[index] = bar
+    end
+
+    row.title = music:text(frame, { Name = "Title", Text = "", TextSize = 14 }, 0, true)
+    row.mark = {
+        icon = music:icon(frame, "lucide:music", 12, {
+            AnchorPoint = Vector2.new(0, 0.5),
+            Position = UDim2.fromOffset(54, 33),
+            ImageTransparency = 0.5,
+        }),
+        name = "lucide:music",
+    }
+    row.sub = music:text(frame, { Name = "Sub", Text = "", TextSize = 13 }, 0.42)
+    row.right = music:text(frame, {
+        Name = "Length",
+        Text = "",
+        AnchorPoint = Vector2.new(1, 0.5),
+        Position = UDim2.new(1, -40, 0.5, 0),
+        Size = UDim2.fromOffset(44, 18),
+        TextSize = 13,
+        TextXAlignment = Enum.TextXAlignment.Right,
+    }, 0.5)
+    row.action = music:button(frame, "Action", 32, "lucide:plus", 17, UDim2.new(1, -20, 0.5, 0), function()
+        self:_act(row.item)
+    end)
+    row.action.button.ZIndex = layer.press + 1
+    row.action.icon.ZIndex = layer.press + 1
+
+    window:Connect(frame.MouseEnter, function()
+        play(frame, { BackgroundTransparency = 0.94 })
+    end)
+    window:Connect(frame.MouseLeave, function()
+        play(frame, { BackgroundTransparency = 1 })
+    end)
+    window:Connect(frame.MouseButton1Click, function()
+        click()
+        self:_choose(row.item)
+    end)
+    return row
+end
+
+function Shelf:_choose(item)
+    if not item then
+        return
+    elseif item.run then
+        item.run()
+    elseif item.view then
+        self:go(table.clone(item.view))
+    elseif item.place then
+        self.player.at = item.place - 1
+        self.player:next()
+    elseif item.track then
+        local current = self.player.current
+        if current and sources.key(current) == sources.key(item.track) and not self.player._over then
+            self.player:toggle()
+        elseif self.view.kind == "results" then
+            -- one song out of many answers: the other answers are not a playlist
+            self.player:play({ item.track })
+        else
+            self.player:play(self:_tracks(), item.index)
+        end
+    end
+end
+
+function Shelf:_act(item)
+    if not item or not item.track then
+        return
+    end
+    if item.action == "add" then
+        self:go({ kind = "pick", track = item.track })
+    elseif item.action == "remove" then
+        self.library:remove(self.view.id, item.track)
+        self.music:_paint()
+        self:refresh()
+    end
+end
+
+function Shelf:_fill(row, item)
+    local music, theme = self.music, self.window.theme
+    local track = item.track
+    local current = self.player.current
+    local isCurrent = track ~= nil and current ~= nil and sources.key(track) == sources.key(current)
+    row.item, row.isCurrent = item, isCurrent
+    local faded = if item.faded then 0.4 else 0
+
+    local kind = track and sources.kinds[track.source]
+    local title = if track then track.title else item.title
+    local sub = if track then track.artist else item.sub
+    local hasSub = sub ~= nil and sub ~= ""
+    local right = if not track
+        then ""
+        elseif kind.preview then locale.resolve("preview")
+        elseif track.duration then music.clock(track.duration)
+        else ""
+    local actionIcon = if item.ticked
+        then "lucide:check"
+        elseif item.action == "add" then "lucide:plus"
+        elseif item.action == "remove" then "lucide:x"
+        else nil
+    row.action.button.Visible = actionIcon ~= nil
+    row.action.button.Active = item.ticked ~= true
+    if actionIcon then
+        music:setIcon(row.action, actionIcon)
+        row.action.icon.ImageColor3 = if item.ticked then music:accent() else theme.ContentColor
+        row.action.icon.ImageTransparency = if item.ticked then 0 else 0.4
+    end
+    local edge = if actionIcon then 40 else 10
+    row.right.Text = right
+    row.right.Position = UDim2.new(1, -edge, 0.5, 0)
+    row.right.Size = UDim2.fromOffset(if right == "" then 0 else 54, 18)
+    local room = -(54 + edge + (if right == "" then 4 else 50))
+
+    row.title.Text = title
+    row.title.Position = UDim2.fromOffset(54, if hasSub then 6 else 15)
+    row.title.Size = UDim2.new(1, room, 0, 18)
+    row.title.TextColor3 = if isCurrent then music:accent() else theme.TitlingColor
+    row.title.TextTransparency = faded
+    row.sub.Text = sub or ""
+    row.mark.icon.Visible = track ~= nil
+    if kind then
+        music:setIcon(row.mark, kind.icon)
+    end
+    -- a song with no artist to its name still says where it is from
+    if track and not hasSub then
+        row.sub.Text = locale.resolve(kind.name)
+        row.title.Position = UDim2.fromOffset(54, 6)
+    end
+    row.sub.Position = UDim2.fromOffset(if track then 71 else 54, 24)
+    row.sub.Size = UDim2.new(1, room - (if track then 17 else 0), 0, 18)
+    row.sub.TextTransparency = 0.42 + faded * 0.5
+
+    music:setIcon(row.icon, item.icon or (if kind then kind.icon else "lucide:music"))
+    row.icon.icon.ImageColor3 = if item.lit then music:accent() else theme.ContentColor
+    row.icon.icon.ImageTransparency = if item.lit then 0 else 0.4 + faded * 0.5
+    row.shade.Visible = isCurrent
+
+    local pictured = track or item.cover
+    local address = pictured and pictured.cover
+    if row.address ~= address then
+        row.address = address
+        row.picture.Visible = false
+        if address then
+            music:cover(pictured, function(uri)
+                if uri and row.address == address then
+                    row.picture.Image = uri
+                    row.picture.ImageTransparency = 1
+                    row.picture.Visible = true
+                    play(row.picture, { ImageTransparency = 0 })
+                end
+            end)
+        end
+    end
+end
+
+-- The rows that are on screen, over the items they stand for.
+function Shelf:_place()
+    local offset = self.list.CanvasPosition.Y
+    local first = math.max(math.floor(offset / rowHeight), 0)
+    local count = math.min(math.ceil((self._listShown or 200) / rowHeight) + 1, #self.items - first)
+    for index = 1, math.max(count, #self.rows) do
+        local item = if index <= count then self.items[first + index] else nil
+        local row = self.rows[index]
+        if item then
+            if not row then
+                row = self:_row()
+                self.rows[index] = row
+            end
+            row.frame.Visible = true
+            row.frame.Position = UDim2.fromOffset(0, (first + index - 1) * rowHeight)
+            self:_fill(row, item)
+        elseif row then
+            row.frame.Visible = false
+            row.item, row.isCurrent = nil, false
+        end
+    end
+end
+
+function Shelf:step(delta: number)
+    local view = self.view
+    local busy = view.kind == "results" and view.left > 0
+    self.music:setIcon(self.searchIcon, if busy then "lucide:loader-circle" else "lucide:search")
+    self.searchIcon.icon.Rotation = if busy then (self.searchIcon.icon.Rotation + delta * 300) % 360 else 0
+    for _, row in self.rows do
+        if row.isCurrent then
+            for index, bar in row.bars do
+                local level = self.music:barLevel(index) or 0
+                bar.Size = UDim2.fromOffset(3, 4 + math.floor(level * 13 + 0.5))
+            end
+        end
+    end
+end
+
+function Shelf:blur()
+    pcall(function()
+        self.input:ReleaseFocus()
+        self.nameInput:ReleaseFocus()
+    end)
+end
+
+return Shelf
+]=====]
+
 sources["components/notification"] = [=====[
 --!nonstrict
 
@@ -29319,9 +31485,12 @@ sources["components/pill"] = [=====[
 --
 --   closed   the hub's mark, its name and the frame rate; beside it a round button whose bars move
 --            while something is switched on
---   open     rest the pointer on it (or tap the bars on a phone) and it opens into a card: who is
+--   open     hold the pointer still on it for a moment (or tap the bars on a phone) and it opens into a card: who is
 --            playing and for how long, frame rate and ping with the last few seconds of each, the
 --            server, the tab that is open and what is running. A click opens the window.
+--
+-- With `music = true` the round button is the way in to the music player instead (see music.luau),
+-- and its bars follow the song.
 --
 --   CreateWindow({ pill = { value = "ping", bars = false, card = false } })
 --   Window:SetPillStatus("Farming")   -- your own words in place of the frame rate; nil goes back
@@ -29363,8 +31532,10 @@ local avatarSize = 40
 local tileHeight = 64
 local chipHeight = 26
 
--- the pointer has to rest on the pill before it opens, and be gone for a moment before it folds
-local restTime, leaveTime = 0.14, 0.28
+-- the pointer has to stand still on the pill this long before it opens, so that passing over it on the
+-- way to something else opens nothing; and be gone for a moment before it folds
+local restTime, leaveTime = 0.3, 0.28
+local stillRadius = 5 -- a hand on a mouse is never quite still
 local sampleTime = 0.5
 local sampleCount = 28
 
@@ -29428,7 +31599,9 @@ function Pill.new(window, options)
     local self = setmetatable({
         window = window,
         valueKind = if value == false then nil elseif valueKinds[value] then value else "fps",
-        hasBars = functions.readBool(options, "bars", true),
+        music = window._music,
+        -- the bars are the way in to the music, so a hub with music has them whatever it says
+        hasBars = window._music ~= nil or functions.readBool(options, "bars", true),
         hasCard = functions.readBool(options, "card", true),
         startedAt = os.clock(),
         shown = false,
@@ -29490,7 +31663,7 @@ function Pill:_valueWidth(): number
 end
 
 function Pill:size(): UDim2
-    local name = richtext.strip(tostring(self.window.showName or ""))
+    local name = self.headline or richtext.strip(tostring(self.window.showName or ""))
     local value = self:_valueWidth()
     local width = textLeft
         + math.ceil(functions.textWidth(bold(), 15, name))
@@ -30099,12 +32272,15 @@ end
 -- The face as main lands as the pill, and as it leaves it.
 function Pill:SetShown(shown: boolean, info)
     self.shown = shown
-    self._restedFor, self._goneFor = 0, 0
+    self._restedAt, self._goneFor = nil, 0
     if shown then
         local side = self:_height() - discInset * 2
         self.disc.Size = UDim2.fromOffset(side, side)
         self:_syncRunning()
         self:_layoutValue()
+        if self.music and self.music.open then
+            self.music:SetOpen(false) -- it was open over the window; its place is under the pill now
+        end
         fade(self._face, true, info)
         self:_setBubbleShown(true, info)
         if not self._stepping then
@@ -30115,6 +32291,9 @@ function Pill:SetShown(shown: boolean, info)
         return
     end
     self.open, self.pinned, self._pressed = false, false, false
+    if self.music then
+        self.music:SetOpen(false)
+    end
     fade(self._face, false, info)
     self:_fadeCard(false, info)
     self:_setBubbleShown(false, info)
@@ -30149,13 +32328,16 @@ function Pill:SetOpen(open: boolean, pinned: boolean?)
     if open and (not self.card or not self.shown or self.window.animating) then
         return
     end
+    if open and self.music and self.music.open then
+        return -- they would cover each other
+    end
     if open == self.open then
         self.pinned = open and (pinned == true or self.pinned)
         return
     end
     self.open = open
     self.pinned = open and pinned == true
-    self._goneFor, self._restedFor = 0, 0
+    self._goneFor, self._restedAt = 0, nil
     if open then
         self:_refreshPlayer()
         self:_refreshCard(false)
@@ -30181,8 +32363,22 @@ function Pill:SetStatus(text: string?)
     end
 end
 
+-- Words that stand where the hub's name does for a moment: the song that has just started.
+function Pill:SetHeadline(text: string?)
+    if text == self.headline then
+        return
+    end
+    self.headline = text
+    self.window.collapsedTitle.Text = if text then richtext.escape(text) else self.window.showName
+    self:_layoutValue()
+    if self.shown and not self.open and not self._pressed and not self.window.animating then
+        self:_morph(foldInfo)
+        self:_placeBubble()
+    end
+end
+
 function Pill:_syncRunning()
-    local lively = false
+    local lively = self.music ~= nil and self.music:isPlaying()
     for _, toggle in self.window._toggles or {} do
         if isRunning(self.window, toggle) then
             lively = true
@@ -30193,6 +32389,26 @@ function Pill:_syncRunning()
         self._lively = lively
         self:_paintBars(if self.shown then foldInfo else nil)
     end
+end
+
+-- How far the round button reaches past the pill: to the right, or below zero to the left.
+function Pill:_bubbleReach(): number
+    if not self._bubbleShown then
+        return 0
+    end
+    local reach = bubbleGap + self:_height()
+    return if self.bubble.AnchorPoint.X == 0 then reach else -reach
+end
+
+-- Is this point on the round button, or in the gap before it?
+function Pill:_overBars(at: Vector2): boolean
+    local reach = self:_bubbleReach()
+    if reach == 0 or self.open then
+        return false
+    end
+    local centre, size = self:_rect()
+    local past = (at.X - centre.X) * math.sign(reach) - size.X / 2
+    return past >= 0 and past <= math.abs(reach) and math.abs(at.Y - centre.Y) <= size.Y / 2
 end
 
 -- Is the pointer over the pill, the button beside it, or the card? A finger is not a pointer, and
@@ -30208,12 +32424,17 @@ function Pill:_hovered(): boolean
     if dx <= size.X / 2 and dy <= size.Y / 2 then
         return true
     end
-    if self._bubbleShown and not self.open then
-        local side = if self.bubble.AnchorPoint.X == 0 then 1 else -1
-        local reach = side * (mouse.X - centre.X) - size.X / 2
-        return reach >= 0 and reach <= bubbleGap + size.Y and dy <= size.Y / 2
+    -- with music, the button opens a panel of its own
+    return self.music == nil and self:_overBars(mouse)
+end
+
+-- Has the pointer stood still long enough to mean it? `owner` keeps the count.
+function Pill.rested(owner, mouse: Vector2, delta: number): boolean
+    if not owner._restedAt or (mouse - owner._restedAt).Magnitude > stillRadius then
+        owner._restedAt, owner._restedFor = mouse, 0
     end
-    return false
+    owner._restedFor += delta
+    return owner._restedFor >= restTime
 end
 
 function Pill:_step(delta: number)
@@ -30226,6 +32447,10 @@ function Pill:_step(delta: number)
             local busy = barLevel(index, now)
             local calm = 0.1 + 0.08 * math.sin(now * 1.6 + index * 0.9)
             local level = calm + (busy - calm) * self._energy
+            local heard = self.music and self.music:barLevel(index)
+            if heard then
+                level = 0.12 + 0.88 * heard
+            end
             bar.Size = UDim2.fromOffset(barWidth, barWidth + 1 + level * (tallest - barWidth - 1))
         end
     end
@@ -30239,12 +32464,11 @@ function Pill:_step(delta: number)
     end
     if self:_hovered() then
         self._goneFor = 0
-        self._restedFor = (self._restedFor or 0) + delta
-        if not self.open and self._restedFor >= restTime then
+        if not self.open and Pill.rested(self, variables.userInputService:GetMouseLocation(), delta) then
             self:SetOpen(true)
         end
     else
-        self._restedFor = 0
+        self._restedAt = nil
         self._goneFor = (self._goneFor or 0) + delta
         if self.open and not self.pinned and self._goneFor >= leaveTime then
             self:SetOpen(false)
@@ -30368,7 +32592,9 @@ function Pill:_wire()
         window:Connect(self.barsInteract.MouseButton1Click, function()
             hapticEngine.click()
             soundEngine.click()
-            if self.card then
+            if self.music then
+                self.music:press()
+            elseif self.card then
                 self:SetOpen(true, true)
             else
                 window:ToggleHide()
@@ -47636,6 +49862,7 @@ function Window.new(properties)
             or properties.Icon
             or constants.icons.rayfield,
         _pillOptions = properties.pill or properties.Pill,
+        _musicWanted = (properties.music or properties.Music) == true,
         _popoutOptions = if properties.popouts ~= nil then properties.popouts else properties.Popouts,
 
         -- "Loading animation": a dev-configured splash (icon/title/optional cycling tip text)
@@ -53203,6 +55430,13 @@ end
 -- Words of the hub's own on the pill in place of the frame rate - "Farming", "Wave 12". nil goes back.
 function Window:SetPillStatus(text: string?)
     self._pill:SetStatus(text)
+end
+
+-- The music panel, from a button of the hub's own. Only with `music = true` on the window.
+function Window:SetMusicOpen(open: boolean)
+    if self._music then
+        self._music:SetOpen(open == true, true)
+    end
 end
 
 function Window:_collapsedRect()
@@ -61263,7 +63497,7 @@ export type LoadingProps = {
 }
 
 -- The minimised window: a pill with the hub's name, and beside it a round button whose bars move
--- while any toggle is on. Resting the mouse on it opens a card with the session.
+-- while any toggle is on. Holding the mouse still on it for a moment opens a card with the session.
 export type PillProps = {
     value: ("fps" | "ping" | boolean)?, -- the reading beside the name (default "fps"); false hides it
     bars: boolean?, -- the round button (default true)
@@ -61372,6 +63606,10 @@ export type WindowProps = {
     loading: (boolean | LoadingProps)?,
     -- the minimised window (see PillProps)
     pill: PillProps?,
+    -- a music player that opens out of the bars beside the minimised window (default false): searches
+    -- Audius, the Roblox catalogue and Deezer previews, plays the player's own files, and keeps
+    -- playlists for them. Only the player hears it
+    music: boolean?,
     -- sections, collapsibles and panels the player can pull out of the window (default true)
     popouts: (boolean | PopoutsProps)?,
     -- the guided tour, played once per player on the first open and again from Settings. Steps that
@@ -63502,6 +65740,7 @@ export type Window = {
     SetTour: (self: Window, steps: Tour?) -> (),
     -- words of the hub's own on the minimised pill in place of the reading; nil goes back to it
     SetPillStatus: (self: Window, text: string?) -> (),
+    SetMusicOpen: (self: Window, open: boolean) -> (), -- the music panel; needs `music = true`
     -- every section, collapsible and panel left on the screen goes back into the window
     DockAll: (self: Window) -> (),
     CreateTab: (self: Window, props: TabProps) -> Tab,
@@ -64690,6 +66929,46 @@ return {
         ["Tab"] = "Aba",
         ["Drag out of the window"] = "Arraste para fora da janela",
         ["Out on the screen"] = "Solto na tela",
+        ["Search a song or paste a link"] = "Pesquise uma música ou cole um link",
+        ["1 song"] = "1 música",
+        ["%d songs"] = "%d músicas",
+        ["Up next"] = "A seguir",
+        ["Liked songs"] = "Músicas curtidas",
+        ["My files"] = "Meus arquivos",
+        ["Songs you put in a folder"] = "Músicas que você põe numa pasta",
+        ["New playlist"] = "Nova playlist",
+        ["Rename playlist"] = "Renomear playlist",
+        ["Playlist name"] = "Nome da playlist",
+        ["Songs from"] = "Músicas de",
+        ["Anywhere"] = "Qualquer lugar",
+        ["All"] = "Tudo",
+        ["Link"] = "Link",
+        ["Create playlist"] = "Criar playlist",
+        ["Save name"] = "Salvar nome",
+        ["Add to playlist"] = "Adicionar à playlist",
+        ["Play next"] = "Tocar em seguida",
+        ["Only takes songs from %s"] = "Só aceita músicas de: %s",
+        ["Press again to delete"] = "Aperte de novo para apagar",
+        ["Press the heart on a song and it stays here."] = "Aperte o coração numa música e ela fica aqui.",
+        ["Nothing here yet. Search a song and press the plus to add it."] = "Nada aqui ainda. Pesquise uma música e aperte o mais para adicionar.",
+        ["Nothing comes after this song."] = "Não vem nada depois desta música.",
+        ["Put mp3 or ogg files in %s, in your executor's workspace folder."] = "Coloque arquivos mp3 ou ogg em %s, na pasta workspace do seu executor.",
+        ["This executor can't play downloaded files"] = "Este executor não toca arquivos baixados",
+        ["This executor can't download"] = "Este executor não consegue baixar",
+        ["Searching"] = "Pesquisando",
+        ["Loading"] = "Carregando",
+        ["preview"] = "prévia",
+        ["%s, 30-second preview"] = "%s, prévia de 30 segundos",
+        ["Playing it from %s"] = "Tocando pelo %s",
+        ["Couldn't find %s anywhere that plays in the game."] = "Não achei %s em nenhum lugar que toque no jogo.",
+        ["Nothing found. Try the song's name with the artist's."] = "Nada encontrado. Tente o nome da música com o do artista.",
+        ["No answer from the server"] = "O servidor não respondeu",
+        ["That link doesn't open"] = "Esse link não abre",
+        ["That isn't a song file"] = "Isso não é um arquivo de música",
+        ["Couldn't save the song"] = "Não deu para salvar a música",
+        ["That file is gone"] = "Esse arquivo não está mais lá",
+        ["Roblox songs are off in this script"] = "As músicas do Roblox estão desligadas neste script",
+        ["That song doesn't play"] = "Essa música não toca",
         ["Bring back"] = "Trazer de volta",
         ["Loading your settings"] = "Carregando suas configurações",
         ["Building the interface"] = "Montando a interface",
@@ -64753,6 +67032,46 @@ return {
         ["Tab"] = "Pestaña",
         ["Drag out of the window"] = "Arrástralo fuera de la ventana",
         ["Out on the screen"] = "Suelto en la pantalla",
+        ["Search a song or paste a link"] = "Busca una canción o pega un enlace",
+        ["1 song"] = "1 canción",
+        ["%d songs"] = "%d canciones",
+        ["Up next"] = "A continuación",
+        ["Liked songs"] = "Canciones que te gustan",
+        ["My files"] = "Mis archivos",
+        ["Songs you put in a folder"] = "Canciones que pones en una carpeta",
+        ["New playlist"] = "Nueva playlist",
+        ["Rename playlist"] = "Renombrar playlist",
+        ["Playlist name"] = "Nombre de la playlist",
+        ["Songs from"] = "Canciones de",
+        ["Anywhere"] = "Cualquier lugar",
+        ["All"] = "Todo",
+        ["Link"] = "Enlace",
+        ["Create playlist"] = "Crear playlist",
+        ["Save name"] = "Guardar nombre",
+        ["Add to playlist"] = "Añadir a la playlist",
+        ["Play next"] = "Reproducir a continuación",
+        ["Only takes songs from %s"] = "Solo acepta canciones de: %s",
+        ["Press again to delete"] = "Pulsa otra vez para borrar",
+        ["Press the heart on a song and it stays here."] = "Pulsa el corazón en una canción y se queda aquí.",
+        ["Nothing here yet. Search a song and press the plus to add it."] = "Aún no hay nada. Busca una canción y pulsa el más para añadirla.",
+        ["Nothing comes after this song."] = "No hay nada después de esta canción.",
+        ["Put mp3 or ogg files in %s, in your executor's workspace folder."] = "Pon archivos mp3 u ogg en %s, en la carpeta workspace de tu executor.",
+        ["This executor can't play downloaded files"] = "Este executor no reproduce archivos descargados",
+        ["This executor can't download"] = "Este executor no puede descargar",
+        ["Searching"] = "Buscando",
+        ["Loading"] = "Cargando",
+        ["preview"] = "muestra",
+        ["%s, 30-second preview"] = "%s, muestra de 30 segundos",
+        ["Playing it from %s"] = "Sonando desde %s",
+        ["Couldn't find %s anywhere that plays in the game."] = "No encontré %s en ningún lugar que suene en el juego.",
+        ["Nothing found. Try the song's name with the artist's."] = "No se encontró nada. Prueba el nombre de la canción con el del artista.",
+        ["No answer from the server"] = "El servidor no respondió",
+        ["That link doesn't open"] = "Ese enlace no abre",
+        ["That isn't a song file"] = "Eso no es un archivo de música",
+        ["Couldn't save the song"] = "No se pudo guardar la canción",
+        ["That file is gone"] = "Ese archivo ya no está",
+        ["Roblox songs are off in this script"] = "Las canciones de Roblox están desactivadas en este script",
+        ["That song doesn't play"] = "Esa canción no se reproduce",
         ["Bring back"] = "Traer de vuelta",
         ["Loading your settings"] = "Cargando tu configuración",
         ["Building the interface"] = "Creando la interfaz",
@@ -69912,6 +72231,1651 @@ local function moveable<T>(class: T): T
 end
 
 return moveable
+]=====]
+
+sources["utility/musicLibrary"] = [=====[
+--!nonstrict
+
+-- Copyright (c) 2026 Corridon Capital
+-- This Source Code Form is subject to the terms of the Mozilla Public
+-- License, v. 2.0. If a copy of the MPL was not distributed with this
+-- file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+-- The player's playlists, in one file every hub shares (Rayfield/Music/library.json).
+--
+-- A playlist takes songs from anywhere, or only from one source when it was made for one. "Liked"
+-- is always there, takes anything and cannot be deleted.
+
+local variables = require(script.Parent.variables)
+local filesystem = require(script.Parent.filesystem)
+local persistenceWrite = require(script.Parent.persistenceWrite)
+local sources = require(script.Parent.musicSources)
+
+local library = {}
+library.__index = library
+
+library.likedId = "liked"
+library.maxTracks = 1000
+
+export type Playlist = {
+    id: string,
+    name: string,
+    source: string?, -- nil takes songs from anywhere
+    tracks: { sources.Track },
+}
+
+local function filePath(): string
+    return sources.root("library.json")
+end
+
+local function clean(raw: any): Playlist?
+    if type(raw) ~= "table" or type(raw.id) ~= "string" or type(raw.name) ~= "string" then
+        return nil
+    end
+    local tracks = {}
+    for _, entry in if type(raw.tracks) == "table" then raw.tracks else {} do
+        local track = sources.clean(entry)
+        if track then
+            table.insert(tracks, track)
+        end
+    end
+    return {
+        id = raw.id,
+        name = raw.name,
+        source = if type(raw.source) == "string" and sources.kinds[raw.source] then raw.source else nil,
+        tracks = tracks,
+    }
+end
+
+function library.new()
+    local self = setmetatable({
+        playlists = {} :: { Playlist },
+        volume = 0.5,
+        shuffle = false,
+        repeatMode = "off",
+        sideways = nil :: boolean?, -- the panel lying down or standing, as the player chose; nil fits the screen
+        problem = nil :: string?,
+    }, library)
+    self:load()
+    return self
+end
+
+local function readAt(file: string): any
+    local ok, decoded = pcall(function()
+        return if filesystem.isfile(file) then variables.httpService:JSONDecode(filesystem.readfile(file)) else nil
+    end)
+    return if ok and type(decoded) == "table" then decoded else nil
+end
+
+-- From disk again: another hub may have saved since.
+function library:load()
+    local saved = readAt(filePath()) or readAt(persistenceWrite.tempPathFor(filePath()))
+    if not saved then
+        if #self.playlists > 0 then
+            return -- nothing could be saved here, so what is in memory is all there is
+        end
+        saved = {}
+    end
+    local playlists = {}
+    for _, raw in if type(saved.playlists) == "table" then saved.playlists else {} do
+        local playlist = clean(raw)
+        if playlist then
+            table.insert(playlists, playlist)
+        end
+    end
+    local first = playlists[1]
+    if not first or first.id ~= library.likedId then
+        table.insert(playlists, 1, { id = library.likedId, name = "Liked songs", tracks = {} })
+    end
+    self.playlists = playlists
+    self.volume = math.clamp(tonumber(saved.volume) or 0.5, 0, 1)
+    self.shuffle = saved.shuffle == true
+    self.sideways = if type(saved.sideways) == "boolean" then saved.sideways else nil
+    self.repeatMode = if saved.repeatMode == "all" or saved.repeatMode == "one" then saved.repeatMode else "off"
+end
+
+function library:save(): boolean
+    local ok = pcall(function()
+        persistenceWrite.write(
+            sources.root(),
+            filePath(),
+            variables.httpService:JSONEncode({
+                version = 1,
+                playlists = self.playlists,
+                volume = self.volume,
+                shuffle = self.shuffle,
+                repeatMode = self.repeatMode,
+                sideways = self.sideways,
+            })
+        )
+    end)
+    self.problem = if ok then nil else "Couldn't save your playlists"
+    return ok
+end
+
+function library:get(id: string): Playlist?
+    for _, playlist in self.playlists do
+        if playlist.id == id then
+            return playlist
+        end
+    end
+    return nil
+end
+
+function library:create(name: string, source: string?): Playlist
+    name = string.sub(string.gsub(string.gsub(name, "^%s+", ""), "%s+$", ""), 1, 60)
+    local playlist: Playlist = {
+        id = string.gsub(variables.httpService:GenerateGUID(false), "%-", ""),
+        name = if name ~= "" then name else "Playlist " .. #self.playlists,
+        source = if source and sources.kinds[source] then source else nil,
+        tracks = {},
+    }
+    table.insert(self.playlists, playlist)
+    self:save()
+    return playlist
+end
+
+function library:rename(id: string, name: string)
+    local playlist = self:get(id)
+    name = string.sub(string.gsub(string.gsub(name, "^%s+", ""), "%s+$", ""), 1, 60)
+    if playlist and id ~= library.likedId and name ~= "" then
+        playlist.name = name
+        self:save()
+    end
+end
+
+function library:delete(id: string)
+    for index, playlist in self.playlists do
+        if playlist.id == id and id ~= library.likedId then
+            table.remove(self.playlists, index)
+            self:save()
+            return
+        end
+    end
+end
+
+function library:accepts(playlist: Playlist, track: sources.Track): boolean
+    return playlist.source == nil or playlist.source == track.source
+end
+
+function library:find(playlist: Playlist, track: sources.Track): number?
+    local key = sources.key(track)
+    for index, other in playlist.tracks do
+        if sources.key(other) == key then
+            return index
+        end
+    end
+    return nil
+end
+
+-- How many of them went in: the ones already there, and the ones from another source, stay out.
+function library:add(id: string, tracks: { sources.Track }): number
+    local playlist = self:get(id)
+    if not playlist then
+        return 0
+    end
+    local seen, added = {}, 0
+    for _, track in playlist.tracks do
+        seen[sources.key(track)] = true
+    end
+    for _, track in tracks do
+        local key = sources.key(track)
+        if not seen[key] and self:accepts(playlist, track) and #playlist.tracks < library.maxTracks then
+            seen[key] = true
+            added += 1
+            table.insert(playlist.tracks, table.clone(track))
+        end
+    end
+    if added > 0 then
+        self:save()
+    end
+    return added
+end
+
+function library:remove(id: string, track: sources.Track)
+    local playlist = self:get(id)
+    local index = playlist and self:find(playlist, track)
+    if playlist and index then
+        table.remove(playlist.tracks, index)
+        self:save()
+    end
+end
+
+function library:liked(track: sources.Track): boolean
+    return self:find(self:get(library.likedId) :: Playlist, track) ~= nil
+end
+
+function library:setLiked(track: sources.Track, liked: boolean)
+    if liked then
+        self:add(library.likedId, { track })
+    else
+        self:remove(library.likedId, track)
+    end
+end
+
+return library
+]=====]
+
+sources["utility/musicPlayer"] = [=====[
+--!nonstrict
+
+-- Copyright (c) 2026 Corridon Capital
+-- This Source Code Form is subject to the terms of the Mozilla Public
+-- License, v. 2.0. If a copy of the MPL was not distributed with this
+-- file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+-- Plays a queue of tracks, whatever each one comes from. Only this player hears it.
+--
+-- A track that does not play where it is from is looked for elsewhere (the same recording, not a
+-- remix of it) before it is given up on.
+
+local sources = require(script.Parent.musicSources)
+local library = require(script.Parent.musicLibrary)
+
+local player = {}
+player.__index = player
+
+type Track = sources.Track
+
+local loadTime = 12 -- how long a Sound may take to load
+-- how long a preview is held back for the whole song; the search goes on behind it, for the next time
+local wholePatience = 4
+local skipDelay = 1.6
+
+function player.new(container: Instance): any
+    local self = setmetatable({
+        library = library.new(),
+        container = container,
+        queue = {} :: { Track },
+        order = {} :: { number }, -- the queue's places, in the order they are played
+        at = 0,
+        current = nil :: Track?,
+        state = "idle", -- "loading", "playing", "paused"
+        note = nil :: string?, -- a sentence for the player: what went wrong
+        standIn = nil :: string?, -- the source it was found in, when its own did not play it
+        playing = nil :: Track?, -- what really sounds: current, or what stands in for it
+        _token = 0,
+        _failed = 0,
+        _listeners = {} :: { () -> () },
+        _peak = 200,
+    }, player) :: any
+
+    return self
+end
+
+function player:onChanged(callback: () -> ())
+    table.insert(self._listeners, callback)
+end
+
+function player:_changed()
+    for _, callback in self._listeners do
+        task.spawn(callback)
+    end
+end
+
+-- The queue -----------------------------------------------------------------------------------------
+
+function player:_shuffleOrder(first: number?)
+    local order = {}
+    for index = 1, #self.queue do
+        order[index] = index
+    end
+    if self.library.shuffle then
+        for index = #order, 2, -1 do
+            local other = math.random(index)
+            order[index], order[other] = order[other], order[index]
+        end
+        if first then
+            local place = table.find(order, first)
+            if place then
+                order[1], order[place] = order[place], order[1]
+            end
+        end
+    end
+    self.order = order
+    self.at = if first then table.find(order, first) or 1 else 1
+end
+
+-- Plays `tracks` from `index` on. With no index and shuffle on, from anywhere.
+function player:play(tracks: { Track }, index: number?)
+    if #tracks == 0 then
+        return
+    end
+    self.queue = table.clone(tracks)
+    self._failed = 0
+    if not index and self.library.shuffle then
+        index = math.random(#tracks)
+    end
+    self:_shuffleOrder(math.clamp(index or 1, 1, #tracks))
+    self:_start(self.queue[self.order[self.at]])
+end
+
+-- Right after the song that is on.
+function player:playNext(track: Track)
+    if #self.queue == 0 then
+        self:play({ track })
+        return
+    end
+    table.insert(self.queue, track)
+    table.insert(self.order, self.at + 1, #self.queue)
+    self:_changed()
+end
+
+-- What comes after, in the order it will come.
+function player:upNext(): { Track }
+    local list = {}
+    for place = self.at + 1, #self.order do
+        table.insert(list, self.queue[self.order[place]])
+    end
+    return list
+end
+
+function player:next(byItself: boolean?)
+    if #self.queue == 0 then
+        return
+    end
+    if byItself and self.library.repeatMode == "one" and self.current then
+        self:_start(self.current)
+        return
+    end
+    if self.at >= #self.order then
+        if byItself and self.library.repeatMode ~= "all" then
+            self:_silence()
+            self.state = "paused"
+            self._over = true
+            self:_changed()
+            return
+        end
+        self:_shuffleOrder()
+    else
+        self.at += 1
+    end
+    if not byItself then
+        self._failed = 0
+    end
+    self:_start(self.queue[self.order[self.at]])
+end
+
+function player:previous()
+    if #self.queue == 0 then
+        return
+    end
+    -- a few seconds in, "back" means this song again
+    local position = self:time()
+    if position > 4 or self.at <= 1 then
+        self:seek(0)
+        return
+    end
+    self.at -= 1
+    self._failed = 0
+    self:_start(self.queue[self.order[self.at]])
+end
+
+function player:setShuffle(on: boolean)
+    self.library.shuffle = on
+    local here = self.order[self.at]
+    self:_shuffleOrder(here)
+    self.library:save()
+    self:_changed()
+end
+
+function player:setRepeat(mode: string)
+    self.library.repeatMode = mode
+    self.library:save()
+    self:_changed()
+end
+
+-- Playing -------------------------------------------------------------------------------------------
+
+-- The ear is not linear: half way along the slider should sound like half.
+local function loudness(volume: number): number
+    return volume ^ 1.7
+end
+
+function player:_silence()
+    self._token += 1
+    self._over = false
+    if self.sound then
+        self.sound:Destroy()
+        self.sound = nil
+    end
+end
+
+function player:_start(track: Track)
+    self:_silence()
+    local token = self._token
+    self.current, self.playing = track, track
+    self.state, self.note, self.standIn = "loading", nil, nil
+    self:_changed()
+    task.spawn(function()
+        -- where only its first seconds are to be had, the whole song elsewhere comes first
+        if sources.kinds[track.source].preview then
+            local whole = sources.substitute(track, true, wholePatience)
+            if token ~= self._token then
+                return
+            end
+            if whole then
+                self.playing = whole
+                self.standIn = sources.kinds[whole.source].name
+                if not self:_try(whole, token) or token ~= self._token then
+                    return
+                end
+                self.playing, self.standIn = track, nil
+            end
+        end
+        local problem = self:_try(track, token)
+        if not problem or token ~= self._token then
+            return
+        end
+        local other = sources.substitute(track)
+        if token ~= self._token then
+            return
+        end
+        if other then
+            self.playing = other
+            local second = self:_try(other, token)
+            if token ~= self._token then
+                return
+            end
+            if not second then
+                self.standIn = sources.kinds[other.source].name
+                self:_changed()
+                return
+            end
+        end
+        self:_giveUp(problem, token)
+    end)
+end
+
+-- Nothing played it. Waits for the page when that is all it needs; otherwise on to the next song.
+function player:_giveUp(problem: string, token: number)
+    self.playing = self.current
+    self.note = problem
+    self.state = "paused"
+    self._over = true
+    self._failed += 1
+    self:_changed()
+    if #self.queue > 1 and self._failed < math.min(#self.queue, 5) then
+        task.delay(skipDelay, function()
+            if token == self._token then
+                self:next(true)
+            end
+        end)
+    end
+end
+
+-- Starts one track, or says why not. Yields until it sounds.
+function player:_try(track: Track, token: number): string?
+    local uri, problem = sources.sound(track)
+    if token ~= self._token then
+        return nil
+    elseif not uri then
+        return problem or "That song doesn't play"
+    end
+    local sound = Instance.new("Sound")
+    sound.Name = "Music"
+    sound.SoundId = uri
+    sound.Volume = loudness(self.library.volume)
+    sound.Parent = self.container
+    self.sound = sound
+    local started = os.clock()
+    while not sound.IsLoaded and token == self._token and os.clock() - started < loadTime do
+        task.wait(0.05)
+    end
+    if token ~= self._token then
+        return nil
+    end
+    if not sound.IsLoaded or sound.TimeLength <= 0 then
+        sound:Destroy()
+        self.sound = nil
+        return "That song doesn't play"
+    end
+    sound.Ended:Connect(function()
+        if token == self._token then
+            self:next(true)
+        end
+    end)
+    sound:Play()
+    self.state = "playing"
+    self._failed = 0
+    self:_changed()
+    self:_fetchNext(token)
+    return nil
+end
+
+-- The next song's file while this one plays, so there is no wait between them.
+function player:_fetchNext(token: number)
+    task.delay(6, function()
+        local place = self.order[self.at + 1]
+        local track = place and self.queue[place]
+        if token == self._token and track then
+            local whole = if sources.kinds[track.source].preview then sources.substitute(track, true) else nil
+            sources.sound(whole or track)
+        end
+    end)
+end
+
+function player:toggle()
+    if self.state == "playing" then
+        self.state = "paused"
+        if self.sound then
+            self.sound:Pause()
+        end
+    elseif self.state == "paused" and self.current then
+        if self._over then
+            self:_start(self.current)
+            return
+        end
+        self.state = "playing"
+        if self.sound then
+            self.sound:Resume()
+        end
+    end
+    self:_changed()
+end
+
+-- Where the song is, and how long it is, in seconds.
+function player:time(): (number, number)
+    if self.sound and self.sound.IsLoaded then
+        return self.sound.TimePosition, self.sound.TimeLength
+    end
+    return 0, if self.playing then self.playing.duration or 0 else 0
+end
+
+function player:seek(seconds: number)
+    if not self.current then
+        return
+    end
+    if self._over then
+        self:_start(self.current)
+        return
+    end
+    local _, length = self:time()
+    seconds = math.clamp(seconds, 0, math.max(length - 0.5, 0))
+    if self.sound then
+        self.sound.TimePosition = seconds
+    end
+    self:_changed()
+end
+
+function player:setVolume(volume: number, still: boolean?)
+    volume = math.clamp(volume, 0, 1)
+    self.library.volume = volume
+    if self.sound then
+        self.sound.Volume = loudness(volume)
+    end
+    if still ~= true then
+        self.library:save()
+    end
+end
+
+-- How loud the song is this instant, 0 to 1 against its own loudest, or nil when nothing plays.
+function player:level(): number?
+    if self.state ~= "playing" or not self.sound then
+        return nil
+    end
+    local loud = self.sound.PlaybackLoudness
+    -- the loudest so far, forgotten slowly: a quiet passage after a loud one still moves
+    self._peak = math.max(loud, self._peak * 0.9985, 20)
+    return math.clamp(loud / self._peak, 0, 1)
+end
+
+function player:stop()
+    self:_silence()
+    self.queue, self.order, self.at = {}, {}, 0
+    self.current, self.playing, self.state, self.note = nil, nil, "idle", nil
+    self:_changed()
+end
+
+function player:destroy()
+    self:_silence()
+    self._listeners = {}
+end
+
+return player
+]=====]
+
+sources["utility/musicSources"] = [=====[
+--!strict
+
+-- Copyright (c) 2026 Corridon Capital
+-- This Source Code Form is subject to the terms of the Mozilla Public
+-- License, v. 2.0. If a copy of the MPL was not distributed with this
+-- file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+-- Where the music player finds songs (see musicPlayer.luau for what plays them). Everything here ends
+-- in a Sound in this client, so the bars can follow it and nobody else hears it:
+--
+--   audius   whole songs, uploaded by artists and listeners
+--   archive  whole songs from the Internet Archive's audio library
+--   hearthis whole songs, uploaded by artists and DJs
+--   jamendo  whole songs by independent artists, found through Openverse
+--   roblox   the catalogue every game can use
+--   deezer   the originals, but only the 30 seconds Deezer gives out as a preview
+--   files    what the player put in Rayfield/Music/Files
+--   link     a link that goes straight to a sound file
+--
+-- YouTube, SoundCloud and Spotify give their sound to nobody else, so a link to one of them is read
+-- for the song's name, and the song is looked for in the places above.
+--
+-- A track is a plain table, saved as it is: { source, id, title, artist, duration?, cover?, url? }.
+-- `source` and `id` name it; the rest is what to show. `length` is how long the whole song is, on a
+-- track that only plays the start of it.
+
+local variables = require(script.Parent.variables)
+local filesystem = require(script.Parent.filesystem)
+local network = require(script.Parent.network)
+local path = require(script.Parent.path)
+
+local sources = {}
+
+export type Track = {
+    source: string,
+    id: string,
+    title: string,
+    artist: string,
+    duration: number?,
+    length: number?,
+    cover: string?,
+    url: string?,
+}
+-- What a pasted link points at. `named` ones only say which song is meant.
+export type Link = { source: string, id: string, url: string, named: boolean? }
+
+-- In the order they are shown.
+sources.order = { "audius", "roblox", "archive", "hearthis", "jamendo", "deezer", "files", "link" }
+sources.kinds = {
+    audius = { name = "Audius", icon = "lucide:audio-lines", search = true },
+    roblox = { name = "Roblox", icon = "lucide:gamepad-2", search = true },
+    archive = { name = "Archive", icon = "lucide:library", search = true },
+    hearthis = { name = "hearthis", icon = "lucide:headphones", search = true },
+    jamendo = { name = "Jamendo", icon = "lucide:mic-vocal", search = true },
+    deezer = { name = "Deezer", icon = "lucide:disc-3", search = true, preview = true },
+    files = { name = "My files", icon = "lucide:folder", search = true },
+    link = { name = "Link", icon = "lucide:link", search = false },
+} :: { [string]: { name: string, icon: string, search: boolean, preview: boolean? } }
+-- What stands in for a song that does not play where it is from, best first.
+-- Jamendo is not among them: it has no famous songs, and only so many questions a day.
+local standIns = { "files", "audius", "archive", "roblox", "hearthis", "deezer" }
+
+local audiusApi = "https://api.audius.co/v1/"
+local audiusName = "app_name=Rayfield"
+local deezerApi = "https://api.deezer.com/"
+local archiveApi = "https://archive.org/"
+local hearthisApi = "https://api-v2.hearthis.at/"
+local openverseApi = "https://api.openverse.org/v1/audio/"
+local archiveItems = 8 -- how many of the library's items are opened to see what is in them
+local searchLimit = 25
+local longest = 900 -- seconds: past this it is a DJ set or a show, and too big to keep
+local shortest = 15 -- seconds: under this it is a sound effect or a test upload, not a song
+local previewLength = 30
+local maxSongBytes = 40 * 1024 * 1024
+local maxCoverBytes = 2 * 1024 * 1024
+
+local function encode(text: string): string
+    return variables.httpService:UrlEncode(text)
+end
+
+local function root(folder: string?): string
+    local base = variables.fileSystemManager:getPath("Music")
+    return if folder then path.join(base, folder) else base
+end
+sources.root = root
+
+-- A body, or nil and what to tell the player.
+local function get(url: string): (string?, string?)
+    local fetch = network.getFetchFn()
+    if not fetch then
+        return nil, "This executor can't download"
+    end
+    local ok, answer = pcall(fetch, { Url = url, Method = "GET" })
+    if not ok or type(answer) ~= "table" then
+        return nil, "No answer from the server"
+    end
+    local status = tonumber(answer.StatusCode) or 0
+    if status < 200 or status >= 300 or type(answer.Body) ~= "string" then
+        return nil, "No answer from the server"
+    end
+    return answer.Body, nil
+end
+
+local function getJson(url: string): (any, string?)
+    local body, problem = get(url)
+    if not body then
+        return nil, problem
+    end
+    local ok, decoded = pcall(function()
+        return variables.httpService:JSONDecode(body)
+    end)
+    if not ok or type(decoded) ~= "table" then
+        return nil, "No answer from the server"
+    end
+    return decoded, nil
+end
+
+-- Names ---------------------------------------------------------------------------------------------
+
+local function trim(text: string): string
+    return (string.gsub(string.gsub(text, "^%s+", ""), "%s+$", ""))
+end
+
+-- What a video or an upload adds to a song's name.
+local function isPackaging(text: string): boolean
+    text = string.lower(text)
+    for _, word in
+        { "official", "lyric", "video", "audio", "visualizer", "visualiser", "remaster", "4k", "hd", "clipe" }
+    do
+        if string.find(text, word, 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+-- "The Weeknd - Blinding Lights (Official Audio)" by TheWeekndVEVO, as a song and its artist.
+function sources.tidy(title: string, author: string?): (string, string)
+    local function drop(piece: string): string
+        return if isPackaging(piece) then "" else piece
+    end
+    title = string.gsub(string.gsub(title, "%b()", drop), "%b[]", drop)
+    title = trim((string.gsub(title, "%s+", " ")))
+    local artist = trim((string.gsub(string.gsub(author or "", "%s*%- Topic$", ""), "VEVO$", "")))
+    local before, after = string.match(title, "^(.-)%s+[%-–—]%s+(.+)$")
+    if before and after and before ~= "" then
+        return trim(after), trim(before)
+    end
+    return title, artist
+end
+
+local readWords: { [string]: { string } } = {}
+local readCount = 0
+local function words(text: string): { string }
+    -- the same few hundred names are read over and over while results come in
+    local read = readWords[text]
+    if read then
+        return read
+    end
+    local from = text
+    local ok, plain = pcall(function()
+        -- the accents on their own, so they can go
+        return (string.gsub((utf8 :: any).nfdnormalize(text), "[\204\205][\128-\191]", ""))
+    end)
+    text = string.lower(if ok and type(plain) == "string" then plain else text)
+    local list = {}
+    -- letters of any script are kept: only what ASCII calls punctuation parts them
+    for word in string.gmatch(string.gsub(text, "['’]", ""), "[%w\128-\255]+") do
+        if word ~= "feat" and word ~= "ft" and word ~= "the" then
+            table.insert(list, word)
+        end
+    end
+    if readCount >= 3000 then
+        table.clear(readWords)
+        readCount = 0
+    end
+    readWords[from] = list
+    readCount += 1
+    return list
+end
+sources.words = words
+
+local function share(wanted: { string }, had: { string }): number
+    if #wanted == 0 then
+        return 0
+    end
+    local seen, hits = {}, 0
+    for _, word in had do
+        seen[word] = true
+    end
+    for _, word in wanted do
+        if seen[word] then
+            hits += 1
+        end
+    end
+    return hits / #wanted
+end
+
+local versionWords = {
+    remix = true,
+    remixes = true,
+    edit = true,
+    cover = true,
+    sped = true,
+    speed = true,
+    slowed = true,
+    reverb = true,
+    nightcore = true,
+    karaoke = true,
+    instrumental = true,
+    live = true,
+    acoustic = true,
+    mashup = true,
+    bootleg = true,
+    remake = true,
+    rework = true,
+    parody = true,
+    lullaby = true,
+    piano = true,
+    orchestral = true,
+    lofi = true,
+    flip = true,
+    type = true,
+    tribute = true,
+    ["8d"] = true,
+}
+
+local function versions(list: { string }): { [string]: boolean }
+    local found = {}
+    for _, word in list do
+        if versionWords[word] then
+            found[word] = true
+        end
+    end
+    return found
+end
+
+-- Is this the same recording, as far as names and length can tell? Strict on purpose: a remix handed
+-- over in place of the song is worse than being told the song could not be played.
+function sources.same(wanted: Track, other: Track): boolean
+    local wantedTitle, otherTitle = words(wanted.title), words(other.title)
+    local otherAll = words(other.title .. " " .. other.artist)
+    if share(wantedTitle, otherTitle) < 1 or share(words(wanted.artist), otherAll) < 0.5 then
+        return false
+    end
+    local asked = versions(wantedTitle)
+    for word in versions(otherTitle) do
+        if not asked[word] then
+            return false
+        end
+    end
+    -- `wanted` may be from a link to a service that is not one of the kinds
+    local function whole(track: Track): number?
+        local kind = sources.kinds[track.source]
+        return if kind and kind.preview then track.length else track.duration
+    end
+    local a, b = whole(wanted), whole(other)
+    if a and b and math.abs(a - b) > 12 then
+        return false
+    end
+    -- "Lights" is not "Blinding Lights": what the other one adds has to be the artist or little else
+    return share(otherTitle, words(wanted.title .. " " .. wanted.artist)) >= 0.6
+end
+
+-- How well a result answers what was typed, 0 to 1.
+function sources.relevance(query: string, track: Track): number
+    local asked, title, artist = words(query), words(track.title), words(track.artist)
+    local all = words(track.title .. " " .. track.artist)
+    local answered = share(asked, all)
+    local exact = if answered == 1 and share(all, asked) == 1
+        then 0.45 -- the song and who it is by, and nothing else
+        elseif share(asked, title) == 1 and share(title, asked) == 1 then 0.35
+        elseif share(asked, artist) == 1 and share(artist, asked) == 1 then 0.4 -- only the artist was asked for
+        else 0
+    return answered * 0.6 + share(asked, title) * 0.2 + exact
+end
+
+function sources.key(track: Track): string
+    return track.source .. ":" .. track.id
+end
+
+-- A track as it reads back from disk or from the page, or nil when it is not one.
+function sources.clean(raw: any): Track?
+    if type(raw) ~= "table" or type(raw.id) ~= "string" or raw.id == "" or not sources.kinds[raw.source] then
+        return nil
+    end
+    local function text(value: any): string?
+        return if type(value) == "string" and value ~= "" then string.sub(value, 1, 300) else nil
+    end
+    local function seconds(value: any): number?
+        local number = tonumber(value)
+        return if number and number > 0 and number < 86400 then number else nil
+    end
+    return {
+        source = raw.source,
+        id = string.sub(raw.id, 1, 500),
+        title = text(raw.title) or raw.id,
+        artist = text(raw.artist) or "",
+        duration = seconds(raw.duration),
+        length = seconds(raw.length),
+        cover = text(raw.cover),
+        url = text(raw.url),
+    }
+end
+
+-- Links ---------------------------------------------------------------------------------------------
+
+-- The services whose links are only read for a name, and where each one answers for it.
+local namers = {
+    youtube = "https://www.youtube.com/oembed?format=json&url=",
+    soundcloud = "https://soundcloud.com/oembed?format=json&url=",
+    spotify = "https://open.spotify.com/oembed?url=",
+}
+
+local function named(source: string, id: string, url: string): Link
+    return { source = source, id = id, url = url, named = true }
+end
+
+-- What a pasted text points at, or nil when it is only words.
+function sources.parse(text: string): Link?
+    text = trim(text)
+    local host, rest = string.match(text, "^https?://([^/%s]+)(%S*)$")
+    if not host then
+        local kind, id = string.match(text, "^spotify:(%a+):(%w+)$")
+        if kind and id then
+            text = "https://open.spotify.com/" .. kind .. "/" .. id
+        elseif string.match(text, "^rbxassetid://%d+$") or string.match(text, "^%d%d%d%d%d%d%d+$") then
+            local number = string.match(text, "%d+") :: string
+            return { source = "roblox", id = number, url = "rbxassetid://" .. number }
+        elseif string.match(text, "^[%w%-%.]+%.%a+/%S+$") then
+            -- a link copied without its https://
+            text = "https://" .. text
+        else
+            return nil
+        end
+        host, rest = string.match(text, "^https?://([^/%s]+)(%S*)$")
+    end
+    if not host or not rest then
+        return nil
+    end
+    host = string.gsub(string.gsub(string.lower(host), "^www%.", ""), "^m%.", "")
+    local route = string.match(rest, "^([^?#]*)") or ""
+    local query = "&" .. (string.match(rest, "%?([^#]*)") or "")
+
+    if host == "youtu.be" or host == "youtube.com" or host == "music.youtube.com" then
+        local id = string.match(query, "&v=([%w_%-]+)")
+            or string.match(route, if host == "youtu.be" then "^/([%w_%-]+)" else "^/%a+/([%w_%-]+)")
+        return if id and #id == 11 then named("youtube", id, "https://www.youtube.com/watch?v=" .. id) else nil
+    elseif host == "soundcloud.com" or host == "on.soundcloud.com" then
+        local place = string.match(route, "^/([%w_%-/]+)")
+        return if place then named("soundcloud", place, `https://{host}/{place}`) else nil
+    elseif host == "open.spotify.com" then
+        local id = string.match(route, "/track/(%w+)/?$")
+        return if id then named("spotify", id, "https://open.spotify.com/track/" .. id) else nil
+    elseif host == "deezer.com" then
+        local id = string.match(route, "/track/(%d+)")
+        return if id then { source = "deezer", id = id, url = "https://www.deezer.com/track/" .. id } else nil
+    elseif host == "audius.co" then
+        return if string.match(route, "^/[^/]+/[^/]+") then { source = "audius", id = route, url = text } else nil
+    elseif host == "create.roblox.com" or host == "roblox.com" then
+        local number = string.match(route, "/(%d+)")
+        return if number then { source = "roblox", id = number, url = "rbxassetid://" .. number } else nil
+    end
+    local ending = string.lower(string.match(route, "%.(%w+)$") or "")
+    if ending == "mp3" or ending == "ogg" or ending == "wav" or ending == "flac" then
+        return { source = "link", id = text, url = text }
+    end
+    return nil
+end
+
+local function audiusTrack(raw: any): Track?
+    if type(raw) ~= "table" or type(raw.id) ~= "string" or raw.is_streamable == false then
+        return nil
+    end
+    if type(raw.access) == "table" and raw.access.stream == false then
+        return nil
+    end
+    return sources.clean({
+        source = "audius",
+        id = raw.id,
+        title = raw.title,
+        artist = if type(raw.user) == "table" then raw.user.name else nil,
+        duration = raw.duration,
+        cover = if type(raw.artwork) == "table" then raw.artwork["150x150"] else nil,
+        url = if type(raw.permalink) == "string" then "https://audius.co" .. raw.permalink else nil,
+    })
+end
+
+local function robloxTrack(raw: any): Track?
+    return if type(raw) == "table" and raw.Id
+        then sources.clean({
+            source = "roblox",
+            id = tostring(raw.Id),
+            title = raw.Title,
+            artist = raw.Artist,
+            duration = raw.Duration,
+        })
+        else nil
+end
+
+local function deezerTrack(raw: any): Track?
+    -- one with no preview has nothing to play
+    if type(raw) ~= "table" or not raw.id or type(raw.preview) ~= "string" or raw.preview == "" then
+        return nil
+    end
+    return sources.clean({
+        source = "deezer",
+        id = string.format("%d", raw.id),
+        title = raw.title,
+        artist = if type(raw.artist) == "table" then raw.artist.name else nil,
+        duration = previewLength,
+        length = raw.duration,
+        cover = if type(raw.album) == "table" then raw.album.cover_medium else nil,
+        url = if type(raw.link) == "string" then raw.link else nil,
+    })
+end
+
+local entities: { [string]: string } = {
+    ["#x27"] = "'",
+    ["#39"] = "'",
+    quot = '"',
+    lt = "<",
+    gt = ">",
+    amp = "&",
+}
+
+local function plainText(text: string): string
+    return (string.gsub(text, "&(#?%w+);", entities))
+end
+
+-- The song a `named` link is about, as a name and an artist. Yields.
+function sources.name(link: Link): (string?, string?)
+    if link.source == "spotify" then
+        -- its short answer leaves the artist out; the song's page has both
+        local body = get(link.url) or ""
+        local title, artist = string.match(body, "<title>(.-) %- song[ %a]- by (.-) | Spotify")
+        if title and artist then
+            return plainText(title), plainText(artist)
+        end
+    end
+    local answer = getJson(namers[link.source] .. encode(link.url))
+    if type(answer) ~= "table" or type(answer.title) ~= "string" then
+        return nil, nil
+    end
+    local title: string = answer.title
+    local author = if type(answer.author_name) == "string" then answer.author_name else ""
+    if link.source == "soundcloud" then
+        local ending = " by " .. author
+        if string.sub(title, -#ending) == ending then
+            title = string.sub(title, 1, -#ending - 1)
+        end
+    end
+    return sources.tidy(title, author)
+end
+
+-- The song a link plays, with its name. Yields.
+function sources.describe(link: Link): (Track?, string?)
+    if link.source == "deezer" then
+        local track = deezerTrack((getJson(deezerApi .. "track/" .. link.id)))
+        return track, if track then nil else "That link doesn't open"
+    elseif link.source == "audius" then
+        local answer, problem = getJson(audiusApi .. "resolve?url=" .. encode(link.url) .. "&" .. audiusName)
+        local track = if answer then audiusTrack(answer.data) else nil
+        return track, if track then nil else problem or "That link doesn't open"
+    elseif link.source == "roblox" then
+        local ok, info = pcall(function()
+            return game:GetService("MarketplaceService"):GetProductInfo(tonumber(link.id) :: number)
+        end)
+        if not ok or type(info) ~= "table" or info.AssetTypeId ~= 3 then
+            return nil, "That link doesn't open"
+        end
+        return sources.clean({
+            source = "roblox",
+            id = link.id,
+            title = info.Name,
+            artist = if type(info.Creator) == "table" then info.Creator.Name else nil,
+        }),
+            nil
+    end
+    local file = path.basename(string.match(link.url, "^([^?#]*)") or link.url)
+    local name = string.gsub(string.gsub(file, "%.%w+$", ""), "%%20", " ")
+    local title, artist = sources.tidy(name, nil)
+    return sources.clean({ source = "link", id = link.id, title = title, artist = artist, url = link.url }), nil
+end
+
+-- Search --------------------------------------------------------------------------------------------
+
+local songEndings = { mp3 = true, ogg = true, wav = true, flac = true }
+
+function sources.files(): { Track }
+    local list = {}
+    if not filesystem.usable() then
+        return list
+    end
+    local folder = root("Files")
+    pcall(filesystem.ensureDir, folder)
+    local ok, entries: any = pcall(filesystem.listfiles, folder)
+    for _, entry in (if ok and type(entries) == "table" then entries else {}) :: { string } do
+        local file = path.basename(entry)
+        local name, ending = string.match(file, "^(.+)%.(%w+)$")
+        if name and ending and songEndings[string.lower(ending)] then
+            local title, artist = sources.tidy(name, nil)
+            table.insert(list, { source = "files", id = file, title = title, artist = artist } :: Track)
+        end
+    end
+    table.sort(list, function(a, b)
+        return string.lower(a.title) < string.lower(b.title)
+    end)
+    return list
+end
+
+local robloxPages = 2
+local searchers: { [string]: (query: string) -> ({ Track }?, string?) } = {}
+
+function searchers.audius(query: string)
+    local answer, problem = getJson(`{audiusApi}tracks/search?query={encode(query)}&limit={searchLimit}&{audiusName}`)
+    if not answer or type(answer.data) ~= "table" then
+        return nil, problem
+    end
+    local list = {}
+    for _, raw in answer.data do
+        local track = audiusTrack(raw)
+        if track then
+            table.insert(list, track)
+        end
+    end
+    return list, nil
+end
+
+function searchers.roblox(query: string)
+    -- the ids would show in the game's own asset requests, which is what secure mode is there to stop
+    if variables.secureMode then
+        return {}, nil
+    end
+    local ok, list = pcall(function()
+        local params = Instance.new("AudioSearchParams" :: any) :: any
+        params.SearchKeyword = query
+        local pages = (game:GetService("AssetService") :: any):SearchAudioAsync(params)
+        local found = {}
+        for page = 1, robloxPages do
+            for _, raw in pages:GetCurrentPage() do
+                local track = robloxTrack(raw)
+                if track then
+                    table.insert(found, track)
+                end
+            end
+            -- the first ones are worth having even if the next do not come
+            if page == robloxPages or pages.IsFinished or not pcall(pages.AdvanceToNextPageAsync, pages) then
+                break
+            end
+        end
+        return found
+    end)
+    if not ok then
+        return nil, "No answer from the server"
+    end
+    return list, nil
+end
+
+-- 201.3, or 3:21, as a file's details have it
+local function readLength(text: any): number?
+    local seconds = tonumber(text)
+    if seconds or type(text) ~= "string" then
+        return seconds
+    end
+    local total = 0
+    for part in string.gmatch(text, "[^:]+") do
+        total = total * 60 + (tonumber(part) or 0)
+    end
+    return total
+end
+
+-- The library is made of items - one song, or an album, or a box of a hundred files - and a search only
+-- finds items. The best few are opened, and the songs in them that answer the words are taken. Boxes of
+-- thousands of files are passed over: reading the list of one holds the game up.
+function searchers.archive(query: string)
+    local asked = words(query)
+    if #asked == 0 then
+        return {}, nil
+    end
+    local found, problem = getJson(
+        archiveApi
+            .. "advancedsearch.php?output=json&fl%5B%5D=identifier,creator&sort%5B%5D=downloads+desc&rows="
+            .. archiveItems
+            .. "&q="
+            .. encode("(" .. table.concat(asked, " AND ") .. ") AND mediatype:audio AND files_count:[1 TO 600]")
+    )
+    local items = found and type(found.response) == "table" and found.response.docs
+    if type(items) ~= "table" then
+        return nil, problem
+    end
+    local list, left = {}, #items
+    for _, item in items do
+        task.spawn(function()
+            pcall(function()
+                local details = getJson(`{archiveApi}metadata/{encode(item.identifier)}/files`)
+                local by = if type(item.creator) == "table" then item.creator[1] else item.creator
+                for _, file in details.result do
+                    if not string.find(string.lower(file.name), "%.mp3$") or file.private == "true" then
+                        continue
+                    end
+                    local name = file.title
+                    if not name then
+                        name = string.gsub(string.gsub(path.basename(file.name), "%.%w+$", ""), "_", " ")
+                    end
+                    -- the track's number, but not the 7 of "7 rings"
+                    name = string.gsub(string.gsub(name, "^%d%d?%s*[%.%-]%s*", ""), "^0%d%s+", "")
+                    local title, artist = sources.tidy(name, file.artist or file.creator or by)
+                    local track = sources.clean({
+                        source = "archive",
+                        id = item.identifier .. "/" .. file.name,
+                        title = title,
+                        artist = artist,
+                        duration = readLength(file.length),
+                        cover = archiveApi .. "services/img/" .. item.identifier,
+                        url = archiveApi .. "details/" .. item.identifier,
+                    })
+                    if track and share(asked, words(track.title .. " " .. track.artist)) == 1 then
+                        table.insert(list, track)
+                    end
+                end
+            end)
+            left -= 1
+        end)
+    end
+    local started = os.clock()
+    while left > 0 and os.clock() - started < 8 do
+        task.wait(0.05)
+    end
+    return list, nil
+end
+
+function searchers.hearthis(query: string)
+    -- it is asked for minutes, and holds to them loosely
+    local answer, problem =
+        getJson(`{hearthisApi}search?t={encode(query)}&page=1&count=20&duration={math.floor(longest / 60 / 2)}`)
+    if not answer then
+        return nil, problem
+    end
+    local list = {}
+    for _, raw in answer do
+        local by = type(raw) == "table" and raw.user
+        local length = by and tonumber(raw.duration)
+        if not length or length > longest or raw.private == "1" or not by.permalink or not raw.permalink then
+            continue
+        end
+        local title, artist = sources.tidy(raw.title, by.username)
+        local track = sources.clean({
+            source = "hearthis",
+            id = by.permalink .. "/" .. raw.permalink,
+            title = title,
+            artist = artist,
+            duration = length,
+            cover = raw.thumb,
+            url = raw.permalink_url,
+        })
+        if track then
+            table.insert(list, track)
+        end
+    end
+    return list, nil
+end
+
+local jamendoRest = 0
+function searchers.jamendo(query: string)
+    -- Openverse answers twenty questions a minute; past that it wants to be left alone for a while
+    if os.clock() < jamendoRest then
+        return {}, nil
+    end
+    local answer, problem = getJson(`{openverseApi}?source=jamendo&page_size=20&q={encode(query)}`)
+    if not answer or type(answer.results) ~= "table" then
+        jamendoRest = os.clock() + 600
+        return nil, problem
+    end
+    local list = {}
+    for _, raw in answer.results do
+        -- the track's own number, out of its page's address
+        local id = string.match(tostring(raw.foreign_landing_url), "/track/(%d+)")
+        local track = sources.clean({
+            source = "jamendo",
+            id = id,
+            title = raw.title,
+            artist = raw.creator,
+            duration = (tonumber(raw.duration) or 0) / 1000,
+            cover = raw.thumbnail,
+            url = raw.foreign_landing_url,
+        })
+        if track and (track.duration or 0) <= longest then
+            table.insert(list, track)
+        end
+    end
+    return list, nil
+end
+
+function searchers.deezer(query: string)
+    local answer, problem = getJson(`{deezerApi}search?q={encode(query)}&limit={searchLimit}`)
+    if not answer or type(answer.data) ~= "table" then
+        return nil, problem
+    end
+    local list = {}
+    for _, raw in answer.data do
+        local track = deezerTrack(raw)
+        if track then
+            table.insert(list, track)
+        end
+    end
+    return list, nil
+end
+
+function searchers.files(query: string)
+    local list = {}
+    for _, track in sources.files() do
+        if sources.relevance(query, track) > 0.3 then
+            table.insert(list, track)
+        end
+    end
+    return list, nil
+end
+
+-- What a source has under these words, or nil and why. Yields.
+function sources.search(source: string, query: string): ({ Track }?, string?)
+    local search = searchers[source]
+    if not search then
+        return {}, nil
+    end
+    return search(query)
+end
+
+-- Several lists as one: best answers first, the same song from the same place only once. `wanted` is
+-- the song a link named, when there was one: that recording goes before anything that only sounds
+-- like its name.
+function sources.merge(query: string, lists: { { Track } }, wanted: Track?): { Track }
+    local all, seen = {}, {}
+    for _, list in lists do
+        for place, track in list do
+            local key = sources.key(track)
+            -- one song is on Deezer once for each album it was sold on
+            local name = track.source .. " " .. table.concat(words(track.title .. " by " .. track.artist), " ")
+            local length = track.duration or 180
+            local fits = length >= shortest and (length <= longest or track.source == "files")
+            if not seen[key] and not seen[name] and fits then
+                seen[key], seen[name] = true, true
+                -- each source has its own idea of what comes first, and it counts for a little; a
+                -- whole song comes before the first seconds of one, and a loop or a sample after both
+                local cut = if sources.kinds[track.source].preview then 0.15 elseif length < 75 then 0.3 else 0
+                local meant = if wanted and sources.same(wanted, track) then 1 else 0
+                table.insert(all, {
+                    track = track,
+                    score = sources.relevance(query, track) + meant - place * 0.012 - cut,
+                })
+            end
+        end
+    end
+    -- the first seconds of a song are no use beside the whole of it
+    for index = #all, 1, -1 do
+        local track = all[index].track
+        if sources.kinds[track.source].preview then
+            for _, other in all do
+                if not sources.kinds[other.track.source].preview and sources.same(track, other.track) then
+                    table.remove(all, index)
+                    break
+                end
+            end
+        end
+    end
+    table.sort(all, function(a, b)
+        if a.score ~= b.score then
+            return a.score > b.score
+        end
+        return sources.key(a.track) < sources.key(b.track)
+    end)
+    local merged = {}
+    for _, entry in all do
+        table.insert(merged, entry.track)
+    end
+    return merged
+end
+
+-- The same song somewhere else, or nil; with `whole`, only where all of it plays. Yields the first
+-- time it is asked for a song, for `patience` seconds at most: what turns up later is there the next
+-- time.
+local known: { [string]: Track | false } = {}
+function sources.substitute(track: Track, whole: boolean?, patience: number?): Track?
+    local asked = (if whole then "whole " else "any ") .. sources.key(track)
+    if known[asked] ~= nil then
+        return known[asked] or nil
+    end
+    local answers: { [string]: Track } = {}
+    local left, missed = 0, false
+    local function best(): Track?
+        for _, source in standIns do
+            if answers[source] then
+                return answers[source]
+            end
+        end
+        return nil
+    end
+    for _, source in standIns do
+        if source == track.source or (whole and sources.kinds[source].preview) then
+            continue
+        end
+        left += 1
+        task.spawn(function()
+            local queries = { trim(track.artist .. " " .. track.title) }
+            if source == "audius" or source == "roblox" then
+                -- filed under the song alone, often enough, with the artist in its name or its details
+                table.insert(queries, track.title)
+            end
+            for _, query in queries do
+                local found: { Track }? = nil
+                pcall(function()
+                    found = sources.search(source, query)
+                end)
+                missed = missed or found == nil
+                for _, other in (found or {}) :: { Track } do
+                    local long = other.duration == nil or other.duration > previewLength * 2
+                    if not answers[source] and (long or not whole) and sources.same(track, other) then
+                        answers[source] = other
+                    end
+                end
+                if answers[source] then
+                    break
+                end
+            end
+            left -= 1
+            if left == 0 then
+                local found = best()
+                -- a source that did not answer may do so the next time
+                if found or not missed then
+                    known[asked] = found or false
+                end
+            end
+        end)
+    end
+    local started = os.clock()
+    while left > 0 and os.clock() - started < (patience or 10) do
+        -- nothing further down the list can beat the first of them
+        if answers[standIns[1]] or (answers.audius and os.clock() - started > 0.5) then
+            break
+        end
+        task.wait(0.05)
+    end
+    return best()
+end
+
+-- Files on disk -------------------------------------------------------------------------------------
+
+local function customAsset(file: string): string?
+    local env = getfenv() :: any
+    local convert = env.getcustomasset or env.getsynasset
+    if type(convert) ~= "function" then
+        return nil
+    end
+    local ok, uri = pcall(convert, file)
+    return if ok and type(uri) == "string" and uri ~= "" then uri else nil
+end
+
+function sources.canPlayFiles(): boolean
+    local env = getfenv() :: any
+    return filesystem.usable() and type(env.getcustomasset or env.getsynasset) == "function"
+end
+
+-- What the file really is, from its first bytes: an error page saved as a song would only be silence.
+function sources.ending(body: string): string?
+    local first, second = string.byte(body, 1, 2)
+    if string.sub(body, 1, 3) == "ID3" or (first == 0xFF and second and second >= 0xE0) then
+        return "mp3"
+    elseif string.sub(body, 1, 4) == "OggS" then
+        return "ogg"
+    elseif string.sub(body, 1, 4) == "RIFF" then
+        return "wav"
+    elseif string.sub(body, 1, 4) == "fLaC" then
+        return "flac"
+    elseif first == 0xFF and second == 0xD8 then
+        return "jpg"
+    elseif string.sub(body, 1, 4) == "\137PNG" then
+        return "png"
+    end
+    return nil
+end
+
+-- A name for the file that says nothing but letters and numbers, whatever the id holds.
+local function fileName(text: string): string
+    local a, b = 5381, 52711
+    for index = 1, #text do
+        local byte = string.byte(text, index)
+        a = (a * 33 + byte) % 4294967296
+        b = (b * 31 + byte) % 4294967296
+    end
+    return string.format("%08x%08x", a, b)
+end
+
+-- The downloads, oldest use first, so the folder can be kept to a size.
+sources.cacheLimit = 200 * 1024 * 1024
+type Kept = { file: string, bytes: number }
+local kept: { Kept }? = nil
+
+local function keptList(): { Kept }
+    if kept then
+        return kept
+    end
+    local list: { Kept } = {}
+    pcall(function()
+        for _, raw in variables.httpService:JSONDecode(filesystem.readfile(root("Cache/list.json"))) do
+            if type(raw) == "table" and type(raw.file) == "string" and type(raw.bytes) == "number" then
+                table.insert(list, { file = path.sanitizeFile(raw.file), bytes = raw.bytes })
+            end
+        end
+    end)
+    kept = list
+    return list
+end
+
+local function remember(file: string, bytes: number?)
+    local list = keptList()
+    for index, entry in list do
+        if entry.file == file then
+            bytes = bytes or entry.bytes
+            table.remove(list, index)
+            break
+        end
+    end
+    table.insert(list, { file = file, bytes = bytes or 0 })
+    local total = 0
+    for _, entry in list do
+        total += entry.bytes
+    end
+    -- never the last two: one may be playing and the other is the one that was just fetched
+    while total > sources.cacheLimit and #list > 2 do
+        local oldest = table.remove(list, 1) :: Kept
+        total -= oldest.bytes
+        pcall(filesystem.delfile, root("Cache/" .. oldest.file))
+    end
+    pcall(function()
+        filesystem.writefile(root("Cache/list.json"), variables.httpService:JSONEncode(list))
+    end)
+end
+
+local endings = { songs = { "mp3", "ogg", "wav", "flac" }, covers = { "jpg", "png" } }
+
+-- A download kept on disk, as something an instance can show or play. `name` is what it is kept
+-- under; `find` gives the address when it differs from one day to the next. Yields the first time.
+local function cached(name: string, find: () -> (string?, string?), kind: string, limit: number): (string?, string?)
+    if not sources.canPlayFiles() then
+        return nil, "This executor can't play downloaded files"
+    end
+    name = fileName(name)
+    for _, ending in endings[kind] do
+        local file = name .. "." .. ending
+        local ok, there = pcall(filesystem.isfile, root("Cache/" .. file))
+        if ok and there then
+            remember(file)
+            return customAsset(root("Cache/" .. file)), nil
+        end
+    end
+    local url, problem = find()
+    local body: string? = nil
+    if url then
+        body, problem = get(url)
+    end
+    if not body then
+        return nil, problem
+    end
+    local ending = sources.ending(body)
+    if not ending or not table.find(endings[kind], ending) or #body > limit then
+        return nil, "That isn't a song file"
+    end
+    local file = name .. "." .. ending
+    local ok = pcall(function()
+        filesystem.ensureDir(root("Cache"))
+        filesystem.writefile(root("Cache/" .. file), body)
+    end)
+    if not ok then
+        return nil, "Couldn't save the song"
+    end
+    remember(file, #body)
+    return customAsset(root("Cache/" .. file)), nil
+end
+
+-- What a Sound can play for this track, or nil and why. Yields while it downloads.
+function sources.sound(track: Track): (string?, string?)
+    if track.source == "roblox" then
+        -- left out for the same reason as in the search, also when it comes from a saved playlist
+        if variables.secureMode then
+            return nil, "Roblox songs are off in this script"
+        end
+        return "rbxassetid://" .. track.id, nil
+    elseif track.source == "files" then
+        local file = root("Files/" .. path.basename(track.id))
+        local ok, there = pcall(filesystem.isfile, file)
+        if not ok or not there then
+            return nil, "That file is gone"
+        end
+        local uri = customAsset(file)
+        return uri, if uri then nil else "This executor can't play downloaded files"
+    end
+    return cached(sources.key(track), function()
+        if track.source == "archive" then
+            -- each folder and the file, but not the slashes between them
+            local place = {}
+            for part in string.gmatch(track.id, "[^/]+") do
+                table.insert(place, encode(part))
+            end
+            return archiveApi .. "download/" .. table.concat(place, "/"), nil
+        elseif track.source == "hearthis" then
+            local answer, problem = getJson(hearthisApi .. string.gsub(track.id, "[^/]+", encode) .. "/")
+            local stream = if answer then answer.stream_url else nil
+            if type(stream) ~= "string" or not string.match(stream, "^https://") then
+                return nil, problem or "That song doesn't play"
+            end
+            return stream, nil
+        elseif track.source == "jamendo" then
+            return `https://prod-1.storage.jamendo.com/?trackid={encode(track.id)}&format=mp32`, nil
+        elseif track.source == "audius" then
+            return `{audiusApi}tracks/{encode(track.id)}/stream?{audiusName}`, nil
+        elseif track.source == "deezer" then
+            -- a preview's address only holds for a few minutes
+            local answer, problem = getJson(deezerApi .. "track/" .. track.id)
+            local preview = if answer then answer.preview else nil
+            if type(preview) ~= "string" or preview == "" then
+                return nil, problem or "That song doesn't play"
+            end
+            return preview, nil
+        end
+        return track.id, nil
+    end, "songs", maxSongBytes)
+end
+
+-- The picture of a track, or nil. Yields the first time.
+function sources.cover(track: Track): string?
+    local cover = track.cover
+    if not cover or not string.match(cover, "^https://") then
+        return nil
+    end
+    return (cached(cover, function()
+        return cover, nil
+    end, "covers", maxCoverBytes))
+end
+
+return sources
 ]=====]
 
 sources["utility/network"] = [=====[
