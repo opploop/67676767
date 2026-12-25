@@ -23247,6 +23247,7 @@ local variables = require(utility.variables)
 local functions = require(utility.functions)
 local moveable = require(utility.moveable)
 local lockable = require(utility.lockable)
+local keyNames = require(utility.keyNames)
 local locale = require(utility.locale)
 local constants = require(utility.constants)
 -- the height of a one-line card (see constants.elementHeight)
@@ -23259,18 +23260,15 @@ local log = require(utility.log)
 local resizeInfo = constants.pillResizeInfo
 local recordInfo = TweenInfo.new(0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
 
--- shorter labels for the mouse buttons (KeyCodes already read fine)
-local mouseNames = {
-    [Enum.UserInputType.MouseButton1] = "MB1",
-    [Enum.UserInputType.MouseButton2] = "MB2",
-    [Enum.UserInputType.MouseButton3] = "MB3",
+-- the mouse buttons a feature can be bound to
+local mouseButtons = {
+    [Enum.UserInputType.MouseButton1] = true,
+    [Enum.UserInputType.MouseButton2] = true,
+    [Enum.UserInputType.MouseButton3] = true,
 }
 
 local function keyName(value)
-    if typeof(value) ~= "EnumItem" or value == Enum.KeyCode.Unknown then
-        return "None"
-    end
-    return mouseNames[value] or value.Name
+    return keyNames.read(value) or "None"
 end
 
 -- accept an EnumItem, a KeyCode name, or a mouse button name, fall back to unbound.
@@ -23289,7 +23287,7 @@ local function coerceKey(value)
         local mouseOk, button = pcall(function()
             return Enum.UserInputType[value]
         end)
-        if mouseOk and button and mouseNames[button] then
+        if mouseOk and button and mouseButtons[button] then
             return button
         end
     end
@@ -23866,8 +23864,9 @@ sources["components/keybindpanel"] = [=====[
 -- License, v. 2.0. If a copy of the MPL was not distributed with this
 -- file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
--- A floating list of features: each row shows a Toggle's state and the key a Keybind holds,
--- flips the Toggle on a click or tap, and rebinds the key in place. The panel never keeps a
+-- A floating list of features, key first: each row leads with the key a Keybind holds, lit while its
+-- Toggle is on, then the name and the switch. A click or tap on the row flips the Toggle, one on the
+-- key rebinds it in place. Rows of a group sit together in one block, like the window's own. The panel never keeps a
 -- copy of either value: a row reads the elements it was given and listens to them (see the
 -- _stateListeners hooks in toggle.luau and keybind.luau), so a change from the window, a key
 -- press or code shows here at once, and a click here goes through the element's own Set.
@@ -23895,6 +23894,7 @@ local utility = script.Parent.Parent.utility
 local variables = require(utility.variables)
 local functions = require(utility.functions)
 local image = require(utility.image)
+local keyNames = require(utility.keyNames)
 local locale = require(utility.locale)
 local log = require(utility.log)
 local colors = require(utility.colors)
@@ -23904,9 +23904,18 @@ local soundEngine = require(utility.sound)
 local headerHeight = 38
 local rowHeight = 32
 local compactRowHeight = 26
-local groupHeight = 22
-local bodyPadding = 6
-local minWidth = 210
+local groupHeight = 24
+local sidePad = 8 -- around the blocks
+local blockGap = 8 -- between one block and the next group's name
+local headerLeft = 12
+local titleLeft = headerLeft + 16 + 9
+local rowPad = 8 -- inside a block, left and right
+local capHeight = 20
+local capMin = 26
+local keySize, nameSize = 12, 14
+local fadeHeight = 20
+local litWash = 0.78 -- how clear the accent is under the key of a feature that is on
+local minWidth = 216
 local maxWidth = 380
 local maxVisibleRows = 10
 local maxScreenShare = 0.45
@@ -23924,17 +23933,13 @@ local knobWidth, knobHeight = 10, 10
 local knobOff = UDim2.new(0, 3, 0.5, 0)
 local knobOn = UDim2.new(0, trackWidth - knobWidth - 3, 0.5, 0)
 
-local mouseNames = {
-    [Enum.UserInputType.MouseButton1] = "MB1",
-    [Enum.UserInputType.MouseButton2] = "MB2",
-    [Enum.UserInputType.MouseButton3] = "MB3",
-}
+-- the foot of the window's fill, which the panel is painted with upside down
+local function lastColor(color): Color3
+    return if typeof(color) == "ColorSequence" then color.Keypoints[1].Value else color
+end
 
 local function keyText(value): string
-    if typeof(value) ~= "EnumItem" or value == Enum.KeyCode.Unknown then
-        return "—"
-    end
-    return mouseNames[value] or value.Name
+    return keyNames.read(value) or "—"
 end
 
 local function hasKey(keybind): boolean
@@ -23980,6 +23985,7 @@ function KeybindPanel.new(window, properties)
         _order = {},
         _groups = {},
         _groupOrder = {},
+        _blocks = {},
         connections = {},
         destroyed = false,
     }, KeybindPanel)
@@ -23998,8 +24004,9 @@ function KeybindPanel.new(window, properties)
             self:_clampToScreen()
         end
     end)
-    -- the pills are coloured by hand (ON / OFF), so a theme swap repaints them
+    -- keys and switches are coloured by hand (on / off), so a theme swap repaints them
     self._disconnectTheme = window:OnThemeChanged(function()
+        self:_paintCount()
         for _, row in self._order do
             row:_refreshState(false)
         end
@@ -24041,9 +24048,9 @@ function KeybindPanel:_build(position)
     }, { Color = "SurfaceStroke" })
     self.scale = window:Create("UIScale", { Scale = self.prefs.scale / 100, Parent = self.main })
 
-    self.shadow = window:CreateGlow(self.main, "ShadowColor", 16, 1) -- In = 0.55
+    self.shadow = window:CreateGlow(self.main, "ShadowColor", 18, 1) -- In = 0.55
 
-    -- header: icon badge, title, "3 on" badge, lock, collapse. The header is the drag handle.
+    -- header: icon, title, "3 on", lock, collapse. The header is the drag handle.
     self.header = window:Create("Frame", {
         Name = "Header",
         Size = UDim2.new(1, 0, 0, headerHeight),
@@ -24053,57 +24060,42 @@ function KeybindPanel:_build(position)
         ZIndex = 21,
         Parent = self.main,
     })
-    self.iconBadge = window:Create("Frame", {
-        Size = UDim2.fromOffset(24, 24),
-        Position = UDim2.new(0, 9, 0.5, 0),
+    self.iconLabel = window:Create("ImageLabel", {
+        Size = UDim2.fromOffset(16, 16),
+        Position = UDim2.new(0, headerLeft, 0.5, 0),
         AnchorPoint = Vector2.new(0, 0.5),
-        BorderSizePixel = 0,
-        BackgroundTransparency = 1, -- In = 0.84
+        BackgroundTransparency = 1,
+        ImageTransparency = 1, -- In = 0.15
         ZIndex = 22,
         Parent = self.header,
-    }, { BackgroundColor3 = "AccentColor" })
-    window:Create("UICorner", { CornerRadius = UDim.new(0, 7), Parent = self.iconBadge })
-    self.iconLabel = window:Create("ImageLabel", {
-        Size = UDim2.fromOffset(14, 14),
-        Position = UDim2.fromScale(0.5, 0.5),
-        AnchorPoint = Vector2.new(0.5, 0.5),
-        BackgroundTransparency = 1,
-        ImageTransparency = 1, -- In = 0
-        ZIndex = 23,
-        Parent = self.iconBadge,
-    }, { ImageColor3 = "AccentColor" })
+    }, { ImageColor3 = "ContentColor" })
     image.assign(self.iconLabel, "Image", self.icon)
     self.title = window:Create("TextLabel", {
         Text = locale.t(self.name),
         Size = UDim2.new(1, -110, 1, 0),
-        Position = UDim2.fromOffset(41, 0),
+        Position = UDim2.fromOffset(titleLeft, 0),
         BackgroundTransparency = 1,
-        TextSize = 14,
+        TextSize = 15,
         TextXAlignment = Enum.TextXAlignment.Left,
         TextTruncate = Enum.TextTruncate.AtEnd,
         TextTransparency = 1, -- In = 0
         ZIndex = 22,
         Parent = self.header,
-    }, { TextColor3 = "ContentColor", FontFace = "TitleFont" })
-    -- how many features are on, as a small accent badge beside the title
+    }, { TextColor3 = "TitlingColor", FontFace = "TitleFont" })
+    -- how many features are on, quiet beside the title
     self.countLabel = window:Create("TextLabel", {
         Text = "",
-        Size = UDim2.fromOffset(0, 18),
-        AnchorPoint = Vector2.new(0, 0.5),
+        Size = UDim2.new(0, 0, 1, 0),
         AutomaticSize = Enum.AutomaticSize.X,
         BorderSizePixel = 0,
-        BackgroundTransparency = 1, -- In = 0.86
-        TextSize = 11,
+        BackgroundTransparency = 1,
+        TextSize = 13,
+        TextXAlignment = Enum.TextXAlignment.Left,
         TextTransparency = 1, -- In = 0
         ZIndex = 22,
         Parent = self.header,
-    }, { BackgroundColor3 = "AccentColor", TextColor3 = "AccentColor", FontFace = "TitleFont" })
-    window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = self.countLabel })
-    window:Create("UIPadding", {
-        PaddingLeft = UDim.new(0, 7),
-        PaddingRight = UDim.new(0, 7),
-        Parent = self.countLabel,
-    })
+    }, { FontFace = "Font" })
+    self:_paintCount()
 
     local function headerButton(name, icon)
         local button = window:Create("ImageButton", {
@@ -24151,19 +24143,10 @@ function KeybindPanel:_build(position)
         self:SetLocked(not self.prefs.locked)
     end)
 
-    self.divider = window:Create("Frame", {
-        Size = UDim2.new(1, -16, 0, 1),
-        Position = UDim2.fromOffset(8, headerHeight),
-        BorderSizePixel = 0,
-        BackgroundTransparency = 1, -- In = 0.9
-        ZIndex = 21,
-        Parent = self.main,
-    }, { BackgroundColor3 = "ContentColor" })
-
     self.body = window:Create("ScrollingFrame", {
         Name = "Rows",
         Size = UDim2.new(1, 0, 0, 0),
-        Position = UDim2.fromOffset(0, headerHeight + 1),
+        Position = UDim2.fromOffset(0, headerHeight),
         BackgroundTransparency = 1,
         BorderSizePixel = 0,
         ScrollBarThickness = 3,
@@ -24174,29 +24157,75 @@ function KeybindPanel:_build(position)
         Parent = self.main,
     }, { ScrollBarImageColor3 = "ContentColor" })
     window:Create("UIPadding", {
-        PaddingTop = UDim.new(0, bodyPadding),
-        PaddingBottom = UDim.new(0, bodyPadding),
-        PaddingLeft = UDim.new(0, 6),
-        PaddingRight = UDim.new(0, 6),
+        PaddingLeft = UDim.new(0, sidePad),
+        PaddingRight = UDim.new(0, sidePad),
         Parent = self.body,
     })
     self.list = window:Create("UIListLayout", {
         SortOrder = Enum.SortOrder.LayoutOrder,
-        Padding = UDim.new(0, 2),
         Parent = self.body,
     })
     self.emptyLabel = window:Create("TextLabel", {
         Text = locale.resolve("No features to show"),
         Size = UDim2.new(1, 0, 0, rowHeight),
         BackgroundTransparency = 1,
-        TextSize = 12,
+        TextSize = 13,
         TextTransparency = 1, -- In = 0.55
         LayoutOrder = 1e9,
         ZIndex = 22,
         Parent = self.body,
     }, { TextColor3 = "ContentColor", FontFace = "Font" })
+    -- the list goes dark at its foot while there is more of it below
+    self.fade = window:Create("Frame", {
+        Name = "More",
+        AnchorPoint = Vector2.new(0, 1),
+        Size = UDim2.new(1, 0, 0, fadeHeight),
+        BorderSizePixel = 0,
+        Visible = false,
+        ZIndex = 26,
+        Parent = self.main,
+    }, { BackgroundColor3 = { "WindowColor", lastColor } })
+    window:Create("UIGradient", {
+        Rotation = 90,
+        Transparency = NumberSequence.new(1, 0),
+        Parent = self.fade,
+    })
+    window:ConnectFor(self, self.body:GetPropertyChangedSignal("CanvasPosition"), function()
+        self:_syncFade()
+    end)
 
     self:_wireDrag()
+end
+
+function KeybindPanel:_syncFade()
+    local room = self.body.CanvasSize.Y.Offset - self.body.Size.Y.Offset
+    self.fade.Visible = not self.prefs.collapsed and room > 1 and self.body.CanvasPosition.Y < room - 1
+end
+
+-- A block the rows of one group sit in, filled and outlined like the window's elements.
+function KeybindPanel:_block(key)
+    local window = self.window
+    local block = self._blocks[key]
+    if block then
+        return block
+    end
+    block = window:Create("Frame", {
+        Name = "Block",
+        Size = UDim2.new(1, 0, 0, 0),
+        BorderSizePixel = 0,
+        BackgroundColor3 = Color3.new(1, 1, 1),
+        ZIndex = 21,
+        Parent = self.body,
+    }, { BackgroundTransparency = "ElementTransparency" })
+    window:StyleElementBody(block)
+    window:Create("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Parent = block })
+    self._blocks[key] = block
+    return block
+end
+
+function KeybindPanel:_paintCount()
+    local theme = self.window.theme
+    self.countLabel.TextColor3 = colors.tinted(theme.AccentStroke, colors.flatten(theme.WindowColor))
 end
 
 -- A header glyph's resting look: the lock reads stronger while it holds the panel.
@@ -24273,7 +24302,6 @@ end
 function KeybindPanel:_addGroup(name)
     local window = self.window
     table.insert(self._groupOrder, name)
-    local text = string.upper(tostring(locale.resolve(tostring(name))))
     local holder = window:Create("Frame", {
         Name = "Group",
         Size = UDim2.new(1, 0, 0, groupHeight),
@@ -24282,29 +24310,18 @@ function KeybindPanel:_addGroup(name)
         Parent = self.body,
     })
     local label = window:Create("TextLabel", {
-        Text = text,
-        Size = UDim2.new(0, 0, 1, -3),
-        AutomaticSize = Enum.AutomaticSize.X,
-        Position = UDim2.fromOffset(8, 0),
+        Text = tostring(locale.resolve(tostring(name))),
+        AnchorPoint = Vector2.new(0, 1),
+        Size = UDim2.new(1, -4, 0, groupHeight - 6),
+        Position = UDim2.new(0, 4, 1, -6),
         BackgroundTransparency = 1,
-        TextSize = 10,
+        TextSize = 13,
         TextXAlignment = Enum.TextXAlignment.Left,
-        TextYAlignment = Enum.TextYAlignment.Bottom,
-        TextTransparency = 0.5,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+        TextTransparency = 0.3,
         ZIndex = 22,
         Parent = holder,
     }, { TextColor3 = "ContentColor", FontFace = "TitleFont" })
-    -- a hairline from the name to the edge, so a section reads as one block
-    local lineX = 8 + functions.textWidth(self.window.theme.TitleFont or self.window.theme.Font, 10, text) + 8
-    window:Create("Frame", {
-        Name = "Rule",
-        Size = UDim2.new(1, -(lineX + 8), 0, 1),
-        Position = UDim2.new(0, lineX, 1, -8),
-        BorderSizePixel = 0,
-        BackgroundTransparency = 0.9,
-        ZIndex = 22,
-        Parent = holder,
-    }, { BackgroundColor3 = "ContentColor" })
     self._groups[name] = holder
     self._groupLabels = self._groupLabels or {}
     self._groupLabels[name] = label
@@ -24347,16 +24364,13 @@ function KeybindPanel:_layout()
     local font = self.window.theme.Font
     local titleFont = self.window.theme.TitleFont or font
 
-    -- order: ungrouped rows first, then each group under its header, in the order they appeared
-    local groupIndex = {}
-    for index, name in self._groupOrder do
-        groupIndex[name] = index
-    end
-    local shownCount, groupsShown, onCount = 0, {}, 0
-    local width = minWidth
+    -- ungrouped rows first, then each group under its name, in the order they appeared.
+    -- The key column is as wide as the widest key on show, so every name starts on the same line.
+    local shownCount, onCount = 0, 0
+    local shownIn = {} -- [group or ""] = its rows on show, in order
+    local column = capMin
     for index, row in self._order do
-        local gi = if row.group then groupIndex[row.group] else 0
-        row.frame.LayoutOrder = gi * 10000 + index
+        row.frame.LayoutOrder = index
         local shown = self:_isShown(row)
         row.frame.Visible = shown
         if row.toggle.value == true then
@@ -24364,37 +24378,61 @@ function KeybindPanel:_layout()
         end
         if shown then
             shownCount += 1
-            if row.group then
-                groupsShown[row.group] = true
-            end
-            width = math.max(width, row:_layout(height, touch, font))
+            local key = row.group or ""
+            shownIn[key] = shownIn[key] or {}
+            table.insert(shownIn[key], row)
+            column = math.max(column, row:_capWidth(touch, titleFont))
         end
     end
-    local groupCount = 0
-    for name, label in self._groups do
-        label.LayoutOrder = groupIndex[name] * 10000
-        label.Visible = groupsShown[name] == true
-        if label.Visible then
-            groupCount += 1
+    local width = minWidth
+    local content, groupCount = 0, 0
+    local function place(key, order)
+        local block, rows = self._blocks[key], shownIn[key]
+        local holder = self._groups[key]
+        if holder then
+            -- under the header it stands close, under another block it stands off
+            local size = groupHeight + (if content > 0 then blockGap else 0)
+            holder.LayoutOrder = order
+            holder.Visible = rows ~= nil
+            holder.Size = UDim2.new(1, 0, 0, size)
+            if rows then
+                groupCount += 1
+                content += size
+            end
         end
+        if not block then
+            return
+        end
+        block.LayoutOrder = order + 1
+        block.Visible = rows ~= nil
+        if rows then
+            for index, row in rows do
+                width = math.max(width, row:_layout(height, touch, font, column))
+                row.line.Visible = index < #rows
+            end
+            block.Size = UDim2.new(1, 0, 0, #rows * height)
+            content += #rows * height
+        end
+    end
+    place("", 0)
+    for index, name in self._groupOrder do
+        place(name, index * 10)
     end
 
     self.countLabel.Text = string.format(locale.resolve("%d on"), onCount)
-    local countWidth = functions.textWidth(titleFont, 11, self.countLabel.Text) + 14
+    local countWidth = functions.textWidth(font, 13, self.countLabel.Text)
     local buttonSize = if touch then 30 else 24
     local buttonsWidth = 2 * buttonSize + 4 + 10
-    local titleFull = functions.textWidth(titleFont, 14, self.title.Text) + 2
-    width = math.clamp(math.max(width, 41 + titleFull + 8 + countWidth + 8 + buttonsWidth), minWidth, maxWidth)
+    local titleFull = functions.textWidth(titleFont, 15, self.title.Text) + 2
+    width = math.clamp(math.max(width, titleLeft + titleFull + 8 + countWidth + 8 + buttonsWidth), minWidth, maxWidth)
     self._contentWidth = width
 
-    local titleRoom = width - 41 - 8 - countWidth - 8 - buttonsWidth
+    local titleRoom = width - titleLeft - 8 - countWidth - 8 - buttonsWidth
     local titleShown = math.min(titleFull, math.max(titleRoom, 40))
     self.title.Size = UDim2.new(0, titleShown, 1, 0)
-    self.countLabel.Position = UDim2.new(0, 41 + titleShown + 8, 0.5, 0)
+    self.countLabel.Position = UDim2.fromOffset(titleLeft + titleShown + 8, 0)
     self.header.Size = UDim2.new(1, 0, 0, header)
-    self.divider.Position = UDim2.fromOffset(10, header)
-    self.divider.Size = UDim2.new(1, -20, 0, 1)
-    self.body.Position = UDim2.fromOffset(0, header + 1)
+    self.body.Position = UDim2.fromOffset(0, header)
 
     self.collapseButton.Size = UDim2.fromOffset(buttonSize, buttonSize)
     self.collapseButton.Position = UDim2.new(1, -7, 0.5, 0)
@@ -24409,31 +24447,35 @@ function KeybindPanel:_layout()
 
     self.emptyLabel.Visible = shownCount == 0
     self.emptyLabel.Size = UDim2.new(1, 0, 0, height)
+    if shownCount == 0 then
+        content = height
+    end
+    content += sidePad -- under the last block
 
     -- the list as tall as its content, up to ~10 rows or 45% of the screen; past that it scrolls
-    local content = bodyPadding * 2
-        + (math.max(shownCount, if shownCount == 0 then 1 else 0)) * (height + 2)
-        + groupCount * (groupHeight + 2)
     local screen = self.window.screenGui and self.window.screenGui.AbsoluteSize or Vector2.zero
     local scale = self.scale.Scale
-    local cap = bodyPadding * 2 + maxVisibleRows * (height + 2) + groupCount * (groupHeight + 2)
+    local cap = maxVisibleRows * height + groupCount * (groupHeight + blockGap) + sidePad
     if screen.Y > 0 then
         cap = math.min(cap, math.max(screen.Y * maxScreenShare / scale - header, height * 2))
     end
     local bodyHeight = math.min(content, cap)
     self.body.CanvasSize = UDim2.fromOffset(0, content)
     self.body.Size = UDim2.new(1, 0, 0, bodyHeight)
+    -- cut above the panel's round corners, not across them
+    local foot = if content > cap then sidePad else 0
+    self.fade.Position = UDim2.fromOffset(0, header + bodyHeight)
 
     local collapsed = self.prefs.collapsed
-    self.divider.Visible = not collapsed
     self.body.Visible = not collapsed
-    local target = UDim2.fromOffset(width, if collapsed then header else header + 1 + bodyHeight)
+    local target = UDim2.fromOffset(width, if collapsed then header else header + bodyHeight + foot)
     if self._laidOut and self.main.Visible and self.main.Size ~= target then
         variables.tweenService:Create(self.main, sizeInfo, { Size = target }):Play()
     else
         self.main.Size = target
     end
     self._laidOut = true
+    self:_syncFade()
 end
 
 -- ===== visibility, settings =====
@@ -24456,13 +24498,11 @@ function KeybindPanel:_applyVisibility(animate)
     to(self.main, { BackgroundTransparency = 0 })
     to(self.stroke, { Transparency = 0.8 })
     to(self.shadow, { Transparency = 0.55 })
-    to(self.iconBadge, { BackgroundTransparency = 0.84 })
-    to(self.iconLabel, { ImageTransparency = 0 })
+    to(self.iconLabel, { ImageTransparency = 0.15 })
     to(self.title, { TextTransparency = 0 })
-    to(self.countLabel, { TextTransparency = 0, BackgroundTransparency = 0.86 })
+    to(self.countLabel, { TextTransparency = 0 })
     to(self.collapseGlyph, { ImageTransparency = self:_glyphRest(self.collapseButton) })
     to(self.lockGlyph, { ImageTransparency = self:_glyphRest(self.lockButton) })
-    to(self.divider, { BackgroundTransparency = 0.92 })
     to(self.emptyLabel, { TextTransparency = 0.55 })
 end
 
@@ -24658,6 +24698,10 @@ end
 
 -- ===== a row =====
 
+local function strokeRest(on: boolean): number
+    return if on then 0.45 else 0.8
+end
+
 function Row:_build()
     local window, panel = self.window, self.panel
     self.frame = window:Create("TextButton", {
@@ -24668,15 +24712,25 @@ function Row:_build()
         BackgroundTransparency = 1,
         BorderSizePixel = 0,
         ZIndex = 22,
-        Parent = panel.body,
+        Parent = panel:_block(self.group or ""),
     }, { BackgroundColor3 = "ContentColor" })
     window:Create("UICorner", { CornerRadius = UDim.new(0, 8), Parent = self.frame })
+    self.line = window:Create("Frame", {
+        Name = "Line",
+        AnchorPoint = Vector2.new(0, 1),
+        Position = UDim2.new(0, rowPad, 1, 0),
+        Size = UDim2.new(1, -rowPad * 2, 0, 1),
+        BorderSizePixel = 0,
+        BackgroundTransparency = 0.93,
+        ZIndex = 23,
+        Parent = self.frame,
+    }, { BackgroundColor3 = "ContentColor" })
 
+    -- stands where the key would, for a feature without one and on a phone
     if self.icon then
         self.iconLabel = window:Create("ImageLabel", {
             Size = UDim2.fromOffset(16, 16),
-            Position = UDim2.new(0, 9, 0.5, 0),
-            AnchorPoint = Vector2.new(0, 0.5),
+            AnchorPoint = Vector2.new(0.5, 0.5),
             BackgroundTransparency = 1,
             ImageTransparency = 0.45,
             ZIndex = 23,
@@ -24686,10 +24740,9 @@ function Row:_build()
     end
     self.nameLabel = window:Create("TextLabel", {
         Text = locale.t(self.name),
-        Position = UDim2.fromOffset(if self.icon then 33 else 10, 0),
         Size = UDim2.new(1, -100, 1, 0),
         BackgroundTransparency = 1,
-        TextSize = 13,
+        TextSize = nameSize,
         TextXAlignment = Enum.TextXAlignment.Left,
         TextTruncate = Enum.TextTruncate.AtEnd,
         ZIndex = 23,
@@ -24701,7 +24754,7 @@ function Row:_build()
         Name = "Switch",
         Size = UDim2.fromOffset(trackWidth, trackHeight),
         AnchorPoint = Vector2.new(1, 0.5),
-        Position = UDim2.new(1, -8, 0.5, 0),
+        Position = UDim2.new(1, -rowPad, 0.5, 0),
         BorderSizePixel = 0,
         ZIndex = 23,
         Parent = self.frame,
@@ -24717,53 +24770,37 @@ function Row:_build()
     })
     window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = self.knob })
 
-    -- the key chip: a keycap that hugs the key name; a click records through the Keybind
+    -- the key: lit while the feature is on (_refreshState); a click records through the Keybind
     self.chip = window:Create("TextButton", {
         Name = "Key",
         Text = "—",
         AutoButtonColor = false,
-        Size = UDim2.fromOffset(24, 20),
-        AnchorPoint = Vector2.new(1, 0.5),
+        Size = UDim2.fromOffset(capMin, capHeight),
+        AnchorPoint = Vector2.new(0, 0.5),
+        Position = UDim2.new(0, rowPad, 0.5, 0),
         BorderSizePixel = 0,
-        TextSize = 11,
+        TextSize = keySize,
         Visible = false,
         ZIndex = 24,
         Parent = self.frame,
-    }, {
-        BackgroundColor3 = "FieldBackground",
-        BackgroundTransparency = "FieldTransparency",
-        TextColor3 = "ContentColor",
-        FontFace = "TitleFont",
-    })
+    }, { FontFace = "TitleFont" })
     window:Create("UICorner", { CornerRadius = UDim.new(0, 5), Parent = self.chip })
     self.chipStroke = window:Create("UIStroke", {
-        Transparency = 0.8,
         ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
         Parent = self.chip,
-    }, { Color = "SurfaceStroke" })
+    })
     self.holdTag = window:Create("TextLabel", {
-        Text = string.upper(tostring(locale.resolve("hold"))),
-        Size = UDim2.fromOffset(0, 14),
+        Text = tostring(locale.resolve("hold")),
+        Size = UDim2.new(0, 0, 1, 0),
         AutomaticSize = Enum.AutomaticSize.X,
-        AnchorPoint = Vector2.new(1, 0.5),
+        AnchorPoint = Vector2.new(1, 0),
         BackgroundTransparency = 1,
-        TextSize = 9,
-        TextTransparency = 0.45,
+        TextSize = keySize,
+        TextTransparency = 0.5,
         Visible = false,
         ZIndex = 23,
         Parent = self.frame,
-    }, { TextColor3 = "ContentColor", FontFace = "TitleFont" })
-    window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = self.holdTag })
-    window:Create("UIStroke", {
-        Transparency = 0.8,
-        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
-        Parent = self.holdTag,
-    }, { Color = "ContentColor" })
-    window:Create("UIPadding", {
-        PaddingLeft = UDim.new(0, 4),
-        PaddingRight = UDim.new(0, 4),
-        Parent = self.holdTag,
-    })
+    }, { TextColor3 = "ContentColor", FontFace = "Font" })
 
     local frame = self.frame
     table.insert(
@@ -24899,10 +24936,25 @@ function Row:_refreshState(animate)
         BackgroundColor3 = knob,
         BackgroundTransparency = knobTransparency,
     })
-    to(self.nameLabel, { TextTransparency = if on then 0 else 0.3 })
+    to(self.nameLabel, { TextTransparency = if on then 0 else 0.35 })
+    -- on, the key is lit: a wash of the accent under a letter and an edge in its bright tone
+    local lit = theme.AccentStroke
+    if on then
+        lit = colors.tinted(lit, colors.flatten(theme.ElementGradient):Lerp(theme.AccentColor, 1 - litWash))
+    end
+    to(self.chip, {
+        BackgroundColor3 = if on then theme.AccentColor else theme.FieldBackground,
+        BackgroundTransparency = if on then litWash else theme.FieldTransparency,
+        TextColor3 = if on then lit else theme.ContentColor,
+        TextTransparency = if on then 0 else 0.25,
+    })
+    to(self.chipStroke, { Color = if on then theme.AccentStroke else theme.SurfaceStroke })
+    if not self._pulsing then
+        to(self.chipStroke, { Transparency = strokeRest(on) })
+    end
     if self.iconLabel then
         to(self.iconLabel, {
-            ImageColor3 = if on then theme.AccentColor else theme.ContentColor,
+            ImageColor3 = if on then lit else theme.ContentColor,
             ImageTransparency = if on then 0 else 0.45,
         })
     end
@@ -24946,36 +24998,41 @@ function Row:_pulse()
         end
         self._pulsing = false
         if not self.removed then
-            variables.tweenService:Create(self.chipStroke, stateInfo, { Transparency = 0.8 }):Play()
+            variables.tweenService:Create(self.chipStroke, stateInfo, { Transparency = strokeRest(self.isOn) }):Play()
         end
     end)
 end
 
--- Places the row's pieces for a row height; returns the panel width this row needs.
-function Row:_layout(height, touch, font): number
-    local titleFont = self.window.theme.TitleFont or font
+-- What the key takes of its column.
+function Row:_capWidth(touch, titleFont): number
+    if self.keybind == nil or touch then
+        return capMin
+    end
+    return math.max(capMin, functions.textWidth(titleFont, keySize, self.chip.Text) + 14)
+end
+
+-- Places the row's pieces for a row height and a key column; returns the panel width it needs.
+function Row:_layout(height, touch, font, column): number
     self.frame.Size = UDim2.new(1, 0, 0, height)
-    local right = 8 + trackWidth
     local showChip = self.keybind ~= nil and not touch
     self.chip.Visible = showChip
-    if showChip then
-        local chipWidth = math.max(24, functions.textWidth(titleFont, 11, self.chip.Text) + 14)
-        self.chip.Size = UDim2.fromOffset(chipWidth, math.min(20, height - 8))
-        self.chip.Position = UDim2.new(1, -(right + 8), 0.5, 0)
-        right += 8 + chipWidth
-        if self.holdTag.Visible then
-            self.holdTag.Position = UDim2.new(1, -(right + 6), 0.5, 0)
-            right += 6 + functions.textWidth(titleFont, 9, self.holdTag.Text) + 8
-        end
-    end
-    local left = if self.icon then 33 else 10
+    self.chip.Size = UDim2.fromOffset(column, math.min(capHeight, height - 8))
     if self.iconLabel then
         local size = if touch then 18 else 16
+        self.iconLabel.Visible = not showChip
         self.iconLabel.Size = UDim2.fromOffset(size, size)
+        self.iconLabel.Position = UDim2.new(0, rowPad + column / 2, 0.5, 0)
     end
+    local left = rowPad + column + 10
+    local right = rowPad + trackWidth
+    if self.holdTag.Visible then
+        self.holdTag.Position = UDim2.new(1, -(right + 8), 0, 0)
+        right += 8 + functions.textWidth(font, keySize, self.holdTag.Text)
+    end
+    self.nameLabel.TextSize = if touch then nameSize + 1 else nameSize
+    self.nameLabel.Position = UDim2.fromOffset(left, 0)
     self.nameLabel.Size = UDim2.new(1, -(left + right + 8), 1, 0)
-    self.nameLabel.TextSize = if touch then 14 else 13
-    return 12 + left + functions.textWidth(font, self.nameLabel.TextSize, self.nameLabel.Text) + 14 + right
+    return sidePad * 2 + left + functions.textWidth(font, self.nameLabel.TextSize, self.nameLabel.Text) + 14 + right
 end
 
 function Row:_dispose()
@@ -26194,12 +26251,14 @@ local barStep = 8
 local waveHeight = 68
 local waveWidth = barCount * barStep - (barStep - barWidth)
 local lineHeight = 22
--- where each part sits, from the middle of the window
+-- where each part sits, from the middle of the screen
 local markY = -118
 local nameY = -22
 local waveY = 56
 local lineY = 114
 local groupSize = Vector2.new(waveWidth, 340) -- what all of it takes; smaller windows get it smaller
+-- it plays in the middle of the screen, wherever the player left the window
+local middleOfScreen = UDim2.fromScale(0.5, 0.5)
 
 local lead = 0.4 -- what comes in before the wave starts to play
 local rippleTime = 0.42
@@ -26320,7 +26379,7 @@ local function markInWindow(window, config)
     return own
 end
 
-local function buildMark(window, config, stage, home)
+local function buildMark(window, config, stage)
     local icon = config.icon or window.icon or window.showIcon
     local glyph = type(icon) == "string" and string.find(icon, "^lucide:") ~= nil
     -- coloured and cut like the one it becomes (_applyRail)
@@ -26335,7 +26394,7 @@ local function buildMark(window, config, stage, home)
         Name = "Mark",
         Image = icon,
         AnchorPoint = Vector2.new(0.5, 0.5),
-        Position = home + UDim2.fromOffset(0, markY * stage.fit),
+        Position = middleOfScreen + UDim2.fromOffset(0, markY * stage.fit),
         Size = UDim2.fromOffset(size * 0.45, size * 0.45),
         ImageTransparency = 0.98, -- Roblox does not fetch a picture nobody could see
         ImageColor3 = if bindings then nil else Color3.new(1, 1, 1),
@@ -26482,11 +26541,11 @@ local function buildLines(window, config, stage, group)
 end
 
 -- The panel the wave turns into: a bright line first, then the window's own fill, edge and shadow.
-local function buildPanel(window, stage, home)
+local function buildPanel(window, stage)
     local panel = window:Create("Frame", {
         Name = "Panel",
         AnchorPoint = Vector2.new(0.5, 0.5),
-        Position = home + UDim2.fromOffset(0, waveY * stage.fit),
+        Position = middleOfScreen + UDim2.fromOffset(0, waveY * stage.fit),
         Size = UDim2.fromOffset(waveWidth * stage.fit, 2),
         BackgroundColor3 = Color3.new(1, 1, 1),
         BackgroundTransparency = 1,
@@ -26534,7 +26593,6 @@ local function buildPanel(window, stage, home)
 end
 
 local function build(window, config)
-    local home = window.main.Position
     local stage: any = { texts = {} }
     stage.fit = math.min(1, (window.size.X.Offset - 32) / groupSize.X, (window.size.Y.Offset - 24) / groupSize.Y)
     stage.gui = window:_popoutGui(constants.displayOrder.loading)
@@ -26559,18 +26617,19 @@ local function build(window, config)
     })
 
     local group = window:Create("Frame", {
+        Name = "Stage",
         AnchorPoint = Vector2.new(0.5, 0.5),
-        Position = home,
+        Position = middleOfScreen,
         Size = UDim2.fromOffset(groupSize.X, groupSize.Y),
         BackgroundTransparency = 1,
         BorderSizePixel = 0,
         Parent = stage.gui,
     })
     window:Create("UIScale", { Scale = stage.fit, Parent = group })
-    buildMark(window, config, stage, home)
+    buildMark(window, config, stage)
     buildWave(window, stage, group, buildName(window, config, stage, group))
     buildLines(window, config, stage, group)
-    buildPanel(window, stage, home)
+    buildPanel(window, stage)
     return stage
 end
 
@@ -26765,6 +26824,7 @@ function loading.play(window)
         bar.frame.Visible = false
     end
     panel.Visible = true
+    -- off to where the player left the window
     tween(panel, lineInfo, { Position = home, Size = UDim2.new(window.size.X, UDim.new(0, 2)) })
     task.wait((lineInfo.Time or 0) * 0.8)
 
@@ -47000,35 +47060,48 @@ sources["components/watermark"] = [=====[
 --
 --   local watermark = Window:CreateWatermark({
 --       title = "Moon Hub",              -- default: the window's name
---       version = "v1.0.0",              -- default: the window's version; nil leaves the pill out
+--       version = "v1.0.0",              -- default: the window's version; "" leaves it out
 --       subtitle = "@" .. player.Name,   -- the default
 --       icon = "rbxassetid://...",       -- default: the window's icon
 --   })
 --   watermark:SetVisible(false)
 --
--- From the left: the hub's mark on a soft light of the theme's accent, its name with the version
--- in an accent pill and a line under it, and the player's headshot in an accent ring. Under a rule,
--- the frame rate and the ping - each in green, amber or red by how good it is - and how long the
--- session has run. It is dragged anywhere and comes back to that corner next session (the same
--- memory the HUD chip uses), stays up while the window is hidden, and follows the theme.
+-- From the left: the hub's mark, its name over the version and a line of its own, and the player's
+-- headshot. What parts them from the readings is the frame rate itself, traced over the last half
+-- minute: a plain rule while the game runs steady, a dip where it stuttered. Under it the frame rate
+-- and the ping - each in green, amber or red by how good it is - and how long the session has run.
+-- It is dragged anywhere and comes back to that corner next session (the same memory the HUD chip
+-- uses), stays up while the window is hidden, and follows the theme.
+
+local Hud = require(script.Parent.hud)
 
 local Watermark = {}
 Watermark.__index = function(_self, key)
     -- dragging, the remembered corner and SetVisible/SetPosition are the HUD chip's own
-    return Watermark[key] or require(script.Parent.hud)[key]
+    return Watermark[key] or Hud[key]
 end
 Watermark.__type = "Watermark"
 
 local utility = script.Parent.Parent.utility
 local variables = require(utility.variables)
 local functions = require(utility.functions)
+local colors = require(utility.colors)
 local image = require(utility.image)
+local sparkline = require(utility.sparkline)
 
-local pad = 10
-local markSize = 28
+local pad = 11
+local markSize = 34
 local avatarSize = 28
-local height = 76
+local textLeft = pad + markSize + 10
+local traceTop, traceHeight = pad + markSize + 7, 12
+local statsTop, statsHeight = traceTop + traceHeight + 6, 14
+local height = statsTop + statsHeight + 9
 local minWidth = 210
+local titleSize, lineSize, statsSize = 16, 12, 13
+local versionGap = 7
+local historyLength = 30 -- seconds of frame rate in the trace
+-- the least the trace covers: a few frames up or down in a steady game stay a straight line
+local traceSpan = 40
 -- over the window and its popovers
 local baseZ = 150
 
@@ -47061,15 +47134,19 @@ local function clock(seconds: number): string
 end
 Watermark.clock = clock
 
--- The stats line: the labels quiet, the numbers bold in the colour of how good they are.
-local function statsText(fps: number, ping: number): string
+-- The stats line: the numbers bold in the colour of how good they are, their units quiet.
+-- `background`: what it is read on, so a light theme gets darker greens
+local function statsText(fps: number, ping: number, background: Color3?): string
+    local fpsTint, pingTint = fpsColor(fps), pingColor(ping)
+    if background then
+        fpsTint, pingTint = colors.tinted(fpsTint, background), colors.tinted(pingTint, background)
+    end
     return string.format(
-        '<font transparency="0.5">FPS</font> <b><font color="#%s">%d</font></b>'
-            .. '     <font transparency="0.5">Ping</font> <b><font color="#%s">%d</font></b>'
-            .. '<font transparency="0.5"> ms</font>',
-        fpsColor(fps):ToHex(),
+        '<b><font color="#%s">%d</font></b><font transparency="0.5"> fps</font>'
+            .. '     <b><font color="#%s">%d</font></b><font transparency="0.5"> ms</font>',
+        fpsTint:ToHex(),
         fps,
-        pingColor(ping):ToHex(),
+        pingTint:ToHex(),
         ping
     )
 end
@@ -47102,6 +47179,7 @@ function Watermark.new(window, properties)
         startedAt = os.clock(),
         fps = 0,
         ping = 0,
+        _history = {},
         _frames = 0,
         _lastSample = os.clock(),
         _fades = {},
@@ -47134,9 +47212,10 @@ function Watermark.new(window, properties)
         ZIndex = baseZ,
         Parent = window.screenGui,
     })
-    fade(self.main, "BackgroundTransparency", 0.04)
+    fade(self.main, "BackgroundTransparency", 0)
     window:Create("UIGradient", {
-        Rotation = 90,
+        Rotation = 270,
+        Offset = Vector2.new(0, -0.1),
         Parent = self.main,
     }, { Color = { "WindowColor", functions.toColorSequence } })
     window:Create("UICorner", { CornerRadius = UDim.new(0, 12), Parent = self.main })
@@ -47147,40 +47226,9 @@ function Watermark.new(window, properties)
         Parent = self.main,
     }, { Color = "ContentColor" })
     fade(self.stroke, "Transparency", self._strokeRest)
+    self.shadow = window:CreateGlow(self.main, "ShadowColor", 18, 1)
+    fade(self.shadow, "Transparency", 0.6)
 
-    -- the theme's accent, washing in from the left and gone by the middle
-    self.tint = window:Create("Frame", {
-        Name = "Tint",
-        Size = UDim2.fromScale(1, 1),
-        BackgroundTransparency = 1,
-        BorderSizePixel = 0,
-        ZIndex = baseZ,
-        Parent = self.main,
-    }, { BackgroundColor3 = "AccentColor" })
-    fade(self.tint, "BackgroundTransparency", 0)
-    window:Create("UICorner", { CornerRadius = UDim.new(0, 12), Parent = self.tint })
-    window:Create("UIGradient", {
-        Transparency = NumberSequence.new({
-            NumberSequenceKeypoint.new(0, 0.82),
-            NumberSequenceKeypoint.new(0.55, 1),
-            NumberSequenceKeypoint.new(1, 1),
-        }),
-        Parent = self.tint,
-    })
-
-    -- the hub's mark, on a soft light of the accent
-    self.markGlow = window:Create("ImageLabel", {
-        Name = "Glow",
-        Image = "rbxassetid://8992230677",
-        Size = UDim2.fromOffset(markSize * 2.4, markSize * 2.4),
-        Position = UDim2.fromOffset(pad + markSize / 2, pad + markSize / 2),
-        AnchorPoint = Vector2.new(0.5, 0.5),
-        BackgroundTransparency = 1,
-        ImageTransparency = 1,
-        ZIndex = baseZ + 1,
-        Parent = self.main,
-    }, { ImageColor3 = "AccentStroke" })
-    fade(self.markGlow, "ImageTransparency", 0.72)
     self.mark = window:Create("ImageLabel", {
         Name = "Mark",
         Size = UDim2.fromOffset(markSize, markSize),
@@ -47194,64 +47242,40 @@ function Watermark.new(window, properties)
     }, if window.logoTint then { ImageColor3 = "AccentStroke" } else nil)
     -- the window's logoRounded and logoTint hold here too: one mark, one look
     if window.logoRounded ~= false then
-        window:Create("UICorner", { CornerRadius = UDim.new(0, 8), Parent = self.mark })
+        window:Create("UICorner", { CornerRadius = UDim.new(0, 9), Parent = self.mark })
     end
     if self.icon then
         image.assign(self.mark, "Image", self.icon)
     end
     fade(self.mark, "ImageTransparency", 0)
 
-    local textLeft = pad + markSize + 10
-    self.titleLabel = window:Create("TextLabel", {
-        Name = "Title",
-        Text = self.title,
-        Size = UDim2.fromOffset(0, 17),
-        AutomaticSize = Enum.AutomaticSize.X,
-        Position = UDim2.fromOffset(textLeft, pad - 1),
-        BackgroundTransparency = 1,
-        TextSize = 15,
-        TextXAlignment = Enum.TextXAlignment.Left,
-        TextTransparency = 1,
-        ZIndex = baseZ + 2,
-        Parent = self.main,
-    }, { TextColor3 = "ContentColor", FontFace = "TitleFont" })
-    fade(self.titleLabel, "TextTransparency", 0)
-
-    self.pill = window:Create("Frame", {
-        Name = "Version",
-        Size = UDim2.fromOffset(0, 16),
-        BackgroundTransparency = 1,
-        BorderSizePixel = 0,
-        ZIndex = baseZ + 2,
-        Parent = self.main,
-    }, { BackgroundColor3 = "AccentColor" })
-    fade(self.pill, "BackgroundTransparency", 0.72)
-    window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = self.pill })
-    self.pillLabel = window:Create("TextLabel", {
-        Text = tostring(self.version or ""),
-        Size = UDim2.fromScale(1, 1),
-        BackgroundTransparency = 1,
-        TextSize = 11,
-        TextTransparency = 1,
-        ZIndex = baseZ + 3,
-        Parent = self.pill,
-    }, { TextColor3 = "AccentStroke", FontFace = "TitleFont" })
-    fade(self.pillLabel, "TextTransparency", 0)
-
-    self.subtitleLabel = window:Create("TextLabel", {
-        Name = "Subtitle",
-        Text = tostring(self.subtitle or ""),
-        Size = UDim2.fromOffset(0, 14),
-        AutomaticSize = Enum.AutomaticSize.X,
-        Position = UDim2.fromOffset(textLeft, pad + 17),
-        BackgroundTransparency = 1,
-        TextSize = 12,
-        TextXAlignment = Enum.TextXAlignment.Left,
-        TextTransparency = 1,
-        ZIndex = baseZ + 2,
-        Parent = self.main,
-    }, { TextColor3 = "ContentColor", FontFace = "Font" })
-    fade(self.subtitleLabel, "TextTransparency", 0.45)
+    local function line(name: string, text: string, size: number, shown: number, bindings)
+        return fade(
+            window:Create("TextLabel", {
+                Name = name,
+                Text = text,
+                Size = UDim2.fromOffset(0, size + 3),
+                AutomaticSize = Enum.AutomaticSize.X,
+                BackgroundTransparency = 1,
+                TextSize = size,
+                TextXAlignment = Enum.TextXAlignment.Left,
+                TextTransparency = 1,
+                ZIndex = baseZ + 2,
+                Parent = self.main,
+            }, bindings),
+            "TextTransparency",
+            shown
+        )
+    end
+    self.titleLabel = line("Title", self.title, titleSize, 0, { TextColor3 = "TitlingColor", FontFace = "TitleFont" })
+    self.versionLabel = line("Version", tostring(self.version or ""), lineSize, 0, { FontFace = "TitleFont" })
+    self.subtitleLabel = line(
+        "Subtitle",
+        tostring(self.subtitle or ""),
+        lineSize,
+        0.45,
+        { TextColor3 = "ContentColor", FontFace = "Font" }
+    )
 
     if self.showAvatar then
         self.avatar = window:Create("ImageLabel", {
@@ -47268,35 +47292,39 @@ function Watermark.new(window, properties)
         fade(self.avatar, "BackgroundTransparency", 0)
         window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = self.avatar })
         self.avatarRing = window:Create("UIStroke", {
-            Thickness = 1.5,
+            Thickness = 1,
             Transparency = 1,
             ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
             Parent = self.avatar,
-        }, { Color = "AccentStroke" })
-        fade(self.avatarRing, "Transparency", 0.15)
+        }, { Color = "ContentColor" })
+        fade(self.avatarRing, "Transparency", 0.8)
     end
 
-    local ruleY = pad + markSize + 8
-    self.rule = window:Create("Frame", {
-        Name = "Rule",
-        Size = UDim2.new(1, -pad * 2, 0, 1),
-        Position = UDim2.fromOffset(pad, ruleY),
+    self.traceHost = window:Create("Frame", {
+        Name = "Trace",
+        Size = UDim2.new(1, -pad * 2, 0, traceHeight),
+        Position = UDim2.fromOffset(pad, traceTop),
         BackgroundTransparency = 1,
         BorderSizePixel = 0,
         ZIndex = baseZ + 1,
         Parent = self.main,
-    }, { BackgroundColor3 = "ContentColor" })
-    fade(self.rule, "BackgroundTransparency", 0.9)
+    })
+    self.trace = sparkline.new(window, self.traceHost, {
+        thickness = 2,
+        maxPoints = historyLength,
+        minSpan = traceSpan,
+        color = good,
+    })
+    self.trace.transparency = 0.35
 
-    local statsY = ruleY + 8
     self.statsLabel = window:Create("TextLabel", {
         Name = "Stats",
         Text = statsText(0, 0),
         RichText = true,
-        Size = UDim2.new(1, -pad * 2, 0, 13),
-        Position = UDim2.fromOffset(pad, statsY),
+        Size = UDim2.new(1, -pad * 2, 0, statsHeight),
+        Position = UDim2.fromOffset(pad, statsTop),
         BackgroundTransparency = 1,
-        TextSize = 12,
+        TextSize = statsSize,
         TextXAlignment = Enum.TextXAlignment.Left,
         TextTransparency = 1,
         ZIndex = baseZ + 2,
@@ -47308,30 +47336,22 @@ function Watermark.new(window, properties)
         self.timeLabel = window:Create("TextLabel", {
             Name = "Time",
             Text = clock(0),
-            Size = UDim2.fromOffset(60, 13),
+            Size = UDim2.fromOffset(60, statsHeight),
             AnchorPoint = Vector2.new(1, 0),
             BackgroundTransparency = 1,
-            TextSize = 12,
+            TextSize = statsSize,
             TextXAlignment = Enum.TextXAlignment.Right,
             TextTransparency = 1,
             ZIndex = baseZ + 2,
             Parent = self.main,
         }, { TextColor3 = "ContentColor", FontFace = "Font" })
-        fade(self.timeLabel, "TextTransparency", 0.3)
-        self.timeIcon = window:Create("ImageLabel", {
-            Name = "Clock",
-            Size = UDim2.fromOffset(12, 12),
-            AnchorPoint = Vector2.new(1, 0),
-            BackgroundTransparency = 1,
-            ImageTransparency = 1,
-            ZIndex = baseZ + 2,
-            Parent = self.main,
-        }, { ImageColor3 = "AccentStroke" })
-        image.assign(self.timeIcon, "Image", "lucide:clock")
-        fade(self.timeIcon, "ImageTransparency", 0)
+        fade(self.timeLabel, "TextTransparency", 0.4)
     end
-    self._statsY = statsY
 
+    self:_paint()
+    self._disconnectTheme = window:OnThemeChanged(function()
+        self:_paint()
+    end)
     self:_layout()
     self:_reveal()
     self:_wireDrag()
@@ -47345,6 +47365,15 @@ function Watermark.new(window, properties)
     return self
 end
 
+-- The colours that have to be read against the card, worked out for the theme it wears.
+function Watermark:_paint()
+    local theme = self.window.theme
+    self._ground = colors.flatten(theme.WindowColor)
+    self.versionLabel.TextColor3 = colors.tinted(theme.AccentStroke, self._ground)
+    self.trace:SetColor(colors.tinted(fpsColor(self.fps), self._ground, 2))
+    self.statsLabel.Text = statsText(self.fps, self.ping, self._ground)
+end
+
 -- Every part to where it shows.
 function Watermark:_reveal()
     local tweenService = variables.tweenService
@@ -47353,59 +47382,67 @@ function Watermark:_reveal()
     end
 end
 
--- The card as wide as its widest line: the name and pill, or the stats and the clock.
+-- The card as wide as its widest line: the name, the version and subtitle, or the stats and the clock.
 function Watermark:_layout()
-    local textLeft = pad + markSize + 10
-    local titleWidth = textWidth(self.titleLabel, 15)
-    local hasPill = self.version ~= nil and tostring(self.version) ~= ""
-    self.pill.Visible = hasPill
-    local pillWidth = if hasPill then textWidth(self.pillLabel, 11) + 14 else 0
-    self.pill.Size = UDim2.fromOffset(pillWidth, 16)
-    self.pill.Position = UDim2.fromOffset(textLeft + titleWidth + 7, pad)
-    local subtitleWidth = if self.subtitle then textWidth(self.subtitleLabel, 12) else 0
-    self.subtitleLabel.Visible = self.subtitle ~= nil and self.subtitle ~= ""
+    local hasVersion = self.version ~= nil and tostring(self.version) ~= ""
+    local hasSubtitle = self.subtitle ~= nil and tostring(self.subtitle) ~= ""
+    self.versionLabel.Visible = hasVersion
+    self.subtitleLabel.Visible = hasSubtitle
+    -- a name with nothing under it sits level with the mark's middle
+    self.titleLabel.Position =
+        UDim2.fromOffset(textLeft, if hasVersion or hasSubtitle then pad - 1 else pad + (markSize - titleSize - 3) / 2)
+    local under = pad + 19
+    local versionWidth = if hasVersion then textWidth(self.versionLabel, lineSize) else 0
+    local subtitleLeft = textLeft + (if hasVersion then versionWidth + versionGap else 0)
+    self.versionLabel.Position = UDim2.fromOffset(textLeft, under)
+    self.subtitleLabel.Position = UDim2.fromOffset(subtitleLeft, under)
 
-    local header = math.max(textLeft + titleWidth + (if hasPill then 7 + pillWidth else 0), textLeft + subtitleWidth)
+    local header = math.max(
+        textLeft + textWidth(self.titleLabel, titleSize),
+        textLeft + versionWidth,
+        if hasSubtitle then subtitleLeft + textWidth(self.subtitleLabel, lineSize) else 0
+    )
     if self.avatar then
-        header += 14 + avatarSize
+        header += 16 + avatarSize
     end
     header += pad
 
     -- the stats at their widest, so the card does not twitch as the numbers change
     local sample = self.statsLabel.Text
     self.statsLabel.Text = statsText(144, 999)
-    local statsWidth = textWidth(self.statsLabel, 12)
+    local statsWidth = textWidth(self.statsLabel, statsSize)
     self.statsLabel.Text = sample
     local timeWidth = 0
     if self.timeLabel then
         local current = self.timeLabel.Text
         self.timeLabel.Text = "0:00:00"
-        timeWidth = textWidth(self.timeLabel, 12)
+        timeWidth = textWidth(self.timeLabel, statsSize)
         self.timeLabel.Text = current
     end
-    local stats = pad + statsWidth + (if self.timeLabel then 18 + 16 + timeWidth else 0) + pad
+    local stats = pad + statsWidth + (if self.timeLabel then 18 + timeWidth else 0) + pad
 
     local width = math.max(minWidth, header, stats)
     self.main.Size = UDim2.fromOffset(width, height)
     if self.avatar then
-        self.avatar.Position = UDim2.fromOffset(width - pad, pad)
+        self.avatar.Position = UDim2.fromOffset(width - pad, pad + (markSize - avatarSize) / 2)
     end
     if self.timeLabel then
-        self.timeLabel.Size = UDim2.fromOffset(timeWidth + 2, 13)
-        self.timeLabel.Position = UDim2.fromOffset(width - pad, self._statsY)
-        self:_placeClock()
+        self.timeLabel.Size = UDim2.fromOffset(timeWidth + 2, statsHeight)
+        self.timeLabel.Position = UDim2.fromOffset(width - pad, statsTop)
     end
 end
 
--- The clock glyph just left of the time as it reads now - not of the room kept for the longest one,
--- which left it floating a gap away from "2:22".
-function Watermark:_placeClock()
-    if not self.timeLabel then
-        return
+-- One more second of frame rate on the trace, in the colour of the reading now. Set rather than
+-- pushed: a pushed point eases every piece of the line, which would redraw this all the time.
+function Watermark:_trace(fps: number)
+    table.insert(self._history, fps)
+    if #self._history > historyLength then
+        table.remove(self._history, 1)
     end
-    local width = self.main.Size.X.Offset
-    local textNow = textWidth(self.timeLabel, 12)
-    self.timeIcon.Position = UDim2.fromOffset(width - pad - textNow - 5, self._statsY + 0.5)
+    if self.main.Visible then
+        self.trace.color = colors.tinted(fpsColor(fps), self._ground, 2)
+        self.trace:Set(self._history)
+    end
 end
 
 -- Frames counted every frame, the readings refreshed once a second while it is up.
@@ -47419,14 +47456,14 @@ function Watermark:_wireClock()
         end
         self.fps = math.floor(self._frames / (now - self._lastSample) + 0.5)
         self._frames, self._lastSample = 0, now
+        self:_trace(self.fps)
         if not self.main.Visible then
             return
         end
         self.ping = self:_readPing()
-        self.statsLabel.Text = statsText(self.fps, self.ping)
+        self.statsLabel.Text = statsText(self.fps, self.ping, self._ground)
         if self.timeLabel then
             self.timeLabel.Text = clock(now - self.startedAt)
-            self:_placeClock()
         end
     end)
 end
@@ -47455,10 +47492,10 @@ function Watermark:SetTitle(text: string)
     self:_layout()
 end
 
--- nil or "" drops the pill.
+-- nil or "" leaves it out.
 function Watermark:SetVersion(text: string?)
     self.version = text
-    self.pillLabel.Text = tostring(text or "")
+    self.versionLabel.Text = tostring(text or "")
     self:_layout()
 end
 
@@ -47467,6 +47504,14 @@ function Watermark:SetSubtitle(text: string?)
     self.subtitle = text
     self.subtitleLabel.Text = tostring(text or "")
     self:_layout()
+end
+
+function Watermark:Destroy()
+    if self._disconnectTheme then
+        self._disconnectTheme()
+        self._disconnectTheme = nil
+    end
+    Hud.Destroy(self)
 end
 
 function Watermark:GetStats(): { fps: number, ping: number, session: number }
@@ -62176,8 +62221,8 @@ export type StatusCardProps = {
 
 export type WatermarkProps = {
     title: string?, -- default the window's name
-    version: string?, -- the accent pill beside it; default the window's version
-    subtitle: string?, -- the line under it; default "@" and the player's name
+    version: string?, -- under it, in the accent; default the window's version, "" leaves it out
+    subtitle: string?, -- beside the version; default "@" and the player's name
     icon: (string | number)?, -- default the window's icon
     avatar: boolean?, -- the player's headshot on the right (default true)
     time: boolean?, -- how long the session has run, beside the stats (default true)
@@ -65323,6 +65368,20 @@ function colors.readableText(foreground: Color3, background: Color3, minimum: nu
         return choice
     end
     return colors.contrastColor(background)
+end
+
+-- The same colour, taken only as far towards black or white as it needs to read on `background`:
+-- an accent or a green that is text on a dark theme stays that hue on a light one.
+function colors.tinted(color: Color3, background: Color3, minimum: number?): Color3
+    local goal = colors.contrastColor(background)
+    local result = color
+    for step = 1, 10 do
+        if colors.contrastRatio(result, background) >= (minimum or 4) then
+            break
+        end
+        result = color:Lerp(goal, step / 10)
+    end
+    return result
 end
 
 -- The reverse of toColorSequence: a single representative Color3 for something that might be a
@@ -69354,6 +69413,67 @@ function presentation.badge(window, parent, spec, height)
     return result
 end
 return presentation
+]=====]
+
+sources["utility/keyNames"] = [=====[
+--!nonstrict
+
+-- Copyright (c) 2026 Corridon Capital
+
+-- This Source Code Form is subject to the terms of the Mozilla Public
+-- License, v. 2.0. If a copy of the MPL was not distributed with this
+-- file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+-- A key as it is printed on the keyboard, not as Roblox names it: "1" for One, "LShift" for
+-- LeftShift, "MB2" for the right mouse button. A key that is not here reads by its Roblox name.
+-- Shared by the Keybind element and the Keybind panel, so a key has one name everywhere.
+
+local names = {
+    MouseButton1 = "MB1",
+    MouseButton2 = "MB2",
+    MouseButton3 = "MB3",
+    LeftShift = "LShift",
+    RightShift = "RShift",
+    LeftControl = "LCtrl",
+    RightControl = "RCtrl",
+    LeftAlt = "LAlt",
+    RightAlt = "RAlt",
+    CapsLock = "Caps",
+    Return = "Enter",
+    Insert = "Ins",
+    PageUp = "PgUp",
+    PageDown = "PgDn",
+    Backquote = "`",
+    Minus = "-",
+    Equals = "=",
+    LeftBracket = "[",
+    RightBracket = "]",
+    BackSlash = "\\",
+    Semicolon = ";",
+    Quote = "'",
+    Comma = ",",
+    Period = ".",
+    Slash = "/",
+    Zero = "0",
+    KeypadZero = "Num 0",
+}
+for digit, name in { "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine" } do
+    names[name] = tostring(digit)
+    names["Keypad" .. name] = "Num " .. digit
+end
+
+local keyNames = {}
+
+-- nil for no key at all: each place has its own way to say that.
+function keyNames.read(value: any): string?
+    -- by value, not by name: a client can answer "None" for Unknown's name
+    if typeof(value) ~= "EnumItem" or value == Enum.KeyCode.Unknown then
+        return nil
+    end
+    return names[value.Name] or value.Name
+end
+
+return keyNames
 ]=====]
 
 sources["utility/locale"] = [=====[
